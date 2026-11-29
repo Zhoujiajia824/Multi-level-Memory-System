@@ -35,6 +35,183 @@ class LocalReferenceResult:
     diagnostics: dict
 
 
+def is_finite_official_task(scene):
+    """An explicit unchanged official route enables chart support, never a task extension."""
+    task = scene.rules.get('official_task', {})
+    return (isinstance(task, dict) and task.get('benchmark') == 'bench2drive'
+            and task.get('finite_route') is True and task.get('endpoint_unchanged') is True
+            and task.get('completion_external') is True)
+
+
+def rear_covered_reference(scene, reference, *, rear_m=20., anchor_s=None):
+    """Add chart support from the actual lane chain, leaving the task intact.
+
+    Dense navigation may start a few millimetres ahead of the registered ego.
+    A clipped endpoint is not a normal Frenet foot, even inside the lane.  Use
+    measured public lane geometry behind that endpoint instead of weakening
+    the projection's coverage test or extrapolating a tangent off the road.
+    The returned offset belongs only to this new chart, never task progress.
+    """
+    from .object_scope import lane_role_geometry
+    from .lane_roles import project as lane_project
+
+    original = clean_polyline(reference).copy()
+    evidence = {'version': 'topology-rear-reference-1.0', 'added_length_m': 0.,
+                'requested_rear_m': float(rear_m), 'status': 'unchanged',
+                'task_route_unchanged': True, 'forward_extension': False}
+    ego_s, _, _ = project_polyline(scene.ego.position, original,
+                                   previous_s=anchor_s, heading=scene.ego.heading)
+    if ego_s >= rear_m:
+        evidence['reason'] = 'existing_reference_has_rear_coverage'
+        return original, evidence
+    if scene.diagnostics.get('route_projection', {}).get('valid') is False:
+        evidence['reason'] = 'navigation_projection_invalid'
+        return original, evidence
+    traces, _, lanes = lane_role_geometry(scene, front_m=1., rear_m=rear_m)
+    trace = traces.get('center')
+    if trace is None:
+        evidence['reason'] = 'no_confirmed_current_lane_chain'
+        return original, evidence
+    points = np.asarray(trace['points'], float)
+    expected_s = float(trace['ego_s'])-ego_s
+    start_s, _, start_heading = project_polyline(original[0], points,
+        previous_s=expected_s, heading=np.arctan2(*(original[1]-original[0])[::-1]), window=2.)
+    foot = sample_polyline(points, start_s)
+    initial_heading = np.arctan2(*(original[1]-original[0])[::-1])
+    # A nearby parallel/return branch is not a replacement for this endpoint.
+    if (np.linalg.norm(foot-original[0]) > .05 or abs(start_s-expected_s) > 2.
+            or abs(float(wrap_angle(start_heading-initial_heading))) > .35):
+        evidence['reason'] = 'reference_start_not_same_local_lane_branch'
+        return original, evidence
+    ego_foot = sample_polyline(original, ego_s)
+    own = lanes.get(scene.ego.lane_id)
+    if (own is None or not own[1].covers(Point(scene.ego.position))
+            or np.linalg.norm(ego_foot-scene.ego.position) > float(own[0].width)/2):
+        evidence['reason'] = 'ego_outside_confirmed_reference_lane'
+        return original, evidence
+    lower = max(0., start_s-max(0., rear_m-ego_s))
+    # Behind an official route's first point there may be no route history to
+    # choose between merging predecessors. Retain only the unambiguous suffix.
+    ambiguous = []
+    for decision in trace['decisions']:
+        if decision['direction'] != 'backward' or decision['alternatives'] <= 1:
+            continue
+        source = lanes.get(decision['from'])
+        if source is not None:
+            boundary_s, _, _, error = lane_project(points, source[0].center[0])
+            if error <= .05:
+                lower = max(lower, boundary_s)
+                ambiguous.append(decision['from'])
+    available = start_s-lower
+    if available <= 1e-5:
+        evidence['reason'] = 'no_unambiguous_public_rear_geometry'
+        return original, evidence
+    count = max(2, int(np.ceil(available/.5))+1)
+    prefix = sample_polyline(points, np.linspace(lower, start_s, count)[:-1])
+    joined = clean_polyline(np.vstack((prefix, original)))
+    # The prefix is actual lane geometry; do not bridge an unmapped gap merely
+    # because the endpoints have compatible headings.
+    prefix_line = LineString(np.vstack((prefix, original[0])))
+    if (trace['shape'] is None or not trace['shape'].buffer(1e-7).covers(prefix_line)
+            or not scene.drivable.buffer(1e-7).covers(prefix_line)):
+        evidence['reason'] = 'rear_prefix_not_covered_by_public_lane_geometry'
+        return original, evidence
+    offset = float(polyline_lengths(joined)[len(prefix)])
+    evidence.update(status='extended', reason='public_lane_chain_before_navigation_start',
+        added_length_m=offset, candidate_lane_chain_ids=list(trace['lane_ids']),
+        current_lane_id=scene.ego.lane_id,
+        ambiguous_predecessors_clipped_at=ambiguous, original_point_count=len(original),
+        prefix_point_count=len(prefix), original_start=original[0].tolist(),
+        extended_start=joined[0].tolist(), ego_original_s_m=float(ego_s))
+    return joined, evidence
+
+
+def terminal_covered_reference(scene, reference, *, forward_m=30.):
+    """Use public lane geometry beyond the fixed task end for braking support.
+
+    This never extends the task or the model's frozen goal interval. A finite
+    route can end in the middle of a real lane; a braking rollout still needs
+    coordinates there. Unknown exits, parallel lanes and repeated loop branches
+    are not replaced with a tangent or a nearest-road guess.
+    """
+    original = clean_polyline(reference).copy()
+    evidence = dict(version='public-terminal-support-1.0', status='unchanged',
+        added_length_m=0., requested_forward_m=float(forward_m),
+        task_route_unchanged=True, model_goal_interval_unchanged=True,
+        support_is_task_extension=False, lane_ids=[])
+    def unchanged(reason):
+        evidence['reason'] = reason
+        return original, evidence
+    if not is_finite_official_task(scene):
+        return unchanged('not_a_finite_official_task')
+    if scene.diagnostics.get('route_projection', {}).get('valid') is False:
+        return unchanged('navigation_projection_invalid')
+    task = clean_polyline(scene.route)
+    if np.linalg.norm(original[-1]-task[-1]) > .05:
+        return unchanged('reference_does_not_end_at_fixed_task_endpoint')
+    lanes = {lane.id: lane for lane in scene.lanes}
+    lane = lanes.get(scene.route_lane_ids[-1]) if scene.route_lane_ids else None
+    if lane is None:
+        return unchanged('task_terminal_lane_unavailable')
+    points = clean_polyline(lane.center)
+    delta = np.diff(points, axis=0)
+    lengths = np.linalg.norm(delta, axis=1)
+    units = delta/lengths[:, None]
+    fractions = np.clip(np.sum((task[-1]-points[:-1])*delta, axis=1)/lengths**2, 0., 1.)
+    feet = points[:-1]+fractions[:, None]*delta
+    heading = (task[-1]-task[-2])/np.linalg.norm(task[-1]-task[-2])
+    matches = (np.linalg.norm(feet-task[-1], axis=1) <= .05) & (units@heading >= np.cos(.35))
+    if not np.any(matches):
+        return unchanged('endpoint_not_on_confirmed_terminal_lane_center')
+    arc = polyline_lengths(points)
+    locations = arc[:-1]+fractions*lengths
+    # Adjacent samples share one foot; another lap with the same XY does not.
+    if float(np.ptp(locations[matches])) > .2:
+        return unchanged('ambiguous_terminal_lane_occurrence')
+    start = float(locations[np.flatnonzero(matches)[np.argmin(np.linalg.norm(feet[matches]-task[-1], axis=1))]])
+    if not Polygon(lane.polygon).covers(Point(task[-1])):
+        return unchanged('terminal_endpoint_outside_its_public_lane')
+    suffix = sample_polyline(points, np.linspace(start, arc[-1],
+        max(2, int(np.ceil((arc[-1]-start)/.5))+1)))
+    used, shapes = [lane.id], [Polygon(lane.polygon)]
+    reason = 'terminal_lane_geometry'
+    remaining = max(0., float(forward_m))
+    while polyline_lengths(suffix)[-1] < remaining-1e-6:
+        candidates = []
+        for key in lane.successors:
+            other = lanes.get(key)
+            if other is None or key in used:
+                continue
+            center = clean_polyline(other.center)
+            a = suffix[-1]-suffix[-2]; b = center[1]-center[0]
+            if np.linalg.norm(a) < 1e-8:
+                a = np.asarray(lane.center[-1])-lane.center[-2]
+            if (np.linalg.norm(suffix[-1]-center[0]) <= .05
+                    and float(a@b)/(np.linalg.norm(a)*np.linalg.norm(b)) >= np.cos(.35)):
+                candidates.append((other, center))
+        if len(candidates) != 1:
+            reason = 'ambiguous_or_unavailable_public_successor'
+            break
+        lane, center = candidates[0]
+        suffix = clean_polyline(np.vstack((suffix, center[1:])))
+        used.append(lane.id); shapes.append(Polygon(lane.polygon))
+    available = min(remaining, float(polyline_lengths(suffix)[-1]))
+    if available <= 1e-5:
+        return unchanged('no_verified_forward_support')
+    suffix = sample_polyline(suffix, np.linspace(0., available, max(2, int(np.ceil(available/.5))+1)))
+    suffix[0] = original[-1]
+    line = LineString(suffix)
+    if (not unary_union(shapes).buffer(1e-7).covers(line)
+            or not scene.drivable.buffer(1e-7).covers(line)):
+        return unchanged('forward_support_outside_public_lane_or_drivable')
+    joined = clean_polyline(np.vstack((original, suffix[1:])))
+    evidence.update(status='extended', reason=reason,
+        added_length_m=float(polyline_lengths(joined)[-1]-polyline_lengths(original)[-1]),
+        lane_ids=used, task_endpoint=task[-1].tolist(),
+        support_end=joined[-1].tolist(), full_body_checks_retained=True)
+    return joined, evidence
+
+
 class LocalReferenceManager:
     """一个几何候选进入同一个 MPC；车道变换过程跨模型帧保持。"""
 

@@ -1,0 +1,21 @@
+# Existing deployed service; this configuration never starts or changes it.
+fast:
+  backend: server
+  base_url: http://127.0.0.1:8000/v1
+  model: Qwen2.5-VL-3B-Instruct
+  api_key_env: FAST_VLM_API_KEY
+  timeout_s: 60
+  max_tokens: 16384
+  context_window_tokens: 128000
+  temperature: 0.2
+  response_format: json_schema
+reflection:
+  backend: server
+  base_url: http://127.0.0.1:8000/v1
+  model: Qwen2.5-VL-3B-Instruct
+  api_key_env: FAST_VLM_API_KEY
+  timeout_s: 60
+  max_tokens: 16384
+  context_window_tokens: 128000
+  temperature: 0.2
+  response_format: json_schema

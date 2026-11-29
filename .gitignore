@@ -41,6 +41,8 @@
 !/scripts/check_grid_memory_io.py
 !/scripts/check_grid_vector_retrieval.py
 !/scripts/run_highway.py
+!/scripts/run_bench2drive.py
+!/scripts/view_bench2drive.py
 !/scripts/capture_highway.py
 !/scripts/memory_admin.py
 
@@ -49,6 +51,25 @@
 !/src/nine_grid/
 /src/nine_grid/*
 !/src/nine_grid/*.py
+!/src/ep_driver_bench2drive/
+/src/ep_driver_bench2drive/*
+!/src/ep_driver_bench2drive/*.py
+!/config/bench2drive.example.json
+!/config/bench2drive.models.example.yaml
+!/config/bench2drive_sdk_requirements.txt
+/test/
+/output/
+!/tools/
+/tools/*
+!/tools/ep_agent_viewer/
+/tools/ep_agent_viewer/*
+!/tools/ep_agent_viewer/run_viewer.py
+!/tools/ep_agent_viewer/README.md
+!/tools/ep_agent_viewer/requirements.txt
+!/tools/ep_agent_viewer/epviz/
+/tools/ep_agent_viewer/epviz/*
+!/tools/ep_agent_viewer/epviz/*.py
+!/tools/ep_agent_viewer/web/
 
 # 仅发布运行需要的DINOv2 Base，权重由Git LFS管理。
 /models/*

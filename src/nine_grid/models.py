@@ -112,7 +112,10 @@ class VisionClient:
             content.append({'type':'image_url','image_url':{'url':f'data:{mime};base64,{raw}'}})
         system=self.system_prompt
         logger.info('%s 模型输入\n系统：%s\n场景：%s\n图像：%s',self.role,system,prompt,[str(x) for x in image_paths])
-        for attempt in range(6):
+        max_attempts=self.settings.get('max_total_attempts',6)
+        if type(max_attempts) is not int or not 1<=max_attempts<=6:
+            raise ValueError('模型尝试次数必须为1到6的整数')
+        for attempt in range(max_attempts):
             self.attempts+=1
             started=time.monotonic()
             try:
@@ -129,8 +132,8 @@ class VisionClient:
                 from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
                 retryable=isinstance(exc,(CommunicationFailure,TimeoutError,ConnectionError,APIConnectionError,APITimeoutError,InternalServerError,RateLimitError))
                 # 不输出远端异常文本：其中可能含 URL 认证信息或请求头。
-                logger.warning('%s 调用失败：%s，尝试 %d/6',self.role,type(exc).__name__,attempt+1)
-                if not retryable or attempt==5:
+                logger.warning('%s 调用失败：%s，尝试 %d/%d',self.role,type(exc).__name__,attempt+1,max_attempts)
+                if not retryable or attempt==max_attempts-1:
                     raise CommunicationFailure(f'{self.role} 调用失败，类型 {type(exc).__name__}，尝试 {attempt+1} 次') from None
                 self.sleeper(2**attempt)
         raise AssertionError('不可达分支')

@@ -8,7 +8,8 @@ from shapely.geometry import Polygon
 from shapely.geometry import LineString
 from .contracts import Actor, PlanResult
 from .planning_objects import planning_view, road_rule_observations
-from .local_reference import LocalReferenceManager, LocalReferenceResult
+from .local_reference import (LocalReferenceManager, LocalReferenceResult,
+                              rear_covered_reference, terminal_covered_reference, is_finite_official_task)
 from .goals import GoalManager, goal_seed_path, first_arrival_residual
 from .lane_potential import LanePotentialGeometry
 from .potential_domain import build_lane_potential_domain
@@ -88,6 +89,74 @@ def _following_speed_with_slope(net_gap, lead_speed, minimum_gap, headway, braki
         np.divide(-braking,stopping,out=np.zeros_like(stopping),where=stopping>1e-6))
     return desired,np.where(np.isfinite(gap),derivative,0.)
 
+
+def _reference_window(reference,start,end,anchors=()):
+    """Sample a window without shortcutting its original polyline vertices.
+
+    Returned stations retain their ordered branch identity, including an exact
+    task endpoint; nearest-XY projection is not used to relocate a loop's end.
+    """
+    reference=clean_polyline(reference);arc=polyline_lengths(reference)
+    start=float(np.clip(start,0.,arc[-1]));end=float(np.clip(end,start,arc[-1]))
+    fixed=np.unique(np.r_[start,end,arc[(arc>=start)&(arc<=end)],
+        [s for s in anchors if start<=s<=end]])
+    grid=np.linspace(start,end,max(2,int(np.ceil((end-start)/.5))+1))
+    grid=grid[np.min(np.abs(grid[:,None]-fixed[None,:]),axis=1)>1e-7]
+    stations=np.sort(np.r_[fixed,grid])
+    return sample_polyline(reference,stations),stations
+
+def _reference_heading_curvature(points,arc):
+    """Both derivatives use metric arc length, including nonuniform map vertices."""
+    points=np.asarray(points,float);arc=np.asarray(arc,float)
+    if len(points)<2 or not np.all(np.diff(arc)>0.):
+        raise ValueError('参考弧长必须严格递增，不能按样本序号替代米制距离')
+    derivative=np.gradient(points,arc,axis=0)
+    heading=np.unwrap(np.arctan2(derivative[:,1],derivative[:,0]))
+    return heading,np.gradient(heading,arc)
+
+def _finish_gate_observation(scene):
+    """只观测公开官方完成平面，不增加停车目标、约束或接管动作。"""
+    result=dict(available=False,status='finish_metadata_unavailable',
+        task_endpoint_unchanged=True,official_completion_external=True,
+        affects_planning=False,stop_constraint_enabled=False)
+    gate=scene.rules.get('finish_gate',{})
+    if not is_finite_official_task(scene) or not isinstance(gate,dict) or gate.get('valid') is not True:
+        return result
+    result['status']='invalid_finish_metadata'
+    try:
+        point=np.asarray(gate['position_xyz_carla'],float)
+        normal=np.asarray(gate['forward_xyz_carla'],float)
+        if (gate.get('schema')!='ep-driver-official-finish-gate-1.0'
+                or gate.get('source')!='official_set_global_plan_dense_last_transform'
+                or gate.get('reference_point')!='carla_actor_origin'
+                or gate.get('official_endpoint_unchanged') is not True
+                or point.shape!=(3,) or normal.shape!=(3,)
+                or not np.isfinite(np.r_[point,normal]).all()
+                or abs(float(np.linalg.norm(normal))-1.)>1e-5
+                or np.linalg.norm(point[:2]*[1.,-1.]-scene.route[-1])>1e-6
+                or not scene.route_lane_ids or gate.get('terminal_lane_id')!=scene.route_lane_ids[-1]
+                or float((normal[:2]*[1.,-1.])@(scene.route[-1]-scene.route[-2]))<=0.):
+            return result
+    except (KeyError,TypeError,ValueError):
+        return result
+    result.update(available=True,status='public_finish_plane_observed',official_plane=gate.copy())
+    pose=scene.rules.get('actor_origin_pose',{})
+    if isinstance(pose,dict):
+        try:
+            location=np.asarray(pose['position_xyz_carla'],float)
+            expected=scene.diagnostics.get('carla_frame')
+            stamp=float(pose['timestamp'])
+            if (location.shape==(3,) and np.isfinite(location).all()
+                    and expected is not None and pose.get('frame')==expected
+                    and abs(stamp-scene.time)<1e-7):
+                dot=float((location-point)@normal)
+                result.update(observed_actor_origin_plane_dot_m=dot,
+                    observed_actor_origin_crossed_plane=bool(dot>0.),
+                    plane_observation_frame=expected,
+                    plane_observation_is_official_completion=False)
+        except (KeyError,TypeError,ValueError):
+            pass
+    return result
 
 def _project_executable_controls(controls,speed,dt,min_a,max_a,max_delta):
     """只投影执行必需的控制箱和非负速度，不混入舒适度或地图约束。"""
@@ -287,8 +356,17 @@ class Planner:
             build_seconds=self.dynamics.build_seconds
         ego_s=project_polyline(origin,scene.route,scene.diagnostics.get("route_s"),angle)[0]
         full_arc=polyline_lengths(scene.route)
-        start_arc=max(0.,ego_s-20);end_arc=min(full_arc[-1],ego_s+max(120,speed*4))
-        global_reference=clean_polyline(world_to_ego(sample_polyline(scene.route,np.linspace(start_arc,end_arc,max(2,int((end_arc-start_arc)/.5)+1))),origin,angle))
+        official_task=is_finite_official_task(scene)
+        support_front=max(20.,speed*4.)
+        navigation_support,terminal_support=terminal_covered_reference(scene,scene.route,forward_m=support_front)
+        finish_observation=_finish_gate_observation(scene)
+        support_arc=polyline_lengths(navigation_support)
+        start_arc=max(0.,ego_s-20);end_arc=min(support_arc[-1],ego_s+max(120,speed*4))
+        if official_task:
+            global_world,_=_reference_window(navigation_support,start_arc,end_arc,anchors=(float(full_arc[-1]),))
+            global_reference=world_to_ego(global_world,origin,angle)
+        else:
+            global_reference=clean_polyline(world_to_ego(sample_polyline(scene.route,np.linspace(start_arc,end_arc,max(2,int((end_arc-start_arc)/.5)+1))),origin,angle))
         global_arc=polyline_lengths(global_reference)
         reference_state_before=self.export_reference_state()
         goal_revision_before=self.goals.revision
@@ -324,14 +402,23 @@ class Planner:
             selection=self.references.select(scene,predictions)
             selection.revision+=self.goals.revision
             seed_world=selection.world_path
+        selection.world_path,control_support=terminal_covered_reference(scene,selection.world_path,forward_m=support_front)
+        seed_world,seed_support=terminal_covered_reference(scene,seed_world,forward_m=support_front)
         local_arc=polyline_lengths(selection.world_path)
         selected_s=project_polyline(origin,selection.world_path,heading=angle)[0]
         local_begin=max(0.,selected_s-20.)
         local_end=min(local_arc[-1],selected_s+max(120.,speed*4))
-        reference=clean_polyline(world_to_ego(sample_polyline(selection.world_path,np.linspace(local_begin,local_end,max(2,int((local_end-local_begin)/.5)+1))),origin,angle))
+        if official_task:
+            reference_world,_=_reference_window(selection.world_path,local_begin,local_end)
+            reference=world_to_ego(reference_world,origin,angle)
+        else:
+            reference=clean_polyline(world_to_ego(sample_polyline(selection.world_path,np.linspace(local_begin,local_end,max(2,int((local_end-local_begin)/.5)+1))),origin,angle))
         local_s0=project_polyline([0.,0.],reference)[0];reference_arc=polyline_lengths(reference)
-        tangents=np.unwrap(np.arctan2(np.gradient(reference[:,1]),np.gradient(reference[:,0])))
-        signed_curvature=np.gradient(tangents,np.maximum.accumulate(reference_arc+np.arange(len(reference_arc))*1e-9))
+        if official_task:
+            tangents,signed_curvature=_reference_heading_curvature(reference,reference_arc)
+        else:
+            tangents=np.unwrap(np.arctan2(np.gradient(reference[:,1]),np.gradient(reference[:,0])))
+            signed_curvature=np.gradient(tangents,np.maximum.accumulate(reference_arc+np.arange(len(reference_arc))*1e-9))
         curve_acceleration=float(self.config.get('rules',{}).get('curve_reference_lateral_acceleration_mps2',3.5))
         speed_profile=np.minimum(float(scene.rules.get('desired_speed',25.)),np.sqrt(curve_acceleration/np.maximum(np.abs(signed_curvature),.001)))
         for k in range(len(speed_profile)-2,-1,-1):
@@ -378,13 +465,23 @@ class Planner:
             goal_context=(goal_ref,goal_position,sqrt_weight)
         domain_world,domain_evidence=build_lane_potential_domain(scene,front_m=max(120.,reach),rear_m=20.)
         # 换道五次参考是跟踪目标；势场坐标始终沿导航车道，不随避让轨迹摆动。
-        potential_reference=goal_context[0] if goal_context is not None else clean_polyline(world_to_ego(scene.route,origin,angle))
+        potential_old_s=(active_goal['last_s'] if active_goal is not None else
+            project_polyline(origin,scene.route,scene.diagnostics.get('route_s'),angle)[0])
+        potential_prefix_s=0.
+        potential_reference_evidence={'status':'unchanged','added_length_m':0.,'reason':'not_a_finite_official_task'}
+        if official_task:
+            potential_world=(np.asarray(active_goal['goal_reference']['points'],float) if active_goal is not None else scene.route)
+            potential_world,potential_forward_support=terminal_covered_reference(scene,potential_world,forward_m=support_front)
+            potential_world,potential_reference_evidence=rear_covered_reference(scene,potential_world,rear_m=20.,anchor_s=potential_old_s)
+            potential_reference_evidence['forward_support']=potential_forward_support
+            potential_prefix_s=float(potential_reference_evidence['added_length_m'])
+            potential_reference=clean_polyline(world_to_ego(potential_world,origin,angle))
+        else:
+            potential_reference=goal_context[0] if goal_context is not None else clean_polyline(world_to_ego(scene.route,origin,angle))
         # 有效面在刚体旋转后仍可能因接触边浮点退化而自交。保留世界域，
         # 仅转换查询点和法向，避免修补/扩张/简化授权车道几何。
         potential_geometry=LanePotentialGeometry(potential_reference,domain_world,domain_pose=(origin,angle))
-        potential_old_s=(active_goal['last_s'] if active_goal is not None else
-            project_polyline(origin,scene.route,scene.diagnostics.get('route_s'),angle)[0])
-        potential_s0=float(potential_geometry.chart_arc_from_polyline_s(potential_old_s))
+        potential_s0=float(potential_geometry.chart_arc_from_polyline_s(potential_old_s+potential_prefix_s))
         potential_geometry.anchor_s=potential_s0
         targets=[]
         for identity,trajectory in predictions.trajectories.items():
@@ -452,7 +549,7 @@ class Planner:
             rear_s=actor_s-along
             longitudinal_speed=sample[:,3]*np.cos(phi)
             lateral_speed=sample[:,3]*np.sin(phi)
-            stationary=(sample[:,3]<=stationary_speed)|(actor.kind=='static_obstacle')
+            stationary=(sample[:,3]<=stationary_speed)|((actor.kind=='static_obstacle')&(actor.motion_model!='free'))
             same_direction=longitudinal_speed>np.abs(lateral_speed)
             # 横穿/对向仍参与逐时实体避碰和路权，让行不等于同向跟驰。
             # 预测切入后同向的阶段、已停在通道内的实体才进入跟车包络。
@@ -761,8 +858,8 @@ class Planner:
             goal_constant=0.
             if goal_context is not None:
                 goal_ref,goal_position,sqrt_weight=goal_context
-                goal_residual,goal_jacobian,goal_evidence=first_arrival_residual(states[:,:2],goal_ref,
-                    active_goal['s_goal_m'],goal_position,sqrt_weight,active_goal['last_s'],
+                goal_residual,goal_jacobian,goal_evidence=first_arrival_residual(states[:,:2],potential_reference,
+                    active_goal['s_goal_m']+potential_prefix_s,goal_position,sqrt_weight,active_goal['last_s']+potential_prefix_s,
                     frenet_geometry=potential_geometry)
                 goal_jac=lambda c:np.einsum('rni,nij->rj',goal_jacobian,c['all'][:,:2])
                 # 一次事件势能0.5*w*||D(F(p_hit)-F(g))||²-C，不随节点数稀释。
@@ -1061,12 +1158,12 @@ class Planner:
             if own is not None:
                 # 交叉口几何最近标签可能是直行连接段。制动仍沿已知导航
                 # 相容中心延伸，不能突然跟随错误分支，也不继承VLM目标。
-                brake_reference=clean_polyline(world_to_ego(
-                    self.references._continuation(scene,own,lane_table),origin,angle))
+                brake_world,_=terminal_covered_reference(scene,self.references._continuation(scene,own,lane_table),forward_m=support_front)
+                brake_reference=clean_polyline(world_to_ego(brake_world,origin,angle))
             brake_arc=polyline_lengths(brake_reference)
             brake_tangents=np.unwrap(np.arctan2(np.gradient(brake_reference[:,1]),np.gradient(brake_reference[:,0])))
             brake_curvature=np.gradient(brake_tangents,brake_arc+np.arange(len(brake_arc))*1e-9)
-            def brake_controls(deceleration,follow_lane):
+            def brake_controls(deceleration,follow_lane,relax_initial_jerk=False):
                 trajectory=[];state=initial.copy();last=previous_control.copy();release_conflicts=[]
                 for step_index in range(n):
                     s,offset,_=project_polyline(state[:2],brake_reference,heading=state[2])
@@ -1080,6 +1177,11 @@ class Planner:
                     release_limit=brake_acceleration_limit(max(0.,state[3]),dt,max_jerk)
                     lower=max(min_a,last[0]-max_jerk*dt,-release_limit)
                     upper=min(max_a,last[0]+max_jerk*dt)
+                    if relax_initial_jerk and step_index==0:
+                        # Emergency-only exception to longitudinal comfort.
+                        # All following steps keep the original release/jerk
+                        # envelope, and steering continuity is never relaxed.
+                        lower=max(min_a,-release_limit);upper=max_a
                     conflict=lower>upper+1e-10
                     # 从可行初态提前释放制动，不等到v/dt末步截断才破坏jerk。
                     # 已无共同可行区间时优先非倒退和控制箱，明确记录初态冲突。
@@ -1097,13 +1199,32 @@ class Planner:
                     command=np.clip(command,[min_a,-max_delta],[max_a,max_delta])
                     trajectory.append(command);state=propagate(state,command,scene.ego.length,dt,self.substeps,wheelbase,rear);last=command
                 return np.asarray(trajectory),release_conflicts
-            for label,deceleration,follow_lane in [('lane_service_brake',min(braking,-min_a),True),
-                    ('lane_maximum_brake',-min_a,True),('heading_maximum_brake',-min_a,False)]:
-                braking_controls,release_conflicts=brake_controls(deceleration,follow_lane)
+            brake_specs=[('lane_service_brake',min(braking,-min_a),True),
+                         ('lane_maximum_brake',-min_a,True),('heading_maximum_brake',-min_a,False)]
+            for label,deceleration,follow_lane,relaxed in [(*spec,False) for spec in brake_specs]+[
+                    (spec[0]+'_initial_jerk_relaxed',spec[1],spec[2],True) for spec in brake_specs]:
+                if relaxed and any(value['safety_feasible'] and value['emergency_braking_eligible']
+                                   for _,value in emergency_candidates):
+                    continue
+                braking_controls,release_conflicts=brake_controls(deceleration,follow_lane,relaxed)
                 value=terms(braking_controls,is_brake=True)
                 value['braking_release_conflicts']=release_conflicts
                 if release_conflicts:value['safety_feasible']=False
                 if not value['valid']:continue
+                value['emergency_braking_eligible']=bool(np.all(braking_controls[:,0]<=1e-8))
+                transition=float(abs(braking_controls[0,0]-previous_control[0]))
+                value['emergency_jerk_relaxation']={
+                    'active':bool(relaxed and transition>max_jerk*dt+1e-10),
+                    'scope':'first_longitudinal_control_transition_only',
+                    'previous_acceleration_mps2':float(previous_control[0]),
+                    'first_acceleration_mps2':float(braking_controls[0,0]),
+                    'normal_delta_limit_mps2':float(max_jerk*dt),
+                    'actual_delta_mps2':transition,
+                    'later_longitudinal_and_all_steering_limits_retained':True}
+                # Even when every physical check passes, a relaxed comfort
+                # transition must never become a certified normal solution.
+                if value['emergency_jerk_relaxation']['active']:
+                    value['safety_feasible']=False
                 value['initialization_source']=label;value['candidate_source']='current_state_braking'
                 evidence=value['dense_validation'];contacts=evidence['predicted_contacts']
                 _,lateral,route_heading=project_polyline(value['states'][:,:2],brake_reference)
@@ -1127,7 +1248,10 @@ class Planner:
                 emergency_candidates.append((risk_order,value))
             if not emergency_candidates:
                 raise RuntimeError('当前状态不能形成有限有界制动控制，拒绝伪造有效轨迹')
-            accepted=min(emergency_candidates,key=lambda item:item[0])[1]
+            eligible=[item for item in emergency_candidates if item[1]['emergency_braking_eligible']]
+            if not eligible:
+                raise RuntimeError('Emergency braking candidates contain positive acceleration; refusing hidden throttle')
+            accepted=min(eligible,key=lambda item:item[0])[1]
             termination='validated_brake' if accepted['safety_feasible'] else 'emergency_braking_no_certified_solution'
         execution_mode=('safe_brake' if accepted.get('is_brake') else 'normal') if accepted['safety_feasible'] else 'emergency_unverified'
         elapsed=time.perf_counter()-started
@@ -1140,6 +1264,7 @@ class Planner:
                 'line_treatment':'full_body_geometric_constraints; no_line_APF',
                 'domain':domain_evidence,'invalid_samples':accepted['potential_invalid_samples'],
                 'geometry':potential_geometry.diagnostics,'source_projection_uncovered_samples':source_coverage,
+                'reference_coverage':potential_reference_evidence,
                 'source_projection_policy':'outside_confirmed_reference_no_APF;physical_collision_constraints_retained',
                 'classes':risk_cfg['classes'],'attention_increment':increment,
                 'source_ids':sorted(actor.id for actor,_,_ in targets),
@@ -1150,6 +1275,11 @@ class Planner:
                 'goal_event':'legacy_frozen_polyline_first_crossing; energy_on_same_smooth_Frenet_projection'},
             'emergency':execution_mode=='emergency_unverified',
             'braking_release_conflicts':accepted.get('braking_release_conflicts',[]),
+            'emergency_jerk_relaxation':accepted.get('emergency_jerk_relaxation',{'active':False}),
+            'task_terminal':dict(enabled=False,role='official_finish_observation_only',
+                task_endpoint=scene.route[-1].tolist(),remaining_m=float(full_arc[-1]-ego_s),
+                finish_observation=finish_observation,official_arrival_unchanged=True,
+                navigation_support=terminal_support,control_support=control_support,seed_support=seed_support),
             'braking_risk_metrics':accepted.get('braking_risk_metrics'),
             'braking_risk_order_fields':['not_safety_feasible','predicted_contact','maximum_contact_closing_speed_mps',
                 'negative_first_contact_time_s','offroad_plus_line_violation_samples','stop_line_passed',
@@ -1171,7 +1301,9 @@ class Planner:
             'emergency_candidates':[{'source':value['initialization_source'],'safety_feasible':value['safety_feasible'],
                 'risk_order':list(order),'dense_validation':value['dense_validation'],
                 'braking_risk_metrics':value.get('braking_risk_metrics'),
-                'braking_release_conflicts':value.get('braking_release_conflicts',[])} for order,value in emergency_candidates],
+                'braking_release_conflicts':value.get('braking_release_conflicts',[]),
+                'emergency_braking_eligible':value.get('emergency_braking_eligible'),
+                'emergency_jerk_relaxation':value.get('emergency_jerk_relaxation')} for order,value in emergency_candidates],
             'vehicle_dynamics':{'reference_point':'geometric_center','wheelbase_m':wheelbase,
                 'rear_axle_to_center_m':rear,'geometry_source':'platform' if scene.ego.wheelbase_m is not None else 'highway_legacy'},
             'solver_backend':'casadi_osqp_realtime_sqp','symbolic_build_seconds':build_seconds,'qp_seconds':qp_seconds,'sqp_iterations':iterations,
