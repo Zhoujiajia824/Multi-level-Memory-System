@@ -224,18 +224,23 @@ class MemoryStore:
                     raise ValueError(f"失效日志损坏，停止读取记忆库：{path}")
         return invalid
 
-    def snapshot(self):
+    def snapshot(self, *, workers=1, progress=None):
+        from .offline_memory import _read_options
+        _read_options(workers, progress)
         with self._lock:
             self.snapshot_id = hashlib.sha256(b"[]").hexdigest()
             self.audit = []
             if self.read_dir is None or not self.read_dir.exists():
+                if progress is not None:
+                    progress(0, 0, 0, 0)
                 return []
             invalid = self._invalidated(self.read_dir)
             from .offline_memory import is_offline_library, read_snapshot
             if is_offline_library(self.read_dir):
                 try:
                     result,self.audit=read_snapshot(self.read_dir,self._check_dino_identity,
-                        allow_test_features=self.allow_test_features,invalidated=invalid)
+                        allow_test_features=self.allow_test_features,invalidated=invalid,
+                        workers=workers,progress=progress)
                 except (ValueError,KeyError,TypeError,OSError,BadZipFile,EOFError) as exc:
                     self.audit=[{'path':str(self.read_dir/'manifest.json'),'reason':str(exc)}]
                     return []
@@ -247,18 +252,18 @@ class MemoryStore:
             records_root=self.read_dir/'records'
             if records_root.exists() and not records_root.is_dir():
                 self.audit.append({'path':str(records_root),'reason':'经验记录路径不是目录，未读取'})
-            directories=sorted(records_root.iterdir()) if records_root.is_dir() else []
-            for directory in directories:
-                if directory.name.startswith('.pending-'):
-                    continue
-                if not directory.is_dir():
-                    self.audit.append({'path':str(directory),'reason':'经验记录区域含非目录项，未作为经验读取'})
-                    continue
+            directories=[p for p in sorted(records_root.iterdir()) if not p.name.startswith('.pending-')] if records_root.is_dir() else []
+            if progress is not None:
+                progress(0, len(directories), 0, len(self.audit))
+            for index,directory in enumerate(directories,1):
                 record_path=directory/'record.json'
-                if not record_path.is_file():
-                    self.audit.append({'path':str(directory),'reason':'经验目录缺少 record.json 元数据，拒绝读取'})
-                    continue
                 try:
+                    if not directory.is_dir():
+                        self.audit.append({'path':str(directory),'reason':'经验记录区域含非目录项，未作为经验读取'})
+                        continue
+                    if not record_path.is_file():
+                        self.audit.append({'path':str(directory),'reason':'经验目录缺少 record.json 元数据，拒绝读取'})
+                        continue
                     record = self._read_record(record_path)
                     identity = (str(record["id"]),record.get("revision",1))
                     if identity in invalid or (identity[0],None) in invalid:
@@ -267,6 +272,9 @@ class MemoryStore:
                     result.append(record)
                 except (ValueError,KeyError,TypeError,OSError,BadZipFile,EOFError) as exc:
                     self.audit.append({"path":str(record_path),"reason":str(exc)})
+                finally:
+                    if progress is not None:
+                        progress(index,len(directories),len(result),len(self.audit))
             evidence = [{"id":r["id"],"revision":r["revision"],"checksums":r["checksums"],
                          "metadata_sha256":r['_metadata_sha256']} for r in result]
             self.snapshot_id = hashlib.sha256(json.dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode("utf-8")).hexdigest()

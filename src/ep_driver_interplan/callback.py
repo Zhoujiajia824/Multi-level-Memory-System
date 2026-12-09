@@ -1,6 +1,7 @@
-"""Release this adapter's numerical worker after an official scenario ends."""
+"""Release per-scene planning state while keeping the run memory resident."""
 import json
 from pathlib import Path
+import threading
 
 from nuplan.planning.simulation.callback.abstract_callback import AbstractCallback
 
@@ -8,8 +9,25 @@ from nuplan.planning.simulation.callback.abstract_callback import AbstractCallba
 class EPPlanCleanupCallback(AbstractCallback):
     """Does not modify simulation states, traffic, metrics or official callbacks."""
 
+    def __init__(self):
+        self._active_planner = None
+        self._owner_thread = None
+        self._lifecycle_lock = threading.RLock()
+
     def on_initialization_start(self, setup, planner):
-        pass
+        if getattr(planner, "name", lambda: "")() != "EP-Plan-Qwen3-VL-32B":
+            return
+        with self._lifecycle_lock:
+            thread_id = threading.get_ident()
+            if self._active_planner is not None:
+                if self._owner_thread != thread_id:
+                    raise RuntimeError("Shared interPlan evaluation requires sequential scenario execution")
+                # The official runner skips on_simulation_end after propagation
+                # or callback errors. Its next initialization is the sequential
+                # boundary where that failed scene's lease must be released.
+                self._active_planner.close()
+            self._active_planner = planner
+            self._owner_thread = thread_id
 
     def on_initialization_end(self, setup, planner):
         if getattr(planner, "name", lambda: "")() != "EP-Plan-Qwen3-VL-32B":
@@ -41,4 +59,10 @@ class EPPlanCleanupCallback(AbstractCallback):
 
     def on_simulation_end(self, setup, planner, history):
         if getattr(planner, "name", lambda: "")() == "EP-Plan-Qwen3-VL-32B":
-            planner.close()
+            with self._lifecycle_lock:
+                if self._active_planner is not None and self._owner_thread != threading.get_ident():
+                    raise RuntimeError("Shared interPlan scenario ended on another thread")
+                planner.close()
+                if self._active_planner is planner:
+                    self._active_planner = None
+                    self._owner_thread = None

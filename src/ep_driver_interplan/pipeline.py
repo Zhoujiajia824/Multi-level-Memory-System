@@ -26,6 +26,7 @@ from nine_grid.prediction import Predictor
 from nine_grid.quality import evaluate
 from nine_grid.representations import DINOExtractor, NineGridBuilder, build_representations, render_goal_overlay
 from nine_grid.retrieval import retrieve
+from .memory_snapshot import FrozenMemoryStore
 
 
 def _finite_score(quality, scene):
@@ -150,7 +151,12 @@ class InterplanPipeline:
             raise ValueError('Experience source library changed after the official run was frozen')
         evaluation_logs = protocol.get('evaluation_logs', [])
         evaluation_tokens = protocol.get('evaluation_tokens', [])
-        if evaluation_logs or evaluation_tokens:
+        if isinstance(self.store, FrozenMemoryStore):
+            self.store.validate_binding(expected_source, protocol.get('memory_snapshot_id'),
+                                        evaluation_logs, evaluation_tokens)
+            self.memory_snapshot_id = self.store.selected_snapshot_id
+            memory_selection = copy.deepcopy(self.store.selection)
+        elif evaluation_logs or evaluation_tokens:
             from ep_driver_navsim.memory import select_memory
             records, self.memory_snapshot_id, memory_selection = select_memory(
                 records, self.memory_snapshot_id, evaluation_logs, evaluation_tokens)
@@ -202,6 +208,8 @@ class InterplanPipeline:
             model_roles_share_weights=True, memory_read_only=True,
             memory_source_snapshot_id=self.memory_source_snapshot_id,
             memory_snapshot_id=self.memory_snapshot_id, memory_selection=memory_selection,
+            memory_loading=('authenticated_runtime_snapshot' if isinstance(self.store, FrozenMemoryStore)
+                            else 'original_library_authentication'),
             memory_reader_rejected=getattr(self.store, 'audit', []),
             memory_records=[dict(id=r['id'], revision=r.get('revision', 1)) for r in self.records],
             input_condition='current_simulated_state_and_public_map;BEV_only;no_replayed_RGB',

@@ -104,7 +104,7 @@ def plan_from_packet(value, scene):
 
 
 class RpcPipelineClient:
-    """One ordered RPC stream per episode; no shared global worker process."""
+    """One ordered numerical RPC stream, owned by an episode or evaluation."""
     def __init__(self, numerical_python, settings_path, output_dir, *, timeout_s=None, worker_command=None):
         self.settings_path = Path(settings_path).resolve()
         self.output_dir = Path(output_dir).resolve()
@@ -117,6 +117,7 @@ class RpcPipelineClient:
         self._log = self.log_path.open("a", encoding="utf-8")
         self._queue = queue.Queue()
         self._request_id = 0
+        self._exchange_lock = threading.RLock()
         self._closed = False
         self._failed = False
         self.counts = {}
@@ -134,7 +135,7 @@ class RpcPipelineClient:
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=self._log, text=True, encoding="utf-8", errors="strict", bufsize=1,
                 env=env, cwd=str(Path(__file__).resolve().parents[2]))
-        except Exception:
+        except BaseException:
             self._log.close()
             self._closed = True
             raise
@@ -145,7 +146,8 @@ class RpcPipelineClient:
             ready = self._receive()
             if ready.get("protocol") != PROTOCOL or ready.get("operation") != "ready" or ready.get("ok") is not True:
                 raise RuntimeError("Numerical worker returned an invalid startup handshake")
-        except Exception:
+            self.ready = ready
+        except BaseException:
             self._failed = True
             self.close()
             raise
@@ -189,19 +191,57 @@ class RpcPipelineClient:
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
 
-    def step(self, scene):
+    def request(self, operation, **payload):
+        """Bound lifecycle messages on the same ordered stream as plan steps."""
+        expected = {"begin_episode": "episode_ready", "end_episode": "episode_closed"}
+        if operation not in expected or {"protocol", "operation", "request_id"} & set(payload):
+            raise ValueError("Unsupported numerical RPC lifecycle request")
+        with self._exchange_lock:
+            if self._closed or self._failed:
+                raise RuntimeError("interPlan numerical worker is closed or failed")
+            self._request_id += 1
+            request_id = self._request_id
+            try:
+                self._send(dict(payload, protocol=PROTOCOL, operation=operation, request_id=request_id))
+                response = self._receive()
+                if (response.get("protocol") != PROTOCOL or response.get("request_id") != request_id
+                        or not payload.get("episode_id")
+                        or response.get("episode_id") != payload["episode_id"]):
+                    raise RuntimeError("Numerical RPC response belongs to another request/episode")
+                if response.get("ok") is not True:
+                    raise RuntimeError("interPlan numerical lifecycle failed: " + str(response.get("error"))
+                                       + "; see " + str(self.log_path))
+                if response.get("operation") != expected[operation]:
+                    raise RuntimeError("Numerical RPC response has an unexpected lifecycle operation")
+                self.counts = response.get("counts", {})
+                self.last_evidence = response.get("last_evidence")
+                return response
+            except Exception:
+                self._failed = True
+                self.close()
+                raise
+
+    def step(self, scene, *, episode_id=None):
+        with self._exchange_lock:
+            return self._step(scene, episode_id=episode_id)
+
+    def _step(self, scene, *, episode_id=None):
         if self._closed or self._failed:
             raise RuntimeError("interPlan numerical worker is closed or failed")
         packet = scene_packet(scene)
         self._request_id += 1
         request_id = self._request_id
         try:
-            self._send(dict(protocol=PROTOCOL, operation="step", request_id=request_id,
-                            frame_id=scene.frame_id, time=float(scene.time), scene=packet))
+            request = dict(protocol=PROTOCOL, operation="step", request_id=request_id,
+                           frame_id=scene.frame_id, time=float(scene.time), scene=packet)
+            if episode_id is not None:
+                request["episode_id"] = episode_id
+            self._send(request)
             response = self._receive()
             if (response.get("protocol") != PROTOCOL or response.get("operation") != "step_result"
                     or response.get("request_id") != request_id or response.get("frame_id") != scene.frame_id
-                    or response.get("time") != float(scene.time)):
+                    or response.get("time") != float(scene.time)
+                    or (episode_id is not None and response.get("episode_id") != episode_id)):
                 raise RuntimeError("Numerical RPC response belongs to another request/frame/time")
             if response.get("ok") is not True:
                 raise RuntimeError("interPlan numerical planning failed: " + str(response.get("error"))
@@ -216,6 +256,10 @@ class RpcPipelineClient:
             raise
 
     def close(self):
+        with self._exchange_lock:
+            self._close()
+
+    def _close(self):
         if self._closed:
             return
         self._closed = True

@@ -53,8 +53,17 @@ class EPPlanInterplanPlanner(AbstractPlanner):
         (self.run_dir / "adapter_initialization.json").write_text(
             json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
         if self.pipeline_factory is None:
-            from .rpc import RpcPipelineClient
-            self.pipeline = RpcPipelineClient(self.numerical_python, self.settings_path, str(self.run_dir))
+            settings = json.loads(Path(self.settings_path).read_text(encoding="utf-8"))
+            mode = settings.get("memory_runtime_mode", "episode")
+            if mode == "run_shared":
+                from .run_session import SharedRpcPipelineClient
+                client = SharedRpcPipelineClient
+            elif mode == "episode":
+                from .rpc import RpcPipelineClient
+                client = RpcPipelineClient
+            else:
+                raise ValueError("Unsupported interPlan memory runtime mode")
+            self.pipeline = client(self.numerical_python, self.settings_path, str(self.run_dir))
         else:
             self.pipeline = self.pipeline_factory(self.config, self.run_dir)
 

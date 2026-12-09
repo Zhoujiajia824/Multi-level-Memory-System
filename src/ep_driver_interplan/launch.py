@@ -4,6 +4,8 @@ No server, model service, simulator or viewer is started by ``check``. Evaluatio
 is launched only by the explicit ``evaluate`` subcommand, after preflight.
 """
 import argparse
+from collections import deque
+from contextlib import closing
 import json
 import math
 import os
@@ -12,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import threading
 import urllib.request
 
 import yaml
@@ -26,7 +29,8 @@ PATH_KEYS = ("sdk_python", "numerical_python", "interplan_root", "nuplan_root",
 
 def load_settings(path):
     settings = read_json(path)
-    allowed = set(PATH_KEYS) | {"dino_device", "desired_speed_mps", "rpc_timeout_s"}
+    allowed = set(PATH_KEYS) | {"dino_device", "desired_speed_mps", "rpc_timeout_s",
+                               "memory_workers", "memory_timeout_s"}
     if not isinstance(settings, dict) or set(settings) - allowed:
         raise ValueError("Unknown interPlan runtime keys; benchmark overrides are not accepted")
     if set(PATH_KEYS) - set(settings):
@@ -42,6 +46,12 @@ def load_settings(path):
     timeout = settings.get("rpc_timeout_s", 900)
     if type(timeout) not in (int, float) or not 0 < timeout <= 3600:
         raise ValueError("rpc_timeout_s must be in (0,3600]")
+    workers = settings.setdefault("memory_workers", 4)
+    if type(workers) is not int or not 1 <= workers <= 8:
+        raise ValueError("memory_workers must be an integer in [1,8]")
+    memory_timeout = settings.setdefault("memory_timeout_s", 1800)
+    if type(memory_timeout) not in (int, float) or not 0 < memory_timeout <= 7200:
+        raise ValueError("memory_timeout_s must be in (0,7200]")
     settings.setdefault("dino_device", "cpu")
     settings.setdefault("rpc_timeout_s", 900)
     settings.setdefault("desired_speed_mps", 12.)
@@ -75,7 +85,9 @@ def official_inventory(interplan_root, profile=None):
 def database_inventory(data_root, inventory):
     root = Path(data_root)
     directories = [root / "nuplan-v1.1/trainval", root / "nuplan-v1.1/splits/trainval",
-                   root / "trainval", root / "splits/trainval", root]
+                   root / "nuplan-v1.1/test", root / "nuplan-v1.1/splits/test",
+                   root / "trainval", root / "splits/trainval",
+                   root / "test", root / "splits/test", root]
     found, missing, present = [], [], set()
     for log in inventory["evaluation_logs"]:
         matches = {str((folder / (log + ".db")).resolve()) for folder in directories
@@ -86,7 +98,7 @@ def database_inventory(data_root, inventory):
             missing.append(log + ".db")
             continue
         path = Path(matches.pop())
-        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
             wanted = inventory["evaluation_base_tokens"]
             placeholders = ",".join("?" for _ in wanted)
             query = "SELECT lower(hex(token)) FROM lidar_pc WHERE token IN (" + placeholders + ")"
@@ -102,6 +114,7 @@ def runtime_environment(settings):
     if env.get("PYTHONPATH"):
         paths.append(env["PYTHONPATH"])
     env.update(PYTHONPATH=os.pathsep.join(paths),
+               PYTHONDONTWRITEBYTECODE="1",
                NUPLAN_DATA_ROOT=settings["nuplan_data_root"],
                NUPLAN_MAPS_ROOT=settings["nuplan_maps_root"])
     return env
@@ -134,7 +147,7 @@ def model_service_inventory(models_config):
                 metadata_read_only=True, generation_requests=0)
 
 
-def preflight(settings, check_imports=True):
+def preflight(settings, check_imports=True, *, check_memory=True):
     profile = load_profile()
     errors = []
     for key in PATH_KEYS:
@@ -188,7 +201,7 @@ def preflight(settings, check_imports=True):
                 service = model_service_inventory(settings["models_config"])
             except (ValueError, OSError, TypeError, AttributeError, yaml.YAMLError) as exc:
                 errors.append(str(exc))
-        if not errors and inventory is not None:
+        if check_memory and not errors and inventory is not None:
             try:
                 memory = freeze_memory(settings, inventory)
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -225,28 +238,88 @@ def build_command(settings, databases, output_dir):
     return command
 
 
-def freeze_memory(settings, inventory):
+def freeze_memory(settings, inventory, cache_dir=None):
     """Read and authenticate the library once; no online writes or model calls."""
     code = """
-import json,sys
+import json,sys,time
 from contextlib import redirect_stdout
+started=time.monotonic()
+last_report=[0.0]
+def progress(done,total,accepted,rejected):
+ now=time.monotonic()
+ if done in (0,total) or done % 20 == 0 or now-last_report[0]>=30:
+  print(f'Memory validation: {done}/{total}; accepted={accepted}; rejected={rejected}; elapsed={now-started:.1f}s',file=sys.stderr,flush=True)
+  last_report[0]=now
 with redirect_stdout(sys.stderr):
  from nine_grid.memory import MemoryStore
  from ep_driver_navsim.memory import select_memory
- store=MemoryStore(sys.argv[1],None); records=store.snapshot()
- selected,snapshot,selection=select_memory(records,store.snapshot_id,json.loads(sys.argv[2]),json.loads(sys.argv[3]))
- if not selected: raise ValueError('No compatible evaluation-disjoint memory remains')
+ logs,tokens=json.loads(sys.argv[2]),json.loads(sys.argv[3])
+ store=MemoryStore(sys.argv[1],None)
+ records=store.snapshot(workers=int(sys.argv[4]),progress=progress)
+ print('Memory provenance: checking evaluation-source disjointness',file=sys.stderr,flush=True)
+ selected,snapshot,selection=select_memory(records,store.snapshot_id,logs,tokens)
+ if not selected:
+  raise ValueError('No compatible evaluation-disjoint memory remains; loaded='+str(len(records))
+                   +'; reader_rejected='+str(len(store.audit))+'; examples='+str(store.audit[:3]))
+ cache=None
+ if sys.argv[5]:
+  from ep_driver_interplan.memory_snapshot import save_frozen_memory
+  print('Memory snapshot: writing authenticated runtime features and text',file=sys.stderr,flush=True)
+  cache=save_frozen_memory(selected,store.snapshot_id,snapshot,selection,store.audit,sys.argv[5],logs,tokens,sys.argv[6])
 print(json.dumps(dict(memory_source_snapshot_id=store.snapshot_id,memory_snapshot_id=snapshot,
-                     selected_records=len(selected),selection=selection)))
+                     selected_records=len(selected),selection=selection,
+                     reader_rejected_records=store.audit,validation_seconds=time.monotonic()-started,
+                     source_sha256=sys.argv[6],cache=cache)))
 """
-    result = subprocess.run([settings["numerical_python"], "-c", code, settings["memory_read_dir"],
-                             json.dumps(inventory["evaluation_logs"]),
-                             json.dumps(inventory["evaluation_base_tokens"])],
-                            env=runtime_environment(settings), cwd=ROOT,
-                            capture_output=True, text=True, timeout=300)
-    if result.returncode:
-        raise ValueError("Cannot freeze the read-only memory library: " + result.stderr[-2000:])
-    return json.loads(result.stdout)
+    command = [settings["numerical_python"], "-u", "-c", code, settings["memory_read_dir"],
+               json.dumps(inventory["evaluation_logs"]), json.dumps(inventory["evaluation_base_tokens"]),
+               str(settings.get("memory_workers", 4)), str(cache_dir) if cache_dir is not None else "",
+               source_fingerprint()]
+    env = runtime_environment(settings)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env[key] = "1"
+    timeout = settings.get("memory_timeout_s", 1800)
+    print(f"Validating complete read-only memory library; workers={command[-3]}, deadline={timeout}s",
+          file=sys.stderr, flush=True)
+    process = subprocess.Popen(command, env=env, cwd=ROOT, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    output, errors = [], deque(maxlen=30)
+
+    def drain_stdout():
+        for line in process.stdout:
+            output.append(line)
+
+    def drain_stderr():
+        for line in process.stderr:
+            errors.append(line.rstrip())
+            print(line, end="", file=sys.stderr, flush=True)
+
+    readers = [threading.Thread(target=drain_stdout, daemon=True),
+               threading.Thread(target=drain_stderr, daemon=True)]
+    for thread in readers:
+        thread.start()
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()  # Only this invocation's validation child, never a service.
+        process.wait()
+        raise ValueError(f"Memory validation exceeded {timeout}s; no simulation was started. "
+                         + "Last progress: " + " | ".join(errors)[-1500:]) from None
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        raise
+    finally:
+        for thread in readers:
+            thread.join()
+        process.stdout.close()
+        process.stderr.close()
+    if process.returncode:
+        raise ValueError("Cannot authenticate the read-only memory library: "
+                         + " | ".join(errors)[-2000:])
+    return json.loads("".join(output))
 
 
 def inspect_model_participation(output_dir):
@@ -396,10 +469,21 @@ raise SystemExit(0 if result['complete'] else 2)
 def evaluate(settings, audit):
     if not audit["ready"]:
         raise ValueError("Preflight did not pass; no model or simulation was started")
-    memory = audit.get("frozen_memory") or freeze_memory(settings, audit["inventory"])
     output = Path(settings["output_dir"])
     # An interrupted run is evidence. Never overwrite it or silently mix repetitions.
     output.mkdir(parents=True, exist_ok=False)
+    try:
+        memory = freeze_memory(settings, audit["inventory"], output / "memory_snapshot")
+        if not memory.get("cache"):
+            raise ValueError("Authenticated runtime memory snapshot was not created")
+        if memory.get("source_sha256") != source_fingerprint():
+            raise ValueError("Source changed during memory authentication; no simulation was started")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        (output / "evaluation_status.json").write_text(json.dumps(dict(
+            complete=False, official_simulation_complete=False, stage="memory_validation",
+            errors=[str(exc)], simulation_started=False), ensure_ascii=False, indent=2), encoding="utf-8")
+        raise
+    audit = dict(audit, frozen_memory=memory)
     profile = dict(audit["official_profile"])
     profile["evaluation_base_tokens"] = audit["inventory"]["evaluation_base_tokens"]
     parameters = planning_parameters(read_json(settings["parameters"]), profile,
@@ -410,16 +494,19 @@ def evaluate(settings, audit):
     parameter_path = output / "planning_parameters.json"
     parameter_path.write_text(json.dumps(parameters, ensure_ascii=False, indent=2), encoding="utf-8")
     frozen = dict(settings, parameters=str(parameter_path), source_parameters=settings["parameters"],
-                  source_sha256=source_fingerprint(),
+                  source_sha256=memory["source_sha256"],
                   config_file_sha256={key: sha256_file(settings[key]) for key in
                                       ("parameters", "models_config", "prompts_config")})
     frozen["frozen_parameters_sha256"] = sha256_file(parameter_path)
+    frozen["frozen_memory_cache"] = memory["cache"]
+    frozen["memory_runtime_mode"] = "run_shared"
     settings_path = output / "runtime_settings.json"
     settings_path.write_text(json.dumps(frozen, ensure_ascii=False, indent=2), encoding="utf-8")
     command = build_command(settings, audit["databases"]["db_files"], output)
     manifest = dict(audit, command=command, started_wall_time=time.time(), memory=memory,
                     source_sha256=frozen["source_sha256"],
                     official_metrics_modified=False, memory_write_enabled=False,
+                    memory_runtime_policy="authenticate_source_once_load_snapshot_once_per_evaluation",
                     semantic_hz=1, internal_quality_is_official_score=False)
     (output / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     env = runtime_environment(settings)
@@ -446,7 +533,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         settings = load_settings(args.config)
-        audit = preflight(settings)
+        # evaluate authenticates the source library once and saves its actual
+        # runtime content. One run-scoped worker loads the snapshot once;
+        # each scenario gets fresh planning state using that resident memory.
+        audit = preflight(settings, check_memory=args.command == "check")
         if args.command == "check":
             print(json.dumps(audit, ensure_ascii=False, indent=2))
             return 0 if audit["ready"] else 2

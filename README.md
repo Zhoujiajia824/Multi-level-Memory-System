@@ -14,6 +14,8 @@ python scripts/run_interplan.py evaluate --config config/interplan.local.json
 
 官方SDK提交固定为`a85024a48935c92ec0d7c2a8cc2e583d01514469`。完整运行前检查官方7个nuPlan DB和基础token；NAVSIM日志不能替代这些DB。源码、提示词、模型角色配置及记忆快照在运行时冻结，输出目录不覆盖已有任务。官方输出包含仿真回放/nuBoard所需日志、指标parquet和`runner_report.parquet`；本方法另留模型请求、反思、候选、时延与场景关联证据。只有80个场景全部完成且官方汇总完整才标为整套完成。
 
+完整记忆认证默认使用4个有界读取线程，并持续显示进度；`memory_workers`支持1至8，`memory_timeout_s`默认1800秒。所有声明资产（包括未来证据和人工审核）仍验哈希，单条记录复用已认证字节以减少重复读取。每次`evaluate`只完整认证原库一次，在本轮输出的`memory_snapshot/`保存合格记录、文本和检索数组；全轮共用一个常驻数值进程，首次使用时核对并加载快照一次，后续80场景和检索均复用内存，不重扫原库或重验快照文件。换场景重新创建MPC、预测器、导航与决策状态，仅只读记忆共享；请求和日志仍逐场绑定，通信失败不静默重启。全轮工作日志在`ep_plan/_runtime/worker.log`，每场证据仍在各自`ep_plan/simulation_*/`。快照不含可执行pickle，不缩小记忆集合，也不修改原发布库；首次加载缺失或篡改时明确失败。独立`check`也会完整验库；日常直接运行带内置预检的`evaluate`即可，先`check`再`evaluate`属于两次独立认证。
+
 当前闭环图像仅由模拟状态生成BEV，不使用偏离后的原始日志RGB。暂不支持对向借道走廊；不会倒转物理车道或修改评分来掩盖这一限制。接口与离线回归通过不代表真实80场景驾驶已验证。下文保留继承的NAVSIM/Highway说明，仅用于原入口追溯。
 
 ## 继承的NAVSIM与Highway入口

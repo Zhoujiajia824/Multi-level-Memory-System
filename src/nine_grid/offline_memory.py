@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 import math
@@ -30,6 +32,8 @@ SECTIONS = ('当前情境', '后续过程', '驾驶行为及依据', '警惕对�
 SEMANTIC_SECTIONS = ('驾驶场景', '八向环境', '关键交互', '可能演化', '关注对象与区域',
                      '驾驶判断', '实际行为与结果', '驾驶经验')
 DIRECTIONS = ('前方', '后方', '左侧', '右侧', '左前', '右前', '左后', '右后')
+RECORD_CACHE_BYTES = 128 * 1024 * 1024
+HASH_BLOCK_BYTES = 1024 * 1024
 
 
 def _sha(value):
@@ -87,6 +91,94 @@ def _path(root, relative):
     if not target.is_relative_to(root):
         raise ValueError('离线资产路径越出冻结库')
     return target
+
+
+def _read_options(workers, progress):
+    if type(workers) is not int or not 1 <= workers <= 16:
+        raise ValueError('读库并发数必须是1至16的整数')
+    if progress is not None and not callable(progress):
+        raise ValueError('读库进度回调必须可调用')
+
+
+class _CheckedAssets:
+    """One record's authenticated byte view, with a bounded, short-lived cache.
+
+    Every declared asset is hashed. Large evidence that is only authenticated
+    is streamed instead of materialized; consumed bytes always match the same
+    declared digest. Nothing is cached across records, snapshots or processes.
+    """
+    def __init__(self, root, checksums, limit=None):
+        self.root, self.checksums = filesystem_path(root), checksums
+        self.limit = RECORD_CACHE_BYTES if limit is None else limit
+        if type(self.limit) is not int or self.limit < 0:
+            raise ValueError('单条经验字节缓存上限非法')
+        self._cache = OrderedDict()
+        self._digests = {}
+        self.cached_bytes = 0
+        self.peak_cached_bytes = 0
+
+    def _expected(self, relative):
+        if relative not in self.checksums or not isinstance(self.checksums[relative], str):
+            raise ValueError('离线资产缺少哈希：' + str(relative))
+        return self.checksums[relative]
+
+    def _remember(self, relative, value):
+        if len(value) > self.limit:
+            return
+        old = self._cache.pop(relative, None)
+        if old is not None:
+            self.cached_bytes -= len(old)
+        while self._cache and self.cached_bytes + len(value) > self.limit:
+            _, discarded = self._cache.popitem(last=False)
+            self.cached_bytes -= len(discarded)
+        self._cache[relative] = value
+        self.cached_bytes += len(value)
+        self.peak_cached_bytes = max(self.peak_cached_bytes, self.cached_bytes)
+
+    def verify(self, relative):
+        expected = self._expected(relative)
+        if relative in self._digests:
+            return self._digests[relative]
+        path = _path(self.root, relative)
+        digest = hashlib.sha256()
+        pieces, size, cacheable = [], 0, self.limit > 0
+        with path.open('rb') as stream:
+            while True:
+                block = stream.read(HASH_BLOCK_BYTES)
+                if not block:
+                    break
+                digest.update(block)
+                size += len(block)
+                if cacheable and size <= self.limit:
+                    pieces.append(block)
+                else:
+                    pieces.clear()
+                    cacheable = False
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise ValueError('离线资产缺失或校验不符：' + relative)
+        self._digests[relative] = actual
+        if cacheable:
+            self._remember(relative, b''.join(pieces))
+        return actual
+
+    def digest(self, relative):
+        return self.verify(relative)
+
+    def checked(self, relative):
+        self._expected(relative)
+        if relative in self._cache:
+            self._cache.move_to_end(relative)
+            return self._cache[relative]
+        # An evicted or oversized consumed asset is authenticated again. The
+        # digest cache never grants access to newly read, unverified bytes.
+        data = _path(self.root, relative).read_bytes()
+        actual = _sha(data)
+        if actual != self.checksums[relative]:
+            raise ValueError('离线资产缺失或校验不符：' + relative)
+        self._digests[relative] = actual
+        self._remember(relative, data)
+        return data
 
 
 def is_offline_library(root):
@@ -149,8 +241,10 @@ def _experience_text(experience, protocol, maximum):
     return text
 
 
-def read_snapshot(root, check_dino_identity, *, allow_test_features=False, invalidated=()):
+def read_snapshot(root, check_dino_identity, *, allow_test_features=False, invalidated=(),
+                  workers=1, progress=None):
     """返回已加载内容和逐条拒绝审计；清单损坏则拒绝整库。"""
+    _read_options(workers, progress)
     root = filesystem_path(root)
     manifest_bytes = (root / 'manifest.json').read_bytes()
     manifest, freeze = _json(manifest_bytes), _json((root / 'freeze.json').read_bytes())
@@ -171,15 +265,43 @@ def read_snapshot(root, check_dino_identity, *, allow_test_features=False, inval
         seen.add(identity)
     records, audit = [], []
     invalidated = set(invalidated)
-    for item in entries:
+    if progress is not None:
+        progress(0, len(entries), 0, 0)
+
+    def read_one(item):
         try:
             record = _read_record(root, item, check_dino_identity, allow_test_features)
             if (record['id'], record['revision']) in invalidated or (record['id'], None) in invalidated:
-                audit.append({'id': record['id'], 'reason': '经验已停用'})
-            else:
-                records.append(record)
+                return None, {'id': record['id'], 'reason': '经验已停用'}
+            return record, None
         except (ValueError, KeyError, TypeError, OSError, OverflowError, BadZipFile, EOFError) as error:
-            audit.append({'path': str(root / item['path']), 'reason': str(error)})
+            return None, {'path': str(root / item['path']), 'reason': str(error)}
+
+    def append_result(result):
+        record, rejection = result
+        if rejection is not None:
+            audit.append(rejection)
+        else:
+            records.append(record)
+        if progress is not None:
+            progress(len(records) + len(audit), len(entries), len(records), len(audit))
+
+    if workers == 1:
+        for item in entries:
+            append_result(read_one(item))
+    else:
+        # map() submits an entire iterable eagerly on supported Python versions.
+        # Keep at most `workers` records in flight and consume in manifest order.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            remaining = iter(entries)
+            pending = deque()
+            for _ in range(min(workers, len(entries))):
+                pending.append(pool.submit(read_one, next(remaining)))
+            while pending:
+                append_result(pending.popleft().result())
+                item = next(remaining, None)
+                if item is not None:
+                    pending.append(pool.submit(read_one, item))
     return records, audit
 
 
@@ -192,17 +314,12 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
     if not isinstance(sums, dict) or not sums:
         raise ValueError('离线资产校验映射缺失')
 
-    def checked(relative):
-        if relative not in sums or not isinstance(sums[relative], str):
-            raise ValueError('离线资产缺少哈希：' + str(relative))
-        data = _path(folder, relative).read_bytes()
-        if _sha(data) != sums[relative]:
-            raise ValueError('离线资产缺失或校验不符：' + relative)
-        return data
+    assets_checked = _CheckedAssets(folder, sums)
+    checked, checked_digest = assets_checked.checked, assets_checked.digest
 
     # 全部证据（含未来与审核）都检查；真正参与查询的数组只读取evidence/0。
     for name in sums:
-        checked(name)
+        assets_checked.verify(name)
     metadata = checked('record.json')
     record = _json(metadata)
     if (record.get('protocol') != LIBRARY_PROTOCOL or record.get('record_origin') != 'offline_retrospective'
@@ -223,7 +340,7 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
         or task.get('anchor_frame_id') != record['frame_id'] or not _same_time(task.get('anchor_time_s'),record['time'])
         or draft.get('task_id') != record['id'] or draft.get('protocol') != LIBRARY_PROTOCOL
         or review.get('decision') != 'approve' or not isinstance(review.get('reviewer'), str)
-        or not review['reviewer'].strip() or review.get('draft_sha256') != _sha(checked('audit/experience.json'))):
+        or not review['reviewer'].strip() or review.get('draft_sha256') != checked_digest('audit/experience.json')):
         raise ValueError('离线人工审核或原帧绑定不符')
     timeline = task['timeline']
     if [row['offset_s'] for row in timeline] != [0., 1., 2., 3.]:
@@ -231,7 +348,7 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
     tolerance=task.get('sampling',{}).get('time_tolerance_s')
     if not _number(tolerance) or tolerance<0:
         raise ValueError('离线证据缺少有效的时间采样容限')
-    evidence_hashes = {'task': _digest(task), 'supervision': _sha(checked('audit/supervision.json'))}
+    evidence_hashes = {'task': _digest(task), 'supervision': checked_digest('audit/supervision.json')}
     declared = record.get('evidence')
     if not isinstance(declared, list) or len(declared) != 4:
         raise ValueError('离线证据清单缺失')
@@ -243,7 +360,7 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
         names = ['features.json', 'scene.json'] + ([row['native_image']] if row.get('native_image') else [])
         if not row.get('native_image'):
             raise ValueError('离线原生图像证据缺失')
-        evidence_hashes[str(row['offset_s'])] = {name: _sha(checked(f'evidence/{i}/{name}')) for name in names}
+        evidence_hashes[str(row['offset_s'])] = {name: checked_digest(f'evidence/{i}/{name}') for name in names}
         evidence_meta=_json(checked(f'evidence/{i}/features.json'))
         scene=_json(checked(f'evidence/{i}/scene.json'))
         if (evidence_meta.get('frame_id')!=row['frame_id'] or scene.get('frame_id')!=row['frame_id']
@@ -282,14 +399,14 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
         if (original_record.get('id')!=record['id'] or original_record.get('frame_id')!=record['frame_id']
             or original_draft.get('task_id')!=record['id'] or original_draft.get('annotation')!=draft.get('annotation')
             or original_review.get('decision')!='approve'
-            or original_review.get('draft_sha256')!=_sha(original_draft_bytes)
+            or original_review.get('draft_sha256')!=checked_digest(derivation['source_draft'])
             or original_record.get('experience')!=original_draft.get('experience')
             or original_meta.get('representation_version')!=derivation['source_version']
             or original_meta.get('frame_id')!=record['frame_id'] or not _same_time(original_meta.get('time'),record['time'])):
             raise ValueError('离线重建前的情境、答案或审核绑定不符')
         old_hashes = dict(evidence_hashes)
         old_hashes[str(timeline[0]['offset_s'])] = {
-            name:_sha(checked(original_dir+'/'+name)) for name in ['features.json','scene.json',timeline[0]['native_image']]}
+            name:checked_digest(original_dir+'/'+name) for name in ['features.json','scene.json',timeline[0]['native_image']]}
         old_digest=_digest(old_hashes)
         if (original_review.get('evidence_digest')!=old_digest
             or original_record.get('evidence_digest_at_review')!=old_digest
@@ -300,7 +417,7 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
             raise ValueError('离线重建原模型输入资产索引不合法')
         for key,relative in original_meta.get('paths',{}).items():
             _path(folder/original_dir,relative)
-            if _sha(checked(original_dir+'/'+relative))!=original_meta.get('sha256',{}).get(key):
+            if checked_digest(original_dir+'/'+relative)!=original_meta.get('sha256',{}).get(key):
                 raise ValueError('离线重建原模型输入资产校验失败：'+key)
     annotation_id = draft.get('annotation')
     if not isinstance(annotation_id, str) or not re.fullmatch('[0-9a-f]{64}', annotation_id):
@@ -353,7 +470,7 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
     def feature_bytes(key):
         _path(folder/'evidence/0',paths[key])
         value = checked(f'evidence/0/{paths[key]}')
-        if _sha(value) != data['sha256'].get(key):
+        if checked_digest(f'evidence/0/{paths[key]}') != data['sha256'].get(key):
             raise ValueError('离线特征内部资产校验不符：' + key)
         return value
     # 校验所有特征资产，数组从这一次校验的字节读取，避免检查后又读取另一版本。
@@ -390,7 +507,7 @@ def _read_record(root, item, check_dino_identity, allow_test_features):
                    for name, report in eligibility['channels'].items()]
         raise ValueError('离线经验没有有效检索通道：' + '；'.join(reasons))
     record.update(text=text, offline_text=text, checksums=sums, _representations=reps,
-                  _asset_root=str(folder), _metadata_sha256=_sha(metadata),
+                  _asset_root=str(folder), _metadata_sha256=checked_digest('record.json'),
                   retrieval_metric_version=data['retrieval_metric_version'],
                   dino_signature=data['dino_signature'], reader_protocol=READER_PROTOCOL,
                   retrieval_eligibility=eligibility)
