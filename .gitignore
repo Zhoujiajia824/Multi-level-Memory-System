@@ -4,6 +4,7 @@
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/AGENTS.md
 !/environment.yml
 !/pyproject.toml
 !/requirements.txt
@@ -41,6 +42,8 @@
 !/scripts/check_grid_memory_io.py
 !/scripts/check_grid_vector_retrieval.py
 !/scripts/run_highway.py
+!/scripts/inspect_fail2drive_vehicle.py
+!/scripts/calibrate_fail2drive_vehicle.py
 !/scripts/capture_highway.py
 !/scripts/memory_admin.py
 
@@ -49,6 +52,9 @@
 !/src/nine_grid/
 /src/nine_grid/*
 !/src/nine_grid/*.py
+!/src/ep_driver_fail2drive/
+/src/ep_driver_fail2drive/*
+!/src/ep_driver_fail2drive/*.py
 
 # 仅发布运行需要的DINOv2 Base，权重由Git LFS管理。
 /models/*
@@ -63,6 +69,7 @@
 
 # 以下文件不删除，只在本地保存。
 /tests/
+/test/
 /docs/
 !/docs/
 /docs/*
