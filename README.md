@@ -18,6 +18,8 @@ python scripts/run_interplan.py evaluate --config config/interplan.local.json
 
 当前闭环图像仅由模拟状态生成BEV，不使用偏离后的原始日志RGB。暂不支持对向借道走廊；不会倒转物理车道或修改评分来掩盖这一限制。接口与离线回归通过不代表真实80场景驾驶已验证。下文保留继承的NAVSIM/Highway说明，仅用于原入口追溯。
 
+任务终点按官方`PlannerInitialization.mission_goal`在完整有序公共路线内关联，不能假设它位于最后一个roadblock：官方短场景目标可以早于完整日志路线末端。导航保留原终点、方向、距离门槛和完整路线证据，仅使用到目标对应出现位置的路线前缀；重复路段固定有序出现，不按空间近邻跳圈。`route_association`记录`goal_route_index`、`goal_roadblock_id`与关联残差。刚越过目标车道直接后继的一帧采用有界减速请求，是否到达仍由官方仿真判定。
+
 ## 继承的NAVSIM与Highway入口
 
 本分支从 `EP-Driver@f91af2d` 创建，共享算法与模型提示同步至 `EP-Driver@6b4853d`，包含 `development-1.3.0-bev-perception-lane-all-planning` 对象范围与统一候选对象输入更新，复用五次参考、Frenet APF、MPC、BEV/OCC、八向张量、DINO、参照规划与质量诊断。下面的 Highway 指令保留用于原算法回归；NAVSIM 使用 `scripts/run_navsim.py`。

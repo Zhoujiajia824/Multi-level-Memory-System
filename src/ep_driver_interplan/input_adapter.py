@@ -104,6 +104,7 @@ class InterplanInputAdapter:
         self.previous_time_us = None
         self.previous_lane_id = None
         self.route_cursor = 0
+        self._goal_binding = None
         self.objects = {}
         self._lane_cache = {}
         self._route_blocks = {}
@@ -231,33 +232,93 @@ class InterplanInputAdapter:
         return key, dict(projection_residual_m=residual, lane_s_m=arc,
                          valid=True, source="actual_current_pose_native_map")
 
-    def _navigation(self, ego, lanes):
-        current = lanes[ego.lane_id]
-        block = str(self.objects[current.id].get_roadblock_id())
-        indices = [i for i, key in enumerate(self.public_order) if key == block and i >= self.route_cursor]
-        if not indices:
-            # A registered pose may sit on the immediate predecessor of the
-            # first public roadblock. Require a real directed map edge.
-            target = self.public_order[self.route_cursor]
-            if target not in {str(item.id) for item in self._block(block).outgoing_edges}:
-                raise ValueError("Ego left the ordered public route; no arbitrary global route projection")
-            order = [block] + self.public_order[self.route_cursor:]
-        else:
-            self.route_cursor = min(indices)
-            order = self.public_order[self.route_cursor:]
-        groups = {key: str(self.objects[key].get_roadblock_id()) for key in lanes}
+    def _bind_mission_goal(self, lanes, groups):
+        """Associate the supplied goal with its actual ordered public route.
+
+        interPlan can keep the original full-log roadblock list while supplying
+        a shorter scenario's expert goal. The last roadblock is consequently
+        not necessarily the roadblock containing PlannerInitialization's goal.
+        """
+        if self._goal_binding is not None:
+            return self._goal_binding
         goal_position = np.array([float(self.goal.x), float(self.goal.y)])
-        goal_lanes = [lane for lane in lanes.values() if groups[lane.id] == order[-1]]
+        public = set(self.public_order)
+        goal_lanes = [lane for lane in lanes.values() if groups[lane.id] in public]
         if not goal_lanes:
-            raise ValueError("Mission-goal roadblock has no native lane geometry")
+            raise ValueError("Mission-goal public route has no native lane geometry")
         def goal_rank(lane):
             _, residual, heading = project(lane.center, goal_position)
             difference = abs(_wrap(heading - self.goal.heading))
             return (difference > math.pi / 2, Polygon(lane.polygon).distance(Point(goal_position)),
                     residual, difference, lane.id)
         goal_lane = min(goal_lanes, key=goal_rank)
-        if goal_rank(goal_lane)[0] or goal_rank(goal_lane)[1] > 3.:
+        rank = goal_rank(goal_lane)
+        if rank[0] or rank[1] > 3.:
             raise ValueError("Mission goal cannot be associated with its directed public roadblock")
+        goal_block = groups[goal_lane.id]
+        occurrences = [i for i, key in enumerate(self.public_order) if key == goal_block]
+        # Keep explicitly ordered loops. A repeated goal block is not a reason
+        # to skip the intervening route or rebind to a different lap each frame.
+        self._goal_binding = dict(lane_id=goal_lane.id, roadblock_id=goal_block,
+            route_index=occurrences[-1], matching_route_indices=occurrences,
+            polygon_distance_m=rank[1], baseline_residual_m=rank[2], heading_error_rad=rank[3],
+            policy="original_goal_geometry_direction_and_last_ordered_roadblock_occurrence")
+        return self._goal_binding
+
+    def _goal_exit_boundary(self, ego, lanes, goal_lane, groups, binding):
+        """Handle the one observed step before the official goal-stop check.
+
+        Official interPlan asks for a trajectory before propagate() checks the
+        current state against its goal. This is a bounded directed transition,
+        not permission to resume a route suffix or claim official completion.
+        """
+        current = lanes[ego.lane_id]
+        distance = float(np.linalg.norm(ego.position - [self.goal.x, self.goal.y]))
+        limit = max(ego.length, .2 * float(np.linalg.norm(ego.velocity)) + ego.length / 2)
+        if (self.route_cursor != binding["route_index"] or self.previous_lane_id != goal_lane.id
+                or current.id not in goal_lane.successors
+                or groups[current.id] == binding["roadblock_id"]
+                or np.linalg.norm(goal_lane.center[-1] - current.center[0]) > 2.
+                or distance > limit):
+            return None
+        route = current.center.copy()
+        arc, residual, _ = project(route, ego.position)
+        if arc > limit:
+            return None
+        return route, [current.id], groups, dict(route_s=arc, projection_residual_m=residual,
+            valid=True, route_cursor=self.route_cursor, public_roadblock_ids=self.public_order,
+            selected_navigation_lane_ids=[current.id], source="observed_directed_goal_exit_boundary",
+            goal_world=[float(self.goal.x), float(self.goal.y), float(self.goal.heading)],
+            goal_lane_id=goal_lane.id, goal_route_index=binding["route_index"],
+            goal_roadblock_id=binding["roadblock_id"], goal_association=dict(binding),
+            goal_exit_pending_official_check=True,
+            adjacent_navigation_intent=dict(source="public_mission_goal_boundary",
+                source_lane_id=current.id, goal_lane_id=goal_lane.id, remaining_lane_changes=0,
+                candidate_remaining_lane_changes={}, next_lane_id=None, next_direction=None))
+
+    def _navigation(self, ego, lanes):
+        current = lanes[ego.lane_id]
+        block = str(self.objects[current.id].get_roadblock_id())
+        groups = {key: str(self.objects[key].get_roadblock_id()) for key in lanes}
+        binding = self._bind_mission_goal(lanes, groups)
+        goal_lane = lanes[binding["lane_id"]]
+        exit_boundary = self._goal_exit_boundary(ego, lanes, goal_lane, groups, binding)
+        if exit_boundary is not None:
+            return exit_boundary
+        end = binding["route_index"] + 1
+        indices = [i for i in range(self.route_cursor, end) if self.public_order[i] == block]
+        if not indices:
+            # Only a real immediate predecessor may join the retained route.
+            # A discarded suffix or an earlier lap must not become a new route.
+            if block in self.public_order:
+                raise ValueError("Ego left the retained ordered route to the original mission goal")
+            target = self.public_order[self.route_cursor]
+            if target not in {str(item.id) for item in self._block(block).outgoing_edges}:
+                raise ValueError("Ego left the ordered public route; no arbitrary global route projection")
+            order = [block] + self.public_order[self.route_cursor:end]
+        else:
+            self.route_cursor = min(indices)
+            order = self.public_order[self.route_cursor:end]
         # Separate mission routing from the *current* geometric reference.
         # A final goal three lanes away must not become today's Frenet source.
         nodes = {(index, key) for index, roadblock in enumerate(order)
@@ -338,7 +399,9 @@ class InterplanInputAdapter:
             valid=True, route_cursor=self.route_cursor, public_roadblock_ids=self.public_order,
             selected_navigation_lane_ids=ids, source="directed_public_route_and_mission_goal",
             goal_world=[float(self.goal.x), float(self.goal.y), float(self.goal.heading)],
-            goal_lane_id=goal_lane.id, adjacent_navigation_intent=intent)
+            goal_lane_id=goal_lane.id, goal_route_index=binding["route_index"],
+            goal_roadblock_id=binding["roadblock_id"], goal_association=dict(binding),
+            adjacent_navigation_intent=intent)
 
     @staticmethod
     def _adjacent_valid(source, target, position=None):
@@ -487,6 +550,8 @@ class InterplanInputAdapter:
         route, ids, groups, navigation = self._navigation(ego, lanes)
         actors, ignored = self._actors(observation, time_s, lanes)
         rules = self._rules(current_input.traffic_light_data, lanes, route, ids, ego, crosswalks, timestamp_us)
+        if navigation.get("goal_exit_pending_official_check"):
+            rules["desired_speed"] = 0.
         self.previous_time_us = timestamp_us
         self.previous_lane_id = ego.lane_id
         acceleration = float(np.dot(ego.acceleration, [math.cos(ego.heading), math.sin(ego.heading)]))
