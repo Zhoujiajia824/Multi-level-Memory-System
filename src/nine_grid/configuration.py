@@ -281,10 +281,15 @@ def validate_config(config):
         if isinstance(FIXED_CONTRACT[group],dict) and group in result and not isinstance(result[group],dict):
             raise ValueError(f'{group} 必须为对象')
     fixed=FIXED_CONTRACT
-    if result.get('platform') in ('carla','navsim'):
+    if result.get('platform') in ('carla','navsim','interplan'):
         # CARLA及NAVSIM特权基线显式采用范围真值，不套用传感器遮挡权限。
         fixed=copy.deepcopy(FIXED_CONTRACT)
         fixed['perception']['fully_occluded_in_current_planning']=True
+        if result.get('platform') == 'interplan':
+            # The interPlan adapter synchronously evaluates a same-frame
+            # reflection before submitting one trajectory to the official
+            # controller. Existing simulator/background policies stay fixed.
+            fixed['execution']['reflection_control_effect']='same_frame_quality_non_degrading'
     _check_fixed(result,fixed)
     from .planning_objects import validate_planning_object_config
     result['planning_objects']=validate_planning_object_config(result.get('planning_objects'))
@@ -472,8 +477,8 @@ def validate_config(config):
         validate_scenario_settings(settings,name)
         if 'env_id' in settings and settings['env_id']!=env_ids[name]:raise ValueError(f'{name} 的环境实现固定为 {env_ids[name]}')
     platform = result.get('platform', 'highway')
-    if platform not in ('highway', 'carla', 'navsim'):
-        raise ValueError('platform仅支持highway、carla或navsim')
+    if platform not in ('highway', 'carla', 'navsim', 'interplan'):
+        raise ValueError('platform仅支持highway、carla、navsim或interplan')
     if platform == 'highway':
         highway_settings(result,result.get('scenario','highway'))
     return result

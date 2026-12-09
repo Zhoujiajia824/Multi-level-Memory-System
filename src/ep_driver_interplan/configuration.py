@@ -1,0 +1,137 @@
+"""Frozen official benchmark conditions; EP-Plan settings are kept separate.
+
+This module stays importable in the official SDK's Python environment. Heavy
+numerical validation is imported only by the numerical worker.
+"""
+import copy
+import hashlib
+import json
+import math
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PROFILE = ROOT / "config" / "interplan" / "official.json"
+
+
+def read_json(path):
+    with Path(path).open(encoding="utf-8-sig") as handle:
+        return json.load(handle)
+
+
+def load_profile(path=PROFILE):
+    profile = read_json(path)
+    expected = dict(protocol="interplan-official-80-ep-plan-1", seed=0,
+                    scenario_filter="interplan10", scenario_count=80,
+                    scenario_duration_s=30.0,
+                    simulation="default_interplan_benchmark",
+                    observation="idm_modified_agents_observation",
+                    ego_controller="two_stage_controller",
+                    metric_aggregator="benchmark_weighted_average")
+    for name, value in expected.items():
+        if type(profile.get(name)) is not type(value) or profile[name] != value:
+            raise ValueError("Official interPlan condition changed: " + name)
+    if len(profile.get("evaluation_logs", [])) != 7:
+        raise ValueError("The official 80-scene log inventory must contain seven logs")
+    return profile
+
+
+def planning_parameters(parameters, profile=None, dino_model=None, dino_device="cpu"):
+    """Prepare this planner, without replacing official simulation conditions."""
+    profile = load_profile() if profile is None else profile
+    config = copy.deepcopy(parameters)
+    config.update(platform="interplan", scenario="interplan",
+                  parameter_version="interplan-ep-plan-1.0")
+    config.pop("navsim_execution", None)
+    config.pop("navsim_execution_refinement", None)
+    config["clock"].update(physics_hz=10, planner_hz=10, fast_hz=1, episode_seconds=30)
+    config["mpc"].update(horizon_steps=30, step_s=0.1)
+    config["prediction"].update(horizon_s=3.0, step_s=0.1, diagnostic_horizon_s=3.9)
+    config["quality"]["minimum_score"] = 0.7
+    config["quality"]["weights"] = dict(progress=5, ttc=5, comfort=2)
+    config["perception"]["fully_occluded_in_current_planning"] = True
+    config["memory"].update(read_enabled=True, write_enabled=False, mode="formal")
+    config["models"].update(fast_backend="server", reflection_backend="server")
+    config["execution"]["reflection_control_effect"] = "same_frame_quality_non_degrading"
+    config["dino"]["model"] = str(Path(dino_model or config["dino"]["model"]).resolve())
+    config["dino"].update(device=dino_device, local_files_only=True)
+    config["diagnostics"].update(enabled=True, dino=True)
+    config["interplan"] = dict(
+        protocol=profile["protocol"], seed=0, model_identity="Qwen3-VL-32B",
+        semantic_hz=1, reflection_threshold=0.7,
+        reflection_trigger="valid_finite_candidate_score_below_threshold",
+        reflection_budget="once_per_source_frame", memory_read_only=True,
+        evaluation_logs=profile["evaluation_logs"],
+        evaluation_tokens=profile.get("evaluation_base_tokens", []),
+        image_condition="current_simulated_bev_only_no_logged_rgb",
+        unimplemented_maneuvers=["temporary_oncoming_lane_borrowing"],
+        numerical_integration_substep_s=0.02)
+    return config
+
+
+def load_planning_config(parameters_path, dino_model=None, dino_device="cpu"):
+    from nine_grid.configuration import validate_config
+    source = read_json(parameters_path)
+    if source.get("platform") == "interplan":
+        config = source
+        if dino_model is not None:
+            config["dino"]["model"] = str(Path(dino_model).resolve())
+        config["dino"]["device"] = dino_device
+    else:
+        config = planning_parameters(source, dino_model=dino_model, dino_device=dino_device)
+    config = validate_config(config)
+    check = (config["clock"]["planner_hz"], config["clock"]["fast_hz"],
+             config["mpc"]["horizon_steps"], config["mpc"]["step_s"],
+             config["quality"]["minimum_score"])
+    if check != (10, 1, 30, 0.1, 0.7):
+        raise ValueError("Frozen EP-Plan frequency/horizon/threshold changed")
+    if (config["memory"]["write_enabled"] or not config["memory"]["read_enabled"]
+            or config["execution"]["reflection_control_effect"] != "same_frame_quality_non_degrading"):
+        raise ValueError("The selected full EP-Plan group requires read-only conditional memory reflection")
+    return config
+
+
+def load_model_settings(models_config, prompts_config):
+    import yaml
+    from nine_grid.models import load_system_prompts
+    settings = yaml.safe_load(Path(models_config).read_text(encoding="utf-8-sig"))
+    if not isinstance(settings, dict) or settings.get("model_identity") != "Qwen3-VL-32B":
+        raise ValueError("Declare the actual deployed weights as model_identity: Qwen3-VL-32B")
+    prompts = load_system_prompts(prompts_config)
+    roles = {}
+    for role in ("fast", "reflection"):
+        row = copy.deepcopy(settings.get(role, {}))
+        if row.get("backend") != "server" or not row.get("model") or not row.get("base_url"):
+            raise ValueError("Both roles must use the configured Qwen3-VL-32B server")
+        if type(row.get("max_tokens")) is not int or row["max_tokens"] < 4096:
+            raise ValueError("Provide an explicit output budget of at least 4096 tokens")
+        timeout = row.get("timeout_s", 180)
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Invalid model request timeout")
+        row.update(system_prompt=prompts[role], model_identity="Qwen3-VL-32B",
+                   model_request_policy=dict(request_timeout_s=timeout,
+                       total_deadline_s=timeout, transport_retry_limit=0))
+        roles[role] = row
+    for key in ("model", "base_url"):
+        if roles["fast"][key] != roles["reflection"][key]:
+            raise ValueError("Decision and reflection must share the declared 32B service: " + key)
+    return roles
+
+
+def sha256_file(path, canonical_newlines=False):
+    data = Path(path).read_bytes()
+    if canonical_newlines:
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
+def source_fingerprint(root=ROOT):
+    """Freeze runnable source without Git state, timestamps or bytecode caches."""
+    root = Path(root)
+    digest = hashlib.sha256()
+    paths = sorted((root / "src").rglob("*.py")) + [
+        root / "scripts/run_interplan.py", root / "config/interplan/official.json",
+        root / "config/interplan/planner/ep_plan_interplan.yaml"]
+    for path in paths:
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()

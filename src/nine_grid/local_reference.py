@@ -208,8 +208,31 @@ class LocalReferenceManager:
 
     def _navigation_change_needed(self, scene, source, target, lanes):
         """当前车道无法继续既定导航时，优先选择可接入的合法邻道。"""
+        intent = self._interplan_navigation(scene, source)
+        if intent is not None and target.id == intent['next_lane_id']:
+            count = intent['candidate_remaining_lane_changes'].get(target.id)
+            if (target.id in (source.left, source.right) and type(count) is int
+                    and count == intent['remaining_lane_changes']-1):
+                # This grants navigation priority only. _legal, observed gaps,
+                # predicted occupancy and MPC constraints still have to pass.
+                return True
         return (not self._navigation_compatible(scene,source,source,lanes)
                 and self._navigation_compatible(scene,source,target,lanes))
+
+    @staticmethod
+    def _interplan_navigation(scene, source):
+        if scene.scenario != 'interplan':
+            return None
+        intent = scene.diagnostics.get('interplan_navigation')
+        if not isinstance(intent, dict):
+            return None
+        if (intent.get('source_lane_id') != source.id or source.id != scene.ego.lane_id
+                or intent.get('goal_lane_id') != scene.diagnostics.get('mission_goal_lane_id')
+                or type(intent.get('remaining_lane_changes')) is not int
+                or intent['remaining_lane_changes'] < 0
+                or not isinstance(intent.get('candidate_remaining_lane_changes'), dict)):
+            return None
+        return intent
 
     def _right_overtake_reason(self, scene, source, target, lanes, traffic=None):
         """限制绕过慢前车的右侧超车，不把普通右变道或归右一并禁止。"""
@@ -489,6 +512,14 @@ class LocalReferenceManager:
                 # 无收益的返回不应被“超车收益”门槛卡住。安全等效时允许归右，
                 # 无须先有左变道历史；但不能覆盖导航必需或更好的合法超车候选。
                 keep_right = key == current.right and gain >= -1e-9
+                intent = self._interplan_navigation(scene, current)
+                if keep_right and intent is not None:
+                    count = intent['candidate_remaining_lane_changes'].get(key)
+                    if count is None or count > intent['remaining_lane_changes']:
+                        # Do not abandon an explicitly required goal lane for
+                        # a zero-benefit keep-right maneuver. Actual obstacle
+                        # avoidance with a positive gain remains a candidate.
+                        keep_right = False
                 priority = (3 if navigation_required else 2 if gain > self.p['minimum_gain_mps']+1e-9
                             else 1 if keep_right else 0)
                 item = {"lane_id": key, "source": "base", **traffic, "gain_mps": float(gain),

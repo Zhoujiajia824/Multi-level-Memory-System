@@ -21,6 +21,14 @@
 !/config/models.example.yaml
 !/config/navsim.example.json
 !/config/navsim/
+!/config/interplan/
+!/config/models.interplan.example.yaml
+/config/interplan/*
+!/config/interplan/official.json
+!/config/interplan/example.json
+!/config/interplan/planner/
+/config/interplan/planner/*
+!/config/interplan/planner/ep_plan_interplan.yaml
 /config/navsim/*
 !/config/navsim/official_v2_2.json
 !/config/navsim/official_v1_1.json
@@ -35,6 +43,8 @@
 !/scripts/plot_lane_potential.py
 !/scripts/run_highway.py
 !/scripts/run_navsim.py
+!/scripts/run_interplan.py
+!/scripts/prepare_interplan_runtime.py
 !/scripts/export_navsim_test_assets.py
 !/scripts/prepare_navsim_runtime.py
 !/scripts/start_navsim_shared_model.py
@@ -46,6 +56,9 @@
 /src/*
 !/src/nine_grid/
 !/src/ep_driver_navsim/
+!/src/ep_driver_interplan/
+/src/ep_driver_interplan/*
+!/src/ep_driver_interplan/*.py
 /src/ep_driver_navsim/*
 !/src/ep_driver_navsim/*.py
 /src/nine_grid/*

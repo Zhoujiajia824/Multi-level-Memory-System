@@ -1,0 +1,460 @@
+"""Manual entry point for the official 80-scene interPlan protocol.
+
+No server, model service, simulator or viewer is started by ``check``. Evaluation
+is launched only by the explicit ``evaluate`` subcommand, after preflight.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+
+import yaml
+
+from .configuration import ROOT, load_profile, planning_parameters, read_json, sha256_file, source_fingerprint
+
+
+PATH_KEYS = ("sdk_python", "numerical_python", "interplan_root", "nuplan_root",
+             "nuplan_data_root", "nuplan_maps_root", "parameters", "models_config",
+             "prompts_config", "memory_read_dir", "dino_model", "output_dir")
+
+
+def load_settings(path):
+    settings = read_json(path)
+    allowed = set(PATH_KEYS) | {"dino_device", "desired_speed_mps", "rpc_timeout_s"}
+    if not isinstance(settings, dict) or set(settings) - allowed:
+        raise ValueError("Unknown interPlan runtime keys; benchmark overrides are not accepted")
+    if set(PATH_KEYS) - set(settings):
+        raise ValueError("Missing runtime paths: " + ", ".join(sorted(set(PATH_KEYS) - set(settings))))
+    for key in PATH_KEYS:
+        if not isinstance(settings[key], str) or not settings[key].strip():
+            raise ValueError("Invalid runtime path: " + key)
+        candidate = Path(settings[key]).expanduser()
+        settings[key] = str((candidate if candidate.is_absolute() else ROOT / candidate).resolve())
+    speed = settings.get("desired_speed_mps", 12.)
+    if type(speed) not in (int, float) or not 0 < speed <= 40:
+        raise ValueError("desired_speed_mps must be finite and in (0,40]")
+    timeout = settings.get("rpc_timeout_s", 900)
+    if type(timeout) not in (int, float) or not 0 < timeout <= 3600:
+        raise ValueError("rpc_timeout_s must be in (0,3600]")
+    settings.setdefault("dino_device", "cpu")
+    settings.setdefault("rpc_timeout_s", 900)
+    settings.setdefault("desired_speed_mps", 12.)
+    return settings
+
+
+def official_inventory(interplan_root, profile=None):
+    profile = load_profile() if profile is None else profile
+    source = Path(interplan_root)
+    revision = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    if revision != profile["revision"]:
+        raise ValueError("Pin the official interPlan checkout to " + profile["revision"])
+    modified = subprocess.run(["git", "-C", str(source), "diff", "HEAD", "--name-only"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    if modified:
+        raise ValueError("Official SDK tracked files were modified; use an unchanged checkout")
+    for name, expected in profile["official_file_sha256_lf"].items():
+        if sha256_file(source / name, canonical_newlines=True) != expected:
+            raise ValueError("Official configuration differs: " + name)
+    filter_path = source / "interplan/planning/script/config/common/scenario_filter/interplan10.yaml"
+    selected = yaml.safe_load(filter_path.read_text(encoding="utf-8"))
+    tokens = selected["scenario_tokens"]
+    logs = selected["log_names"]
+    if len(tokens) != 80 or len(set(tokens)) != 80 or set(logs) != set(profile["evaluation_logs"]):
+        raise ValueError("Official scenario inventory is incomplete or duplicated")
+    return dict(revision=revision, scenario_tokens=tokens, evaluation_logs=logs,
+                evaluation_base_tokens=sorted({token.split("-", 1)[0] for token in tokens}))
+
+
+def database_inventory(data_root, inventory):
+    root = Path(data_root)
+    directories = [root / "nuplan-v1.1/trainval", root / "nuplan-v1.1/splits/trainval",
+                   root / "trainval", root / "splits/trainval", root]
+    found, missing, present = [], [], set()
+    for log in inventory["evaluation_logs"]:
+        matches = {str((folder / (log + ".db")).resolve()) for folder in directories
+                   if (folder / (log + ".db")).is_file()}
+        if len(matches) > 1:
+            raise ValueError("Ambiguous duplicate nuPlan DB: " + log)
+        if not matches:
+            missing.append(log + ".db")
+            continue
+        path = Path(matches.pop())
+        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+            wanted = inventory["evaluation_base_tokens"]
+            placeholders = ",".join("?" for _ in wanted)
+            query = "SELECT lower(hex(token)) FROM lidar_pc WHERE token IN (" + placeholders + ")"
+            present.update(row[0] for row in connection.execute(query, [bytes.fromhex(t) for t in wanted]))
+        found.append(str(path))
+    return dict(db_files=found, missing_db_files=missing,
+                missing_base_tokens=sorted(set(inventory["evaluation_base_tokens"]) - present))
+
+
+def runtime_environment(settings):
+    env = os.environ.copy()
+    paths = [str(ROOT / "src"), settings["interplan_root"], settings["nuplan_root"]]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env.update(PYTHONPATH=os.pathsep.join(paths),
+               NUPLAN_DATA_ROOT=settings["nuplan_data_root"],
+               NUPLAN_MAPS_ROOT=settings["nuplan_maps_root"])
+    return env
+
+
+def model_service_inventory(models_config):
+    """Read server metadata only; no generation, GPU allocation or service changes."""
+    models = yaml.safe_load(Path(models_config).read_text(encoding="utf-8-sig"))
+    regular, reflection = models.get("fast", {}), models.get("reflection", {})
+    if any(regular.get(key) != reflection.get(key) for key in ("model", "base_url")):
+        raise ValueError("Decision and reflection must use the same declared 32B service")
+    base, model = regular.get("base_url"), regular.get("model")
+    if not isinstance(base, str) or not isinstance(model, str) or not base or not model:
+        raise ValueError("Model endpoint or served model ID is missing")
+    headers = {}
+    key = os.environ.get(regular.get("api_key_env", ""), "")
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    request = urllib.request.Request(base.rstrip("/") + "/models", headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = json.load(response)
+    except Exception as exc:
+        # Do not expose HTTP response bodies, credentials or authenticated URLs.
+        raise ValueError("32B model service metadata check failed: " + type(exc).__name__) from None
+    ids = [row.get("id") for row in body.get("data", []) if isinstance(row, dict)]
+    if model not in ids:
+        raise ValueError("Configured served model ID is absent from /v1/models")
+    return dict(served_model_id=model, declared_weights=models.get("model_identity"),
+                metadata_read_only=True, generation_requests=0)
+
+
+def preflight(settings, check_imports=True):
+    profile = load_profile()
+    errors = []
+    for key in PATH_KEYS:
+        if key != "output_dir" and not Path(settings[key]).exists():
+            errors.append("Missing " + key + ": " + settings[key])
+    inventory = databases = None
+    if Path(settings["interplan_root"]).is_dir():
+        try:
+            inventory = official_inventory(settings["interplan_root"], profile)
+            databases = database_inventory(settings["nuplan_data_root"], inventory)
+            errors.extend("Missing DB: " + item for item in databases["missing_db_files"])
+            if databases["missing_base_tokens"]:
+                errors.append("Missing official base tokens: " + ", ".join(databases["missing_base_tokens"]))
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+    maps = Path(settings["nuplan_maps_root"])
+    if not (maps / (profile["map_version"] + ".json")).is_file():
+        errors.append("Missing map manifest: " + str(maps / (profile["map_version"] + ".json")))
+    weights = Path(settings["dino_model"]) / "model.safetensors"
+    if not weights.is_file():
+        errors.append("Missing DINO model.safetensors: " + str(weights))
+    else:
+        with weights.open("rb") as handle:
+            header = handle.read(128)
+        if header.startswith(b"version https://git-lfs.github.com/spec/") or weights.stat().st_size < 1048576:
+            errors.append("DINO weights are a Git LFS pointer or incomplete file: " + str(weights))
+    service = memory = None
+    if check_imports:
+        env = runtime_environment(settings)
+        probes = (
+            ("sdk_python", "import interplan; from nuplan.planning.script.run_simulation import run_simulation; "
+             "from ep_driver_interplan.planner import EPPlanInterplanPlanner; print('SDK imports OK')"),
+            ("numerical_python", "import sys; assert sys.version_info >= (3,12); import numpy,shapely,casadi; "
+             "from ep_driver_interplan.configuration import load_model_settings; "
+             "from ep_driver_interplan.pipeline import InterplanPipeline; "
+             "load_model_settings(sys.argv[1],sys.argv[2]); print('Core imports and model roles OK')"))
+        for key, code in probes:
+            if not Path(settings[key]).is_file():
+                continue
+            try:
+                result = subprocess.run([settings[key], "-c", code, settings["models_config"],
+                                         settings["prompts_config"]], env=env, cwd=ROOT,
+                                        capture_output=True, text=True, timeout=60)
+                if result.returncode:
+                    # Only import/config diagnostics are printed, no API requests are made.
+                    errors.append(key + " import check failed: " + result.stderr[-2000:])
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors.append(key + " import check failed: " + type(exc).__name__)
+        if Path(settings["models_config"]).is_file():
+            try:
+                service = model_service_inventory(settings["models_config"])
+            except (ValueError, OSError, TypeError, AttributeError, yaml.YAMLError) as exc:
+                errors.append(str(exc))
+        if not errors and inventory is not None:
+            try:
+                memory = freeze_memory(settings, inventory)
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc))
+    return dict(ready=not errors, errors=errors, official_profile=profile,
+                inventory=inventory, databases=databases,
+                model_service=service, frozen_memory=memory,
+                runtime=settings,
+                model_condition="Qwen3-VL-32B decision + conditional memory reflection",
+                input_condition="simulated current tracks + map + BEV; no replay RGB",
+                limitations=["temporary oncoming-lane borrowing is not implemented",
+                             "offline validation does not certify closed-loop driving"])
+
+
+def build_command(settings, databases, output_dir):
+    output = Path(output_dir).resolve()
+    # Hydra's file-source strips ``file://`` literally, unlike a URI parser;
+    # ``Path.as_uri()`` produces /C:/ on Windows and hides the planner config.
+    searches = ["file://" + (ROOT / "config/interplan").as_posix(),
+                "pkg://interplan.planning.script.config.common",
+                "pkg://interplan.planning.script.config.simulation",
+                "pkg://interplan.planning.script.experiments",
+                "pkg://nuplan.planning.script.config.common",
+                "pkg://nuplan.planning.script.config.simulation",
+                "pkg://nuplan.planning.script.experiments"]
+    command = [settings["sdk_python"], str(Path(settings["interplan_root"]) /
+               "interplan/planning/script/run_simulation.py"),
+               "+simulation=default_interplan_benchmark", "scenario_filter=interplan10",
+               "planner=ep_plan_interplan", "seed=0", "worker=sequential",
+               "experiment_name=ep_plan_full_qwen3_vl_32b", "output_dir=" + output.as_posix(),
+               "hydra.searchpath=" + json.dumps(searches),
+               "scenario_builder.db_files=" + json.dumps([Path(p).as_posix() for p in databases]),
+               "+callback.ep_plan_cleanup={_target_:ep_driver_interplan.callback.EPPlanCleanupCallback}"]
+    return command
+
+
+def freeze_memory(settings, inventory):
+    """Read and authenticate the library once; no online writes or model calls."""
+    code = """
+import json,sys
+from contextlib import redirect_stdout
+with redirect_stdout(sys.stderr):
+ from nine_grid.memory import MemoryStore
+ from ep_driver_navsim.memory import select_memory
+ store=MemoryStore(sys.argv[1],None); records=store.snapshot()
+ selected,snapshot,selection=select_memory(records,store.snapshot_id,json.loads(sys.argv[2]),json.loads(sys.argv[3]))
+ if not selected: raise ValueError('No compatible evaluation-disjoint memory remains')
+print(json.dumps(dict(memory_source_snapshot_id=store.snapshot_id,memory_snapshot_id=snapshot,
+                     selected_records=len(selected),selection=selection)))
+"""
+    result = subprocess.run([settings["numerical_python"], "-c", code, settings["memory_read_dir"],
+                             json.dumps(inventory["evaluation_logs"]),
+                             json.dumps(inventory["evaluation_base_tokens"])],
+                            env=runtime_environment(settings), cwd=ROOT,
+                            capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        raise ValueError("Cannot freeze the read-only memory library: " + result.stderr[-2000:])
+    return json.loads(result.stdout)
+
+
+def inspect_model_participation(output_dir):
+    """Report failed model participation separately from official driving scores."""
+    keys = ("planning_steps", "fast_calls", "fast_valid_answers", "fast_failures",
+            "reflection_triggers", "reflection_calls", "reflection_valid_answers",
+            "reflection_failures", "reflection_accepted", "reflection_rejected",
+            "retrieval_calls", "retrieval_hits", "fallback_braking_steps")
+    totals = {key: 0 for key in keys}
+    archives = sorted((Path(output_dir) / "ep_plan").glob("simulation_*"))
+    scenes, degraded = [], []
+    for archive in archives:
+        if not archive.is_dir():
+            continue
+        item = dict(archive=str(archive.relative_to(output_dir)), reasons=[])
+        summary = archive / "pipeline_summary.json"
+        if not summary.is_file():
+            item["reasons"].append("pipeline_summary_missing")
+            degraded.append(item)
+            scenes.append(item)
+            continue
+        try:
+            payload = read_json(summary)
+            counts = payload["counts"]
+            for key in keys:
+                if type(counts.get(key)) is not int or counts[key] < 0:
+                    raise ValueError("Invalid or missing count: " + key)
+            if (counts["fast_valid_answers"] > counts["fast_calls"]
+                    or counts["reflection_valid_answers"] > counts["reflection_calls"]):
+                raise ValueError("Valid answers exceed model calls")
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            item["reasons"].append("pipeline_summary_invalid: " + type(exc).__name__)
+            degraded.append(item)
+            scenes.append(item)
+            continue
+        item["counts"] = {key: counts[key] for key in keys}
+        for key in keys:
+            totals[key] += counts[key]
+        if counts["fast_valid_answers"] == 0:
+            item["reasons"].append("no_valid_regular_model_answer")
+        if counts["fast_failures"]:
+            item["reasons"].append("regular_model_requests_or_answers_failed")
+        if counts["reflection_failures"]:
+            item["reasons"].append("reflection_request_answer_or_replanning_failed")
+        if counts["reflection_triggers"] and not counts["reflection_calls"]:
+            item["reasons"].append("reflection_triggered_without_model_request")
+        if counts["reflection_calls"] and not counts["reflection_valid_answers"]:
+            item["reasons"].append("no_valid_reflection_answer")
+        if item["reasons"]:
+            degraded.append(item)
+        scenes.append(item)
+    valid_decision_scenes = sum(item.get("counts", {}).get("fast_valid_answers", 0) > 0 for item in scenes)
+    return dict(scenario_archives=len(scenes), scenarios_with_valid_regular_answers=valid_decision_scenes,
+                full_method_activated=len(scenes) == 80 and valid_decision_scenes == 80,
+                any_regular_model_answer_valid=totals["fast_valid_answers"] > 0,
+                reflection_was_triggered=totals["reflection_triggers"] > 0,
+                totals=totals, degraded_scenarios=degraded,
+                interpretation="Official simulation success does not certify model participation; "
+                    "no model-failure rate threshold is used and official failed scores are retained")
+
+
+def inspect_result_files(output_dir, expected_tokens):
+    """Inspect only this new run; failed/missing official scenarios never disappear.
+
+    ModifiedNuPlanScenario.scenario_name is the base token plus its serialized
+    modifications. These are exactly the tokens listed in interplan10.yaml.
+    """
+    import pandas as pd
+
+    expected = set(expected_tokens)
+    if len(expected_tokens) != 80 or len(expected) != 80:
+        raise ValueError("Result validation requires the frozen official 80-scene inventory")
+    root = Path(output_dir)
+    report = root / "runner_report.parquet"
+    if not report.is_file():
+        return dict(complete=False, error="runner_report_missing")
+    rows = pd.read_parquet(report)
+    required = {"scenario_name", "planner_name", "succeeded"}
+    if not required <= set(rows.columns):
+        return dict(complete=False, error="runner_report_columns_missing")
+    names = rows["scenario_name"].astype(str)
+    success = rows["succeeded"].fillna(False).eq(True)
+    planner = "EP-Plan-Qwen3-VL-32B"
+    errors = []
+    if len(rows) != 80 or names.nunique() != 80 or set(names) != expected:
+        errors.append("runner_scenario_inventory_mismatch")
+    if not success.all():
+        errors.append("official_runner_failures")
+    if not rows["planner_name"].eq(planner).all():
+        errors.append("unexpected_or_mixed_planner")
+    files = sorted((root / "aggregator_metric").glob("*.parquet"))
+    final, scored = [], []
+    for file in files:
+        table = pd.read_parquet(file)
+        needed = {"scenario", "planner_name", "num_scenarios", "score"}
+        if not needed <= set(table.columns):
+            errors.append("aggregator_columns_missing")
+            continue
+        final.extend(table.loc[table["scenario"] == "final_score",
+                               ["planner_name", "num_scenarios", "score"]].to_dict("records"))
+        scored.extend(table.loc[table["scenario"].isin(expected),
+                                ["scenario", "planner_name", "score"]].to_dict("records"))
+    if (len(final) != 1 or final[0]["num_scenarios"] != 80
+            or final[0]["planner_name"] != planner):
+        errors.append("official_final_missing_or_duplicated")
+    elif not isinstance(final[0]["score"], (int, float)) or not math.isfinite(final[0]["score"]) or not 0 <= final[0]["score"] <= 1:
+        errors.append("official_final_score_invalid")
+    scored_names = [row["scenario"] for row in scored]
+    if (len(scored_names) != 80 or len(set(scored_names)) != 80 or set(scored_names) != expected
+            or any(row["planner_name"] != planner for row in scored)):
+        errors.append("scored_scenario_inventory_mismatch")
+    if any(not isinstance(row["score"], (int, float)) or not math.isfinite(row["score"])
+           or not 0 <= row["score"] <= 1 for row in scored):
+        errors.append("scenario_score_invalid")
+    # JSON uses null rather than NaN for failed score artifacts, without treating
+    # the missing values as zeros or claiming the run was complete.
+    for row in final:
+        if not isinstance(row["score"], (int, float)) or not math.isfinite(row["score"]):
+            row["score"] = None
+    participation = inspect_model_participation(root)
+    return dict(complete=not errors, episodes=len(rows), succeeded=int(success.sum()),
+                missing_scenarios=sorted(expected - set(names)),
+                unexpected_scenarios=sorted(set(names) - expected),
+                official_final=final, errors=errors, model_participation=participation,
+                full_method_activated=participation["full_method_activated"])
+
+
+def result_status(settings, output_dir, env, inventory):
+    code = """
+import json,sys
+from ep_driver_interplan.launch import inspect_result_files
+try:
+ result=inspect_result_files(sys.argv[1],json.loads(sys.argv[2]))
+except Exception as exc:
+ result=dict(complete=False,error='official_result_read_failed',detail=type(exc).__name__+': '+str(exc))
+print(json.dumps(result,allow_nan=False))
+raise SystemExit(0 if result['complete'] else 2)
+"""
+    result = subprocess.run([settings["sdk_python"], "-c", code, str(output_dir),
+                             json.dumps(inventory["scenario_tokens"])], env=env,
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode not in (0, 2):
+        raise RuntimeError("Official result inspection failed: " + result.stderr[-2000:])
+    return json.loads(result.stdout)
+
+
+def evaluate(settings, audit):
+    if not audit["ready"]:
+        raise ValueError("Preflight did not pass; no model or simulation was started")
+    memory = audit.get("frozen_memory") or freeze_memory(settings, audit["inventory"])
+    output = Path(settings["output_dir"])
+    # An interrupted run is evidence. Never overwrite it or silently mix repetitions.
+    output.mkdir(parents=True, exist_ok=False)
+    profile = dict(audit["official_profile"])
+    profile["evaluation_base_tokens"] = audit["inventory"]["evaluation_base_tokens"]
+    parameters = planning_parameters(read_json(settings["parameters"]), profile,
+                                     settings["dino_model"], settings["dino_device"])
+    parameters["environment"] = dict(desired_speed_mps=settings["desired_speed_mps"])
+    parameters["interplan"].update({key: memory[key] for key in
+                                    ("memory_source_snapshot_id", "memory_snapshot_id")})
+    parameter_path = output / "planning_parameters.json"
+    parameter_path.write_text(json.dumps(parameters, ensure_ascii=False, indent=2), encoding="utf-8")
+    frozen = dict(settings, parameters=str(parameter_path), source_parameters=settings["parameters"],
+                  source_sha256=source_fingerprint(),
+                  config_file_sha256={key: sha256_file(settings[key]) for key in
+                                      ("parameters", "models_config", "prompts_config")})
+    frozen["frozen_parameters_sha256"] = sha256_file(parameter_path)
+    settings_path = output / "runtime_settings.json"
+    settings_path.write_text(json.dumps(frozen, ensure_ascii=False, indent=2), encoding="utf-8")
+    command = build_command(settings, audit["databases"]["db_files"], output)
+    manifest = dict(audit, command=command, started_wall_time=time.time(), memory=memory,
+                    source_sha256=frozen["source_sha256"],
+                    official_metrics_modified=False, memory_write_enabled=False,
+                    semantic_hz=1, internal_quality_is_official_score=False)
+    (output / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    env = runtime_environment(settings)
+    env.update(EP_INTERPLAN_PARAMETERS=str(parameter_path), EP_INTERPLAN_SETTINGS=str(settings_path),
+               EP_INTERPLAN_NUMERICAL_PYTHON=settings["numerical_python"],
+               EP_INTERPLAN_MODELS=settings["models_config"], EP_INTERPLAN_MEMORY=settings["memory_read_dir"])
+    print("Running official 80 scenarios with seed=0; output:", output, flush=True)
+    completed = subprocess.run(command, cwd=ROOT, env=env)
+    status = result_status(settings, output, env, audit["inventory"])
+    status["sdk_exit_code"] = completed.returncode
+    if completed.returncode != 0:
+        status["complete"] = False
+        status.setdefault("errors", []).append("official_sdk_exit_nonzero")
+    status["official_simulation_complete"] = bool(status["complete"])
+    (output / "evaluation_status.json").write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(status, ensure_ascii=False, indent=2))
+    return 0 if completed.returncode == 0 and status["complete"] else 2
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("check", "evaluate"))
+    parser.add_argument("--config", required=True, help="Personal runtime JSON; official conditions remain frozen")
+    args = parser.parse_args(argv)
+    try:
+        settings = load_settings(args.config)
+        audit = preflight(settings)
+        if args.command == "check":
+            print(json.dumps(audit, ensure_ascii=False, indent=2))
+            return 0 if audit["ready"] else 2
+        return evaluate(settings, audit)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(type(exc).__name__ + ": " + str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

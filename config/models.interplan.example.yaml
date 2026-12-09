@@ -1,0 +1,17 @@
+# Copy to models.interplan.local.yaml and set the actual served model ID.
+# model_identity records the deployed weights, rather than an API alias.
+model_identity: Qwen3-VL-32B
+fast:
+  backend: server
+  model: qwen3-vl-32b
+  base_url: http://127.0.0.1:8003/v1
+  api_key_env: INTERPLAN_MODEL_API_KEY
+  timeout_s: 180
+  max_tokens: 16384
+reflection:
+  backend: server
+  model: qwen3-vl-32b
+  base_url: http://127.0.0.1:8003/v1
+  api_key_env: INTERPLAN_MODEL_API_KEY
+  timeout_s: 180
+  max_tokens: 16384

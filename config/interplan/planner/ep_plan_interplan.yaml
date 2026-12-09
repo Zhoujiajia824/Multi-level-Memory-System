@@ -1,0 +1,7 @@
+ep_plan_interplan:
+  _target_: ep_driver_interplan.planner.EPPlanInterplanPlanner
+  _convert_: all
+  config_path: ${oc.env:EP_INTERPLAN_PARAMETERS}
+  numerical_python: ${oc.env:EP_INTERPLAN_NUMERICAL_PYTHON}
+  settings_path: ${oc.env:EP_INTERPLAN_SETTINGS}
+  output_dir: ${output_dir}/ep_plan

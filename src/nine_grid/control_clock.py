@@ -39,7 +39,15 @@ def execution_prefix_count(config=None):
     physics_hz = _positive(clock.get('physics_hz', 50), 'clock.physics_hz')
     planner_hz = _positive(clock.get('planner_hz', 10), 'clock.planner_hz')
     step_s = _positive(mpc.get('step_s', .1), 'mpc.step_s')
-    physics_steps = _integer_ratio(step_s * physics_hz, '每个 MPC 段的物理子步数')
+    if config.get('platform') == 'interplan':
+        # The official SDK advances its controller at the logged 0.1s cadence.
+        # MPC rollout/validation can still integrate at 0.02s; those numerical
+        # substeps do not create extra simulation frames or alter its clock.
+        integration_step = _positive(config.get('interplan', {}).get(
+            'numerical_integration_substep_s', .02), 'interplan.numerical_integration_substep_s')
+        physics_steps = _integer_ratio(step_s / integration_step, 'MPC 数值积分子步数')
+    else:
+        physics_steps = _integer_ratio(step_s * physics_hz, '每个 MPC 段的物理子步数')
     substeps = mpc.get('physics_substeps', 5)
     if type(substeps) is not int or substeps != physics_steps:
         raise ValueError('MPC 子步数必须等于 MPC 采样间隔乘物理频率')

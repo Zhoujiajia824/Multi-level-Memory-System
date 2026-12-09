@@ -1,0 +1,17 @@
+{
+  "sdk_python": "/home/zjj/miniconda3/envs/ep-interplan-sdk/bin/python",
+  "numerical_python": "/home/zjj/miniconda3/envs/ep-driver-highway/bin/python",
+  "interplan_root": "/data/zjj/code/EP-Driver/interPlan",
+  "nuplan_root": "/data/zjj/code/EP-Driver/nuplan-devkit-interplan-v1.2",
+  "nuplan_data_root": "/data/zjj/datasets/interplan/dataset",
+  "nuplan_maps_root": "/data/zjj/datasets/navsim/dataset/nuplan-maps-v1.0",
+  "parameters": "config/parameters.json",
+  "models_config": "config/models.interplan.local.yaml",
+  "prompts_config": "config/prompts.yaml",
+  "memory_read_dir": "/data/zjj/code/EP-Driver/driving_experience",
+  "dino_model": "/data/zjj/code/EP-Driver/EP-Driver-CARLA/models/dinov2-base",
+  "dino_device": "cpu",
+  "desired_speed_mps": 12.0,
+  "rpc_timeout_s": 900,
+  "output_dir": "outputs/interplan/full_ep_plan"
+}

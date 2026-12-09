@@ -184,7 +184,11 @@ def goal_reference_context(scene, reference):
             min(reference['limits']['maximum_delta_s_m'], float(total-reference['s_ego_m']))],
         'candidate_lanes': candidates, 'reference_distance_labels': samples,
         'navigation': {'known_ego_route_lane_ids': reference['route_lane_ids'],
-            'other_actor_hidden_routes_available': False},
+            'other_actor_hidden_routes_available': False,
+            **({'public_mission_goal_world': scene.diagnostics.get('official_mission_goal'),
+                'public_goal_lane_id': scene.diagnostics.get('mission_goal_lane_id'),
+                'adjacent_lane_navigation': deepcopy(scene.diagnostics.get('interplan_navigation'))}
+               if scene.scenario == 'interplan' else {})},
         'rules': {key: scene.rules.get(key) for key in ('desired_speed', 'speed_limit', 'must_wait',
             'wait_reason', 'traffic_lights', 'crosswalks') if key in scene.rules},
         'coordinate_warning': 'BEV横纵刻度是自车笛卡尔米；delta_s是沿本参考线的道路弧长，两者不能直接混用。'}

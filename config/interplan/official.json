@@ -1,0 +1,28 @@
+{
+  "protocol": "interplan-official-80-ep-plan-1",
+  "repository": "https://github.com/mh0797/interPlan.git",
+  "revision": "a85024a48935c92ec0d7c2a8cc2e583d01514469",
+  "simulation": "default_interplan_benchmark",
+  "scenario_filter": "interplan10",
+  "scenario_count": 80,
+  "scenario_duration_s": 30.0,
+  "seed": 0,
+  "observation": "idm_modified_agents_observation",
+  "ego_controller": "two_stage_controller",
+  "metric_aggregator": "benchmark_weighted_average",
+  "map_version": "nuplan-maps-v1.0",
+  "evaluation_logs": [
+    "2021.05.25.12.30.39_veh-25_00321_01196",
+    "2021.05.25.14.16.10_veh-35_00083_00485",
+    "2021.10.06.04.07.24_veh-49_00776_01719",
+    "2021.06.28.21.29.28_veh-16_01912_03183",
+    "2021.10.06.02.32.50_veh-53_00633_00800",
+    "2021.06.03.12.02.06_veh-35_04692_04763",
+    "2021.09.22.03.46.15_veh-51_01522_02013"
+  ],
+  "official_file_sha256_lf": {
+    "interplan/planning/script/config/common/scenario_filter/interplan10.yaml": "c118312397c37261ac9d50a22e5f62560304d1e3a64927d5f9d8c8dbabc40fa9",
+    "interplan/planning/script/experiments/simulation/default_interplan_benchmark.yaml": "c7b46ba0bccf0f9f731e636e870e28b22d1222dead3931db702a10e26b2cce6d",
+    "interplan/planning/script/config/simulation/metric_aggregator/benchmark_weighted_average.yaml": "87bb02d153eaf64257bd1ebf9f4b2880f0276509618f9303ff701be95545a1ae"
+  }
+}

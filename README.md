@@ -1,4 +1,22 @@
-# EP-Driver-NAVSIM：特权输入基线与官方评测
+# EP-Driver-INTERPLAN：官方闭环评测适配
+
+本分支从`EP-Driver-NAVSIM@054a62a`独立建立。当前正式入口为`scripts/run_interplan.py`，采用锁定版本的官方`interplan10`：80场景各一轮、`seed=0`、30秒场景，保留官方修改交通、`two_stage_controller`、原指标及聚合器。只运行完整EP-Plan：Qwen3-VL-32B常规决策1Hz，MPC10Hz；有效候选分低于0.7时才检索只读经验并调用同一32B服务反思，同帧重求解并选择不退化的可执行候选。失败、无效评分与内部质量分不冒充官方成绩。
+
+运行路径模板为`config/interplan/example.json`；个人配置放`config/interplan.local.json`，两角色的服务模板为`config/models.interplan.example.yaml`，个人服务配置放`config/models.interplan.local.yaml`。SDK使用Linux/Python3.9环境，数值模块使用独立Python3.12环境，通过持久RPC传递当前状态。`check`只检查环境、官方版本和数据完整性，不启动模型、仿真或查看器；只有显式`evaluate`才执行评测。示例中的服务模型名需改为实际部署的32B模型ID，代码不启动或修改公共模型服务。
+
+```bash
+python scripts/prepare_interplan_runtime.py --run-name full_ep_plan_32b_seed0
+python scripts/run_interplan.py check --config config/interplan.local.json
+python scripts/run_interplan.py evaluate --config config/interplan.local.json
+```
+
+配置生成命令只写被Git忽略的个人JSON/YAML，不检查远端路径、不启动服务或评测；已存在配置默认保留，需要明确使用`--overwrite`才能覆盖。可用`--base-url`、`--model-id`、`--sdk-python`、`--numerical-python`、`--data-root`、`--maps-root`、`--memory-read-dir`和`--dino-model`覆盖路径；两角色默认连接`http://127.0.0.1:8003/v1`的`qwen3-vl-32b`。
+
+官方SDK提交固定为`a85024a48935c92ec0d7c2a8cc2e583d01514469`。完整运行前检查官方7个nuPlan DB和基础token；NAVSIM日志不能替代这些DB。源码、提示词、模型角色配置及记忆快照在运行时冻结，输出目录不覆盖已有任务。官方输出包含仿真回放/nuBoard所需日志、指标parquet和`runner_report.parquet`；本方法另留模型请求、反思、候选、时延与场景关联证据。只有80个场景全部完成且官方汇总完整才标为整套完成。
+
+当前闭环图像仅由模拟状态生成BEV，不使用偏离后的原始日志RGB。暂不支持对向借道走廊；不会倒转物理车道或修改评分来掩盖这一限制。接口与离线回归通过不代表真实80场景驾驶已验证。下文保留继承的NAVSIM/Highway说明，仅用于原入口追溯。
+
+## 继承的NAVSIM与Highway入口
 
 本分支从 `EP-Driver@f91af2d` 创建，共享算法与模型提示同步至 `EP-Driver@6b4853d`，包含 `development-1.3.0-bev-perception-lane-all-planning` 对象范围与统一候选对象输入更新，复用五次参考、Frenet APF、MPC、BEV/OCC、八向张量、DINO、参照规划与质量诊断。下面的 Highway 指令保留用于原算法回归；NAVSIM 使用 `scripts/run_navsim.py`。
 
