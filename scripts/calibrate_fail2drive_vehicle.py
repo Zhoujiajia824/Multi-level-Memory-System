@@ -39,6 +39,12 @@ def parser():
         child.add_argument("--output-dir", type=Path)
         if name == "tracking":
             child.add_argument("--model", type=Path, required=True)
+    recovery = commands.add_parser("recover", help="restore an empty world after a failed calibration cleanup")
+    recovery.add_argument("--input-dir", type=Path, required=True)
+    recovery.add_argument("--output-dir", type=Path)
+    recovery.add_argument("--run", action="store_true")
+    recovery.add_argument("--exclusive-world", action="store_true")
+    runtime.append(recovery)
     for child in runtime:
         child.add_argument("--host", default="127.0.0.1")
         child.add_argument("--port", type=int, default=39000)
@@ -113,7 +119,20 @@ def run(args, *, client_factory=None, sdk=None):
         raise ContractError("invalid CARLA port")
     positive(args.timeout, "timeout")
     model, model_evidence = None, None
-    if args.action != "sites":
+    if args.action == "recover":
+        evidence = load_calibration_run(args.input_dir)
+        manifest = evidence["manifest"]
+        if manifest["completed"] or manifest["cleanup_ok"]:
+            raise ContractError("recovery requires a failed calibration with failed cleanup")
+        output = _output(args.output_dir, args.action)
+        if output.is_relative_to(Path(evidence["root"])):
+            raise ContractError("recovery receipt must remain outside the sealed failed capture")
+        if not args.run:
+            return {"dry_run": True, "purpose": "calibration_cleanup_recovery", "world_modified": False,
+                    "source_run_dir": evidence["root"], "output_dir": str(output)}
+        if not args.exclusive_world:
+            raise ContractError("world restoration requires --exclusive-world")
+    if args.action in ("probe", "tracking"):
         positive(args.max_speed, "max_speed")
         positive(args.max_distance, "max_distance")
         output = _output(args.output_dir, args.action)
@@ -134,6 +153,19 @@ def run(args, *, client_factory=None, sdk=None):
         client_factory = sdk.Client
     client = client_factory(args.host, args.port)
     client.set_timeout(args.timeout)
+    if args.action == "recover":
+        from ep_driver_fail2drive.calibration_recovery import recover_calibration_world
+        output.mkdir(parents=True)
+        try:
+            report = recover_calibration_world(client, evidence=evidence, exclusive_world=True)
+        except (ContractError, RuntimeError, OSError, ValueError) as exc:
+            _write(output / "recovery.json", {"status": "recovery_failed", "error_type": type(exc).__name__,
+                "error": str(exc), "source_run_dir": evidence["root"],
+                "actuation_calibrated": False, "formal_evaluation_ready": False})
+            raise
+        report.update(source_run_dir=evidence["root"], source_journal_file_sha256=evidence["journal_sha256"])
+        _write(output / "recovery.json", report)
+        return {**report, "output_dir": str(output)}
     if args.action == "sites":
         world = client.get_world()
         road = world.get_map()

@@ -84,6 +84,42 @@ def _foreign_actors(world, owned_ids=()):
             a.type_id.startswith(("vehicle.", "walker.pedestrian.", "sensor."))]
 
 
+def _cleanup_ownership(world, epoch, expected_settings, owned_ids):
+    """Record individual guards; paused SDK actor lists may retain destroyed IDs."""
+    actual = _settings_values(world.get_settings())
+    differences = {key: {"expected": expected_settings.get(key), "actual": actual.get(key),
+                         "expected_present": key in expected_settings, "actual_present": key in actual}
+                   for key in sorted(set(actual) | set(expected_settings))
+                   if not _same_settings({key: actual[key]} if key in actual else {},
+                                         {key: expected_settings[key]} if key in expected_settings else {})}
+    actors = [a for a in world.get_actors()
+              if a.type_id.startswith(("vehicle.", "walker.pedestrian.", "sensor."))]
+    foreign = [{"id": a.id, "type_id": a.type_id} for a in actors if a.id not in owned_ids]
+    audit = {"expected_world_id": epoch, "observed_world_id": world.id, "epoch_matches": world.id == epoch,
+             "excluded_owned_actor_ids": sorted(owned_ids),
+             "reported_owned_actor_ids": sorted(a.id for a in actors if a.id in owned_ids),
+             "foreign_actors": foreign, "settings_differences": differences}
+    return audit, audit["epoch_matches"] and not foreign and not differences
+
+
+def _sensor_active(sensor):
+    if sensor is None:
+        return False
+    alive = sensor.is_alive
+    if type(alive) is not bool:
+        raise ContractError("collision sensor is_alive must be a boolean property")
+    if not alive:
+        return False
+    # CARLA exposes is_listening as a method, unlike Actor.is_alive.
+    query = sensor.is_listening
+    if not callable(query):
+        raise ContractError("collision sensor is_listening must be an SDK method")
+    listening = query()
+    if type(listening) is not bool:
+        raise ContractError("collision sensor is_listening() must return a boolean")
+    return listening
+
+
 def _require_owner(client, epoch, expected_settings, owned_ids=()):
     current = client.get_world()
     if current.id != epoch or _foreign_actors(current, owned_ids) or not _same_settings(
@@ -202,7 +238,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
                 if sink is journal and row.get("kind") in ("initial_measurement", "measurement"):
                     state["frames"].add(frame)
                 state["offroad"] |= bool(offroad)
-            active = sensor is not None and sensor.is_alive and sensor.is_listening
+            active = _sensor_active(sensor)
             row["monitoring"] = {"collision_sensor_active": active,
                                  "offroad_check_active": True, "offroad_sample_count": 8}
             if mode == "tracking" and isinstance(row.get("proposal_audit"), dict):
@@ -286,12 +322,14 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
     finally:
         state["stage"] = "session_cleanup"
         owned_ids = {a.id for a in (vehicle, sensor) if a is not None}
+        ownership_checks = manifest["cleanup_ownership_checks"] = []
         ownership_ok, epoch_ok = False, False
         try:
             current_world = client.get_world()
             epoch_ok = current_world.id == epoch
-            ownership_ok = epoch_ok and not _foreign_actors(current_world, owned_ids) and (
-                not settings_attempted or _same_settings(_settings_values(current_world.get_settings()), expected_settings))
+            audit, ownership_ok = _cleanup_ownership(current_world, epoch,
+                expected_settings if settings_attempted else manifest["saved_world_settings"], owned_ids)
+            ownership_checks.append({"stage": "before_actor_cleanup", **audit})
         except BaseException as exc:
             cleanup_errors.append("ownership_check: " + str(exc))
         if not epoch_ok:
@@ -340,14 +378,19 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         if settings_attempted and ownership_ok and sensor_destroyed and vehicle_destroyed:
             try:
                 current_world = client.get_world()
-                if current_world.id != epoch or _foreign_actors(current_world) or not _same_settings(
-                        _settings_values(current_world.get_settings()), expected_settings):
-                    raise ContractError("world ownership changed during cleanup")
+                # Successful destroy RPCs are mandatory above. Episode::GetActors
+                # uses the last world snapshot, which can still list these known
+                # IDs while synchronous physics is paused. They are never foreign.
+                audit, matches = _cleanup_ownership(current_world, epoch, expected_settings, owned_ids)
+                ownership_checks.append({"stage": "before_settings_restore", **audit})
+                if not matches:
+                    raise ContractError("world ownership changed during cleanup: " + json.dumps(audit, sort_keys=True))
                 current_world.apply_settings(saved_settings)
                 confirmed = client.get_world()
-                if confirmed.id != epoch or _foreign_actors(confirmed) or not _same_settings(
-                        _settings_values(confirmed.get_settings()), manifest["saved_world_settings"]):
-                    raise ContractError("saved world settings restoration was not confirmed")
+                audit, matches = _cleanup_ownership(confirmed, epoch, manifest["saved_world_settings"], owned_ids)
+                ownership_checks.append({"stage": "after_settings_restore", **audit})
+                if not matches:
+                    raise ContractError("saved world settings restoration was not confirmed: " + json.dumps(audit, sort_keys=True))
                 restored = True
             except BaseException as exc:
                 cleanup_errors.append("settings_restore: " + str(exc))
@@ -387,7 +430,8 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
     summary = {"schema_version": "fail2drive-calibration-session-summary-2.0", "purpose": PURPOSE,
                "mode": mode, "output_dir": str(output), "completed": failure is None, "cleanup_ok": cleanup_ok,
                "setup_frames": manifest["setup_frames"], "protocol_summary": low_level,
-               "error": manifest["error"], "cleanup_errors": cleanup_errors, "files": deepcopy(manifest["files"]),
+               "error": manifest["error"], "cleanup_errors": cleanup_errors,
+               "cleanup_ownership_checks": ownership_checks, "files": deepcopy(manifest["files"]),
                "motion_reference_verified": False, "actuation_calibrated": False}
     try:
         _write_json(output / "run_summary.json", summary)
