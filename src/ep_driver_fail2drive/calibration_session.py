@@ -24,6 +24,7 @@ from .calibration_analysis import CalibrationCriteria
 from .calibration_protocols import probe_segments, TrackingSchedule
 from .calibration_site import audit_calibration_site
 from .contracts import ContractError, finite, positive
+from .control_submission import SynchronousControlSubmitter
 from .execution import TrajectoryFollower
 from .observation import read_vehicle_observation
 from .spatial import vector3
@@ -149,6 +150,9 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         raise ContractError("tracking requires recorded actuator source/build/geometry evidence")
     if code_dirty is not None and type(code_dirty) is not bool:
         raise ContractError("code_dirty must be boolean or unavailable")
+    command_factory = getattr(getattr(sdk, "command", None), "ApplyVehicleControl", None)
+    if not callable(command_factory) or not callable(getattr(client, "apply_batch_sync", None)):
+        raise ContractError("calibration requires an SDK command builder and synchronous control submission")
     world = client.get_world()
     epoch = world.id
     saved_settings = world.get_settings()
@@ -196,7 +200,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         raise
     lock, state = threading.RLock(), {"stage": "setup", "collisions": 0, "callback_error": None,
                                      "frames": set(), "offroad": False}
-    vehicle, sensor, failure, low_level = None, None, None, None
+    vehicle, sensor, failure, low_level, submitter = None, None, None, None, None
     settings_attempted, cleanup_errors, terminal = False, [], None
     episode_id = "calibration_" + uuid.uuid4().hex
 
@@ -268,6 +272,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         if sensor is None:
             raise ContractError("calibration collision sensor spawn failed")
         sensor.listen(collision)
+        submitter = SynchronousControlSubmitter(client, world, vehicle.id, command_factory)
         setup_origin = world.get_snapshot().timestamp.elapsed_seconds
         hold = sdk.VehicleControl(throttle=0., brake=1., steer=0., hand_brake=False, reverse=False,
                                   manual_gear_shift=False, gear=0)
@@ -278,7 +283,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         for index in range(2):
             _require_owner(client, epoch, expected_settings, {vehicle.id, sensor.id})
             before = world.get_snapshot()
-            vehicle.apply_control(hold)
+            submission = submitter(hold)
             _require_owner(client, epoch, expected_settings, {vehicle.id, sensor.id})
             tick = world.tick()
             observed = read_vehicle_observation(world, vehicle.id, episode_id=episode_id+":setup",
@@ -291,6 +296,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
             matched = _matches(hold_request, observed["vehicle"]["reported_control"])
             monitor({"purpose": PURPOSE, "kind": "setup_measurement", "stage": "setup",
                      "setup_tick": index, "observation": observed, "requested": hold_request,
+                     "submission_receipt": submission,
                      "frame_binding_valid": bound, "applied_control_match": matched}, setup_journal)
             if not bound or not matched:
                 raise ContractError("setup next-frame binding or brake receipt did not match")
@@ -304,7 +310,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         kwargs = dict(control_factory=sdk.VehicleControl, episode_id=episode_id, episode_start_elapsed_s=origin,
                       record_callback=monitor, exclusive_world=True, world_hz=20,
                       speed_limit_mps=speed_limit, distance_limit_m=distance_limit,
-                      wheel_locations=wheel_locations, **versions)
+                      wheel_locations=wheel_locations, submit_control=submitter, **versions)
         if mode == "probe":
             low_level = run_actuator_probe(world, vehicle, segments=probe_segments(), **kwargs)
         else:
@@ -316,7 +322,8 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         failure = exc
         try:
             journal.emit({"purpose": PURPOSE, "kind": "failure", "stage": state["stage"],
-                          "error_type": type(exc).__name__, "error": str(exc)})
+                          "error_type": type(exc).__name__, "error": str(exc),
+                          "submission_receipt": deepcopy(submitter.last_submission) if submitter is not None else None})
         except BaseException:
             pass
     finally:
@@ -336,13 +343,18 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
             cleanup_errors.append("world_epoch_changed_or_unavailable; old actors/settings were not mutated")
         elif not ownership_ok:
             cleanup_errors.append("exclusive_ownership_lost; saved settings will not be restored")
-        queued = False
+        queued, terminal_submission = False, None
         if epoch_ok and vehicle is not None:
             try:
-                vehicle.apply_control(sdk.VehicleControl(throttle=0., brake=1., steer=0., hand_brake=False,
+                # Sensor creation may have failed before normal submitter setup.
+                # Never mix batch submission with Vehicle's sticky local cache.
+                if submitter is None:
+                    submitter = SynchronousControlSubmitter(client, world, vehicle.id, command_factory)
+                terminal_submission = submitter(sdk.VehicleControl(throttle=0., brake=1., steer=0., hand_brake=False,
                     reverse=False, manual_gear_shift=False, gear=0))
                 queued = True
             except BaseException as exc:
+                terminal_submission = deepcopy(submitter.last_submission) if submitter is not None else None
                 cleanup_errors.append("terminal_brake: " + str(exc))
         drained = drain if ownership_ok and sensor is not None else 0.
         if drained:
@@ -403,7 +415,8 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
         terminal = {"purpose": PURPOSE, "kind": "terminal_command", "stage": "session_cleanup",
                     "requested": {"throttle": 0., "brake": 1., "steer": 0., "hand_brake": False,
                                   "reverse": False, "manual_gear_shift": False, "gear": 0},
-                    "queued": queued, "acknowledged": False, "extra_ticks": 0, "monitoring": monitoring}
+                    "queued": queued, "acknowledged": False, "extra_ticks": 0,
+                    "submission_receipt": terminal_submission, "monitoring": monitoring}
         try:
             journal.emit(terminal)
         except BaseException as exc:

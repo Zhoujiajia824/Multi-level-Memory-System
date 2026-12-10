@@ -71,10 +71,34 @@ def _matches(requested, actual):
         return False
 
 
+def _submit(vehicle, command, submit_control):
+    """Submit without ticking; only the later frozen state is physical ACK.
+
+    None is the explicitly labelled legacy path for SDK-independent fixtures.
+    The real session must inject its synchronous no-tick submission barrier.
+    """
+    if submit_control is None:
+        vehicle.apply_control(command)
+        return {"method": "legacy_async_vehicle_apply_control", "synchronous_submission": False,
+                "physics_acknowledged": False}
+    receipt = submit_control(command)
+    if not isinstance(receipt, dict):
+        raise ContractError("control submitter must return a submission receipt dictionary")
+    return deepcopy(receipt)
+
+
+def _submission_evidence(submit_control):
+    """Preserve the failed attempt before a cleanup submission replaces it."""
+    try:
+        return deepcopy(getattr(submit_control, "last_submission", None))
+    except BaseException as exc:
+        return {"evidence_error_type": type(exc).__name__, "evidence_error": str(exc)}
+
+
 def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                        episode_start_elapsed_s, client_version, server_version, record_callback,
                        exclusive_world=False, world_hz=20, speed_limit_mps=5., distance_limit_m=80.,
-                       wheel_locations=None):
+                       wheel_locations=None, submit_control=None):
     """Run a finite development probe and retain actual next-frame evidence.
 
     The overall protocol is capped at 600 physical ticks. Speed-ended inputs
@@ -85,6 +109,8 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
     Failure queues full brake without an extra tick, records that it remains
     UNACKNOWLEDGED, then re-raises. World settings and the actor are never
     restored/destroyed here; the caller still owns cleanup and the paused world.
+    Real SDK sessions supply submit_control; None retains a labelled legacy
+    asynchronous path solely for existing offline fixtures.
     """
     if exclusive_world is not True:
         raise ContractError("probe requires explicit ownership of a dedicated exclusive world")
@@ -95,6 +121,8 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
     speed_limit, distance_limit = positive(speed_limit_mps, "speed_limit_mps"), positive(distance_limit_m, "distance_limit_m")
     if not callable(control_factory) or not callable(record_callback):
         raise ContractError("control_factory and record_callback are required")
+    if submit_control is not None and not callable(submit_control):
+        raise ContractError("submit_control must be callable when explicitly provided")
     try:
         protocol = tuple(segments)
     except TypeError as exc:
@@ -175,7 +203,7 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                 before = current
                 last_requested, after = requested, None
                 attempted_motion = True  # RPC failure can still leave a transmitted command queued.
-                vehicle.apply_control(command)
+                submission_receipt = _submit(vehicle, command, submit_control)
                 tick_calls += 1
                 last_tick_return_frame = None
                 tick_frame = world.tick()
@@ -221,6 +249,7 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                       "speed_target_mps": segment.until_speed_mps, "speed_target_reached": reached,
                       "speed_target_confirmations": confirmations, "segment_exit": outcome["outcome"],
                       "physical_tick": ticks, "requested": requested,
+                      "submission_receipt": submission_receipt,
                       "source_before": source_before, "observation": after,
                       "feedback": asdict(feedback) if feedback is not None else None,
                       "frame_binding_valid": frame_ok, "applied_control_match": matched, "bounds": bounds})
@@ -244,21 +273,23 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                 "excitation_targets_reached": all(s["outcome"] != "finite_cap_reached" for s in segment_outcomes),
                 "motion_reference_verified": False, "actuation_calibrated": False}
     except BaseException as exc:
+        failed_submission = _submission_evidence(submit_control)
         cleanup = {"requested": cleanup_request, "queued": False, "acknowledged": False,
-                   "extra_ticks": 0}
+                   "extra_ticks": 0, "submission_receipt": None}
         if attempted_motion:
             try:
-                vehicle.apply_control(cleanup_command)
+                cleanup["submission_receipt"] = _submit(vehicle, cleanup_command, submit_control)
                 cleanup["queued"] = True
             except BaseException as cleanup_exc:
                 cleanup["error_type"], cleanup["error"] = type(cleanup_exc).__name__, str(cleanup_exc)
+                cleanup["failed_submission"] = _submission_evidence(submit_control)
         try:
             emit({"purpose": PURPOSE, "kind": "failure", "error_type": type(exc).__name__, "error": str(exc),
                   "physical_ticks": ticks, "requested": last_requested, "observation": after,
                   "tick_calls": tick_calls, "physical_advance_unknown": after is None and tick_calls > ticks,
                   "last_tick_return_frame": last_tick_return_frame, "world_state_after_unavailable": after is None,
                   "last_known_source": current["source"], "segment_outcomes": segment_outcomes,
-                  "cleanup_command": cleanup})
+                  "failed_submission": failed_submission, "cleanup_command": cleanup})
         except BaseException:
             pass  # Preserve the original failure if the artifact sink itself fails.
         raise
@@ -267,7 +298,7 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
 def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, control_factory,
                        episode_id, episode_start_elapsed_s, client_version, server_version,
                        record_callback, exclusive_world=False, world_hz=20, speed_limit_mps=5.,
-                       distance_limit_m=80., wheel_locations=None):
+                       distance_limit_m=80., wheel_locations=None, submit_control=None):
     """Run a finite, actual request/feedback/receipt tracking calibration loop.
 
     The supplied provider is a calibration fixture or the real planner, never
@@ -277,11 +308,15 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
     a terminal brake without ticking, leaving the dedicated world synchronous
     and paused. It does not prove that brake was applied or that a moving car
     stopped. Caller owns settings restoration and vehicle destruction.
+    Real sessions inject a synchronous no-tick submit_control barrier; None
+    remains an explicitly labelled legacy path for offline fixtures only.
     """
     if exclusive_world is not True or type(steps) is not int or not 1 <= steps <= 600:
         raise ContractError("tracking probe requires exclusive ownership and 1..600 steps")
     if not callable(plan_provider) or not callable(record_callback) or not callable(control_factory):
         raise ContractError("tracking plan provider, artifact callback and control factory are required")
+    if submit_control is not None and not callable(submit_control):
+        raise ContractError("submit_control must be callable when explicitly provided")
     if not isinstance(follower, TrajectoryFollower) or (follower.world_id, follower.actor_id, follower.world_hz) != (
             world.id, vehicle.id, world_hz) or follower.model.vehicle_type_id != vehicle.type_id:
         raise ContractError("tracking follower differs from the world, vehicle or clock")
@@ -317,7 +352,7 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
         control_factory=control_factory, episode_id=episode_id, episode_start_elapsed_s=episode_start_elapsed_s,
         client_version=client_version, server_version=server_version, record_callback=warmup_sink,
         exclusive_world=exclusive_world, world_hz=world_hz, speed_limit_mps=speed_limit,
-        distance_limit_m=distance_limit, wheel_locations=wheel_locations)
+        distance_limit_m=distance_limit, wheel_locations=wheel_locations, submit_control=submit_control)
     current, feedback = latest["observation"], latest["feedback"]
     start = tuple(latest["initial"]["vehicle"]["core_position_xy_m"])
     ticks, calls = warmup["physical_ticks"], warmup["tick_calls"]
@@ -336,7 +371,7 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
             command = control_factory(**requested)
             if not _matches(requested, command):
                 raise ContractError("control factory changed the tracking proposal")
-            vehicle.apply_control(command)
+            submission_receipt = _submit(vehicle, command, submit_control)
             calls += 1
             last_tick_return_frame = None
             tick_frame = world.tick()
@@ -368,6 +403,7 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
             max_speed, max_distance = max(max_speed, speed or 0.), max(max_distance, distance)
             row = {"purpose": PURPOSE, "kind": "measurement", "stage": "tracking", "tracking_step": tracking_step,
                    "physical_tick": ticks, "source_before": previous, "requested": requested,
+                   "submission_receipt": submission_receipt,
                    "observation": after, "feedback": asdict(next_feedback) if next_feedback else None,
                    "frame_binding_valid": frame_ok, "applied_control_match": _matches(requested, after["vehicle"]["reported_control"]),
                    "bounds": bounds, "proposal_audit": proposal.audit, "receipt": None}
@@ -385,7 +421,7 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
         # End finite calibration with a queued hold, not the last throttle.
         # No next tick/receipt is fabricated, and stationary_at_end below keeps
         # describing the final MEASURED speed rather than this queued brake.
-        vehicle.apply_control(cleanup_command)
+        terminal_submission = _submit(vehicle, cleanup_command, submit_control)
         if world.get_settings().synchronous_mode is not True:
             raise ContractError("tracking completion cannot confirm the world remains synchronous")
         final_snapshot = world.get_snapshot()
@@ -394,7 +430,8 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
                 or not math.isclose(final_snapshot.timestamp.elapsed_seconds,
                                     current["source"]["world_elapsed_s"], rel_tol=0, abs_tol=1e-6)):
             raise ContractError("world advanced outside the owner while queuing terminal control")
-        terminal_cleanup = {"requested": cleanup_request, "queued": True, "acknowledged": False, "extra_ticks": 0}
+        terminal_cleanup = {"requested": cleanup_request, "queued": True, "acknowledged": False,
+                            "extra_ticks": 0, "submission_receipt": terminal_submission}
         emit({"purpose": PURPOSE, "kind": "terminal_command", "stage": "tracking", **terminal_cleanup,
               "world_left_synchronous": True, "observed_frame_unchanged": True})
         return {"purpose": PURPOSE, "status": "tracking_probe_completed", "tracking_steps": steps,
@@ -406,18 +443,22 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
                 "observed_frame_unchanged": True,
                 "motion_reference_verified": False, "actuation_calibrated": False}
     except BaseException as exc:
-        cleanup = {"requested": cleanup_request, "queued": False, "acknowledged": False, "extra_ticks": 0}
+        failed_submission = _submission_evidence(submit_control)
+        cleanup = {"requested": cleanup_request, "queued": False, "acknowledged": False,
+                   "extra_ticks": 0, "submission_receipt": None}
         try:
-            vehicle.apply_control(cleanup_command)
+            cleanup["submission_receipt"] = _submit(vehicle, cleanup_command, submit_control)
             cleanup["queued"] = True
         except BaseException as cleanup_exc:
             cleanup["error_type"], cleanup["error"] = type(cleanup_exc).__name__, str(cleanup_exc)
+            cleanup["failed_submission"] = _submission_evidence(submit_control)
         try:
             emit({"purpose": PURPOSE, "kind": "failure", "stage": "tracking", "error_type": type(exc).__name__,
                   "error": str(exc), "requested": requested, "observation": after,
                   "proposal_audit": proposal.audit if proposal else None, "physical_ticks": ticks, "tick_calls": calls,
                   "physical_advance_unknown": after is None and calls > ticks,
                   "last_tick_return_frame": last_tick_return_frame, "world_state_after_unavailable": after is None,
+                  "failed_submission": failed_submission,
                   "cleanup_command": cleanup, "controller_generation": follower.state.generation})
         except BaseException:
             pass
