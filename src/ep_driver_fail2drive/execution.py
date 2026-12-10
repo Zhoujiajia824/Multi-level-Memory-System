@@ -142,8 +142,7 @@ class TrajectoryFollower:
         if (self._state.last_plan_source is not None
                 and packet.source.world_frame < self._state.last_plan_source.world_frame):
             raise ContractError("an older planning source cannot replace a newer trajectory")
-        if (feedback.velocity_xy_mps[0]*math.cos(feedback.heading_rad)
-                + feedback.velocity_xy_mps[1]*math.sin(feedback.heading_rad)) < -.1:
+        if feedback.observed_interval_forward_speed_mps < -.1:
             raise ContractError("reverse motion is outside the forward-only execution contract")
         acceleration, delta = packet.control_at(stamp)
         cfg = self.config

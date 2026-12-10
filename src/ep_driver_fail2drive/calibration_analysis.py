@@ -162,8 +162,7 @@ def _collect(records, mode, criteria):
         if feedback is not None:
             bounds_ok &= (feedback.speed_mps <= positive(bounds["speed_limit_mps"], "speed_limit")
                           and math.dist(feedback.position_xy_m, origin) <= positive(bounds["distance_limit_m"], "distance_limit")
-                          and sum(v*d for v, d in zip(feedback.velocity_xy_mps,
-                              (math.cos(feedback.heading_rad), math.sin(feedback.heading_rad)))) >= -.1)
+                          and feedback.observed_interval_forward_speed_mps >= -.1)
         deceleration = None
         prior_feedback = previous["feedback"]
         if (feedback is not None and prior_feedback is not None and phase == previous["phase"]

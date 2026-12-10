@@ -16,6 +16,7 @@ from .observation import OBSERVATION_VERSION
 from .spatial import rigid_matrix, transform_point, vector3
 
 METHOD = "three_point_backward_center_pose"
+INTERVAL_METHOD = "signed_center_pose_interval"
 
 
 def _xy(value, name):
@@ -26,6 +27,47 @@ def _xy(value, name):
     if len(result) != 2:
         raise ContractError(f"{name} must contain two components")
     return result
+
+
+@dataclass(frozen=True)
+class CenterMotionInterval:
+    """Observed mean center motion, separate from an endpoint derivative.
+
+    The midpoint of the shortest heading rotation defines the signed forward
+    direction. This detects observed net backward motion over one interval;
+    it does not assert the unknown instantaneous velocity at either endpoint.
+    """
+    start: FrameStamp
+    end: FrameStamp
+    displacement_xy_m: tuple
+    heading_rad: float
+    method: str = INTERVAL_METHOD
+
+    def __post_init__(self):
+        if (not isinstance(self.start, FrameStamp) or not isinstance(self.end, FrameStamp)
+                or self.start.episode_id != self.end.episode_id
+                or self.start.episode_start_elapsed_s != self.end.episode_start_elapsed_s
+                or self.end.world_frame != self.start.world_frame+1):
+            raise ContractError("center motion interval needs consecutive stamps in one episode")
+        positive(self.end.world_elapsed_s-self.start.world_elapsed_s, "motion interval duration")
+        object.__setattr__(self, "displacement_xy_m", _xy(self.displacement_xy_m, "interval displacement"))
+        object.__setattr__(self, "heading_rad", finite(self.heading_rad, "interval heading"))
+        if self.method != INTERVAL_METHOD:
+            raise ContractError("unexpected observed motion interval method")
+        self.velocity_xy_mps  # Reject overflow before this evidence can be used.
+
+    @property
+    def duration_s(self):
+        return self.end.world_elapsed_s-self.start.world_elapsed_s
+
+    @property
+    def velocity_xy_mps(self):
+        return _xy(tuple(value/self.duration_s for value in self.displacement_xy_m), "interval velocity")
+
+    @property
+    def forward_speed_mps(self):
+        return finite(sum(v*d for v, d in zip(self.velocity_xy_mps,
+                      (math.cos(self.heading_rad), math.sin(self.heading_rad)))), "observed interval forward speed")
 
 
 @dataclass(frozen=True)
@@ -41,6 +83,7 @@ class ExecutionFeedback:
     acceleration_xy_mps2: tuple
     acceleration_time_s: float
     method: str = METHOD
+    motion_interval: CenterMotionInterval | None = None
 
     def __post_init__(self):
         if not isinstance(self.stamp, FrameStamp):
@@ -62,6 +105,11 @@ class ExecutionFeedback:
             raise ContractError("acceleration measurement time must lie within the current episode history")
         if self.method != METHOD:
             raise ContractError("unexpected execution feedback method")
+        if self.motion_interval is not None and (
+                not isinstance(self.motion_interval, CenterMotionInterval) or self.motion_interval.end != self.stamp
+                or not math.isclose(self.motion_interval.start.episode_time_s, self.acceleration_time_s,
+                                    rel_tol=0, abs_tol=1e-6)):
+            raise ContractError("observed motion interval is not bound to this feedback history")
 
     @property
     def velocity_time_s(self):
@@ -70,6 +118,12 @@ class ExecutionFeedback:
     @property
     def acceleration_latency_s(self):
         return self.stamp.episode_time_s - self.acceleration_time_s
+
+    @property
+    def observed_interval_forward_speed_mps(self):
+        if self.motion_interval is None:
+            raise ContractError("observed motion interval is required; endpoint derivative is not reverse evidence")
+        return self.motion_interval.forward_speed_mps
 
 
 @dataclass(frozen=True)
@@ -169,10 +223,14 @@ class CausalFeedback:
                            "estimated_center_velocity")
             acceleration = _xy(tuple((recent[i] - older[i]) / self.step_s**2 for i in range(2)),
                                "estimated_center_acceleration")
+            heading_change = (current.heading-previous.heading+math.pi) % (2*math.pi)-math.pi
+            interval = CenterMotionInterval(previous.stamp, current.stamp, recent,
+                                            previous.heading+.5*heading_change)
             feedback = ExecutionFeedback(
                 current.stamp, current.identity[2], current.identity[4], current.identity[5],
                 current.position, current.heading, finite(math.hypot(*velocity), "center_speed"),
-                velocity, acceleration, current.stamp.episode_time_s-self.step_s)
+                velocity, acceleration, current.stamp.episode_time_s-self.step_s,
+                motion_interval=interval)
         # Nothing above modifies history. Malformed input or derivative overflow
         # therefore cannot consume a frame or corrupt a later valid update.
         self._history = history

@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 import math
 
 from .contracts import ContractError, finite, positive
-from .execution_feedback import CausalFeedback
+from .execution_feedback import CausalFeedback, INTERVAL_METHOD
 from .execution import TrajectoryFollower
 from .observation import read_vehicle_observation
 
@@ -196,12 +196,15 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                 forward_speed = (finite(sum(feedback.velocity_xy_mps[i] * value for i, value in enumerate(
                     (math.cos(feedback.heading_rad), math.sin(feedback.heading_rad)))), "forward_speed_mps")
                                  if feedback is not None else None)
+                observed_forward = feedback.observed_interval_forward_speed_mps if feedback is not None else None
                 bounds = {"speed_mps": speed, "speed_limit_mps": speed_limit,
                           "displacement_m": distance, "distance_limit_m": distance_limit,
                           "forward_speed_mps": forward_speed,
+                          "observed_interval_forward_speed_mps": observed_forward,
+                          "reverse_evidence_method": INTERVAL_METHOD,
                           "speed_exceeded": speed is not None and speed > speed_limit,
                           "distance_exceeded": distance > distance_limit,
-                          "reverse_motion": forward_speed is not None and forward_speed < -.1}
+                          "reverse_motion": observed_forward is not None and observed_forward < -.1}
                 current = after
                 max_speed, max_distance = max(max_speed, speed or 0.), max(max_distance, distance)
                 confirmations = (confirmations + 1 if frame_ok and matched
@@ -222,7 +225,10 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                       "feedback": asdict(feedback) if feedback is not None else None,
                       "frame_binding_valid": frame_ok, "applied_control_match": matched, "bounds": bounds})
                 if not frame_ok or not matched or any(bounds[k] for k in ("speed_exceeded", "distance_exceeded", "reverse_motion")):
-                    raise ContractError("probe next-frame binding, applied-control acknowledgement or motion bound failed")
+                    violations = (["frame_binding"] if not frame_ok else []) + (["applied_control_acknowledgement"] if not matched else [])
+                    violations += [key for key in ("speed_exceeded", "distance_exceeded", "reverse_motion") if bounds[key]]
+                    raise ContractError("probe next-frame binding, applied-control acknowledgement or motion bound failed: "
+                                        + ", ".join(violations))
                 if after["world"]["settings"]["synchronous_mode"] is not True:
                     raise ContractError("probe lost synchronous world ownership")
                 if reached:
@@ -350,11 +356,14 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
             speed = next_feedback.speed_mps if next_feedback else None
             forward = (sum(next_feedback.velocity_xy_mps[i] * axis for i, axis in enumerate(
                 (math.cos(next_feedback.heading_rad), math.sin(next_feedback.heading_rad)))) if next_feedback else None)
+            observed_forward = next_feedback.observed_interval_forward_speed_mps if next_feedback is not None else None
             bounds = {"speed_mps": speed, "speed_limit_mps": speed_limit, "displacement_m": distance,
                       "distance_limit_m": distance_limit, "forward_speed_mps": forward,
                       "speed_exceeded": speed is not None and speed > speed_limit,
                       "distance_exceeded": distance > distance_limit,
-                      "reverse_motion": forward is not None and forward < -.1}
+                      "observed_interval_forward_speed_mps": observed_forward,
+                      "reverse_evidence_method": INTERVAL_METHOD,
+                      "reverse_motion": observed_forward is not None and observed_forward < -.1}
             current = after
             max_speed, max_distance = max(max_speed, speed or 0.), max(max_distance, distance)
             row = {"purpose": PURPOSE, "kind": "measurement", "stage": "tracking", "tracking_step": tracking_step,
