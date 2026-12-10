@@ -15,21 +15,25 @@ from .trajectory import TrajectoryPacket
 
 
 def probe_segments():
-    """18s at20Hz, including stationary steering, coast, braking and restart."""
+    """At most29s at20Hz; stop accelerating on observed low-speed targets.
+
+    The first real MKZ probe spent most of its weak, short launch below0.3m/s
+    and reached both brakes too slowly to identify braking. Stronger bounded
+    launches and a mild moving brake address that measured excitation deficit.
+    """
     return (
         ProbeSegment("warmup", 20, 0., .5),
         ProbeSegment("stationary_left", 10, 0., .5, -.1),
         ProbeSegment("stationary_center", 10, 0., .5),
         ProbeSegment("stationary_right", 10, 0., .5, .1),
         ProbeSegment("stationary_center", 10, 0., .5),
-        ProbeSegment("launch", 60, .2, 0.),
-        ProbeSegment("coast", 30, 0., 0.),
-        ProbeSegment("drive", 20, .25, 0.),
-        ProbeSegment("coast", 30, 0., 0.),
-        ProbeSegment("service_brake", 40, 0., .35),
+        ProbeSegment("launch", 120, .5, 0., until_speed_mps=2.5),
+        ProbeSegment("coast", 20, 0., 0.),
+        ProbeSegment("drive", 60, .35, 0., until_speed_mps=2.5),
+        ProbeSegment("service_brake", 100, 0., .05, until_speed_mps=.2),
         ProbeSegment("hold", 20, 0., .5),
-        ProbeSegment("restart", 40, .3, 0.),
-        ProbeSegment("final_brake", 40, 0., .5),
+        ProbeSegment("restart", 100, .5, 0., until_speed_mps=2.),
+        ProbeSegment("final_brake", 80, 0., .15, until_speed_mps=.05),
         ProbeSegment("final_hold", 20, 0., .5),
     )
 

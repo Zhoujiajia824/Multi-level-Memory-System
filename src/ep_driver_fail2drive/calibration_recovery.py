@@ -45,11 +45,16 @@ def _read_empty_world(client, identity):
     snapshot = world.get_snapshot()
     # A new SDK client can initially expose an uninitialized cached snapshot.
     # Do not claim a physical-frame count from a different/unavailable epoch.
-    current = getattr(snapshot, "id", None) == world.id
+    epoch_matches = getattr(snapshot, "id", None) == world.id
     frame = getattr(snapshot, "frame", None)
-    current = current and type(frame) is int and frame >= 0
+    # EpisodeState starts with the correct epoch but a default Timestamp(frame=0).
+    # Public SDK fields cannot distinguish that cache from a genuine initial 0,
+    # so conservatively omit counts until a positive frame has been observed.
+    initialized = type(frame) is int and frame > 0
+    current = epoch_matches and initialized
     state = {"world_id": world.id, "map": identity["map"], "settings": settings,
-             "snapshot_epoch_matches": current, "world_frame": frame if current else None,
+             "snapshot_epoch_matches": epoch_matches, "snapshot_initialized": initialized,
+             "world_frame": frame if current else None,
              "world_elapsed_s": finite(snapshot.timestamp.elapsed_seconds, "snapshot time") if current else None}
     return world, state
 

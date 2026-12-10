@@ -27,6 +27,7 @@ class ProbeSegment:
     throttle: float
     brake: float
     steer: float = 0.
+    until_speed_mps: float | None = None
 
     def __post_init__(self):
         if not isinstance(self.label, str) or not self.label.strip():
@@ -39,6 +40,19 @@ class ProbeSegment:
             raise ContractError("probe pedal or steering exceeds the bounded calibration envelope")
         if self.throttle > 0 and self.brake > 0:
             raise ContractError("probe cannot request simultaneous throttle and brake")
+        if self.until_speed_mps is not None:
+            target = finite(self.until_speed_mps, "until_speed_mps")
+            if target < 0 or self.steer or not (self.throttle > 0 or self.brake > 0):
+                raise ContractError("speed-ended probes require nonnegative speed and one straight pedal input")
+            if self.throttle > 0 and target == 0:
+                raise ContractError("accelerating probe needs a positive target speed")
+            object.__setattr__(self, "until_speed_mps", target)
+
+
+def _probe_target_reached(segment, speed):
+    if segment.until_speed_mps is None or speed is None:
+        return False
+    return speed >= segment.until_speed_mps if segment.throttle > 0 else speed <= segment.until_speed_mps
 
 
 def _request(throttle, brake, steer):
@@ -63,7 +77,10 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                        wheel_locations=None):
     """Run a finite development probe and retain actual next-frame evidence.
 
-    The overall protocol is capped at 600 physical ticks. An initial brake-only
+    The overall protocol is capped at 600 physical ticks. Speed-ended inputs
+    remain constant until three consecutive measured feedbacks meet the target
+    or their finite tick cap expires; an already-reached target is skipped.
+    An initial brake-only
     period warms the causal estimator; a final brake-only period is mandatory.
     Failure queues full brake without an extra tick, records that it remains
     UNACKNOWLEDGED, then re-raises. World settings and the actor are never
@@ -87,9 +104,9 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
     if sum(s.ticks for s in protocol) > 600:
         raise ContractError("complete probe protocol cannot exceed 600 physical ticks")
     first, last = protocol[0], protocol[-1]
-    if first.throttle or first.steer or first.brake < .3 or first.ticks < 3:
+    if first.throttle or first.steer or first.brake < .3 or first.ticks < 3 or first.until_speed_mps is not None:
         raise ContractError("first segment must provide at least three straight brake-only warmup ticks")
-    if last.throttle or last.steer or last.brake < .3:
+    if last.throttle or last.steer or last.brake < .3 or last.until_speed_mps is not None:
         raise ContractError("last segment must provide straight brake-only hold")
     if type(vehicle.id) is not int or vehicle.id <= 0:
         raise ContractError("probe vehicle identity is invalid")
@@ -106,6 +123,8 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
         raise ContractError("probe world is not configured for the requested synchronous step")
     prepared = []
     for segment in protocol:
+        if segment.until_speed_mps is not None and segment.until_speed_mps >= speed_limit:
+            raise ContractError("probe speed target must stay below its hard speed bound")
         requested = _request(segment.throttle, segment.brake, segment.steer)
         command = control_factory(**requested)
         if not _matches(requested, command):
@@ -136,11 +155,22 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
     attempted_motion, ticks, tick_calls, max_speed, max_distance = False, 0, 0, 0., 0.
     last_requested, after = None, None
     last_tick_return_frame = None
+    segment_outcomes = []
     try:
         emit({"purpose": PURPOSE, "kind": "initial_measurement", "requested": None,
               "source_before": None, "observation": current, "feedback": None,
               "applied_control_match": None, "bounds": None})
-        for segment, requested, command in prepared:
+        for segment_index, (segment, requested, command) in enumerate(prepared):
+            initial_speed = feedback.speed_mps if feedback is not None else None
+            outcome = {"index": segment_index, "label": segment.label, "executed_ticks": 0,
+                       "max_ticks": segment.ticks, "target_speed_mps": segment.until_speed_mps,
+                       "initial_speed_mps": initial_speed, "final_speed_mps": initial_speed,
+                       "outcome": None}
+            segment_outcomes.append(outcome)
+            if _probe_target_reached(segment, initial_speed):
+                outcome["outcome"] = "already_at_target"
+                continue
+            confirmations = 0
             for segment_tick in range(segment.ticks):
                 before = current
                 last_requested, after = requested, None
@@ -174,8 +204,20 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                           "reverse_motion": forward_speed is not None and forward_speed < -.1}
                 current = after
                 max_speed, max_distance = max(max_speed, speed or 0.), max(max_distance, distance)
+                confirmations = (confirmations + 1 if frame_ok and matched
+                                 and _probe_target_reached(segment, speed) else 0)
+                reached = confirmations >= 3
+                segment_exit = None
+                if reached:
+                    segment_exit = "target_reached"
+                elif segment_tick+1 == segment.ticks:
+                    segment_exit = "fixed_input_completed" if segment.until_speed_mps is None else "finite_cap_reached"
+                outcome.update(executed_ticks=segment_tick+1, final_speed_mps=speed, outcome=segment_exit)
                 emit({"purpose": PURPOSE, "kind": "measurement", "segment": segment.label,
-                      "segment_tick": segment_tick, "physical_tick": ticks, "requested": requested,
+                      "segment_index": segment_index, "segment_tick": segment_tick,
+                      "speed_target_mps": segment.until_speed_mps, "speed_target_reached": reached,
+                      "speed_target_confirmations": confirmations, "segment_exit": outcome["outcome"],
+                      "physical_tick": ticks, "requested": requested,
                       "source_before": source_before, "observation": after,
                       "feedback": asdict(feedback) if feedback is not None else None,
                       "frame_binding_valid": frame_ok, "applied_control_match": matched, "bounds": bounds})
@@ -183,12 +225,17 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                     raise ContractError("probe next-frame binding, applied-control acknowledgement or motion bound failed")
                 if after["world"]["settings"]["synchronous_mode"] is not True:
                     raise ContractError("probe lost synchronous world ownership")
+                if reached:
+                    break
         return {"purpose": PURPOSE, "status": "probe_completed", "physical_ticks": ticks,
                 "tick_calls": tick_calls,
                 "source_start": initial["source"], "source_end": current["source"],
                 "max_speed_mps": max_speed, "max_displacement_m": max_distance,
                 "final_speed_mps": feedback.speed_mps if feedback is not None else None,
                 "stationary_at_end": feedback is not None and feedback.speed_mps <= .05,
+                "segment_outcomes": segment_outcomes,
+                "protocol_max_ticks": sum(segment.ticks for segment in protocol),
+                "excitation_targets_reached": all(s["outcome"] != "finite_cap_reached" for s in segment_outcomes),
                 "motion_reference_verified": False, "actuation_calibrated": False}
     except BaseException as exc:
         cleanup = {"requested": cleanup_request, "queued": False, "acknowledged": False,
@@ -204,7 +251,8 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                   "physical_ticks": ticks, "requested": last_requested, "observation": after,
                   "tick_calls": tick_calls, "physical_advance_unknown": after is None and tick_calls > ticks,
                   "last_tick_return_frame": last_tick_return_frame, "world_state_after_unavailable": after is None,
-                  "last_known_source": current["source"], "cleanup_command": cleanup})
+                  "last_known_source": current["source"], "segment_outcomes": segment_outcomes,
+                  "cleanup_command": cleanup})
         except BaseException:
             pass  # Preserve the original failure if the artifact sink itself fails.
         raise
