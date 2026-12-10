@@ -19,6 +19,10 @@ from .spatial import rigid_matrix, transform_point, vector3
 
 PURPOSE = "actuator_calibration_not_evaluation"
 MIN_MOVING_SPEED_MPS, MIN_REGIME_SAMPLES, SETTLE_SAMPLES = .3, 8, 5
+# Candidate identification limits, not a substitute for an independent vehicle
+# response test. Freeze them in the report; do not tune them to admit a run.
+FIT_POLICY_VERSION = "center-moving-linear-2.1"
+MAX_FIT_RMSE_MPS2, MAX_GROUP_RMSE_MPS2 = .5, .75
 
 
 def _control(value):
@@ -104,10 +108,16 @@ def fit_actuation_candidate(records, *, calibration_id):
         raise ContractError("calibration_id is required")
     diagnostics = {"reasons": [], "excluded_samples": {}, "monitoring_coverage": False,
                    "startup_pending": True, "moving_steering_pending": True,
-                   "minimum_moving_speed_mps": MIN_MOVING_SPEED_MPS, "settle_samples": SETTLE_SAMPLES}
+                   "minimum_moving_speed_mps": MIN_MOVING_SPEED_MPS, "settle_samples": SETTLE_SAMPLES,
+                   "fit_policy_version": FIT_POLICY_VERSION, "candidate_checks_passed": False,
+                   "quality_limits": {"fit_rmse_mps2": MAX_FIT_RMSE_MPS2,
+                                      "group_rmse_mps2": MAX_GROUP_RMSE_MPS2},
+                   "moving_sample_domain": "both measured intervals of the three-pose derivative must be moving; no future-frame or residual-based removal",
+                   "moving_window_exclusions": []}
     report = {"status": "insufficient_data", "actuation_model": None, "diagnostics": diagnostics,
               "actuation_calibrated": False, "formal_evaluation_ready": False}
     excluded, samples, positions, previous, controls, stable = Counter(), [], [], None, [], 0
+    sample_sources, control_block = [], 0
     try:
         records = list(records)
         diagnostics["journal_sha256"] = hashlib.sha256(json.dumps(
@@ -159,6 +169,8 @@ def fit_actuation_candidate(records, *, calibration_id):
             same = bool(controls) and control[3] == controls[-1][3] and all(
                 abs(control[i] - controls[-1][i]) <= 1e-6 for i in range(3))
             stable = stable + 1 if same else 1
+            if not same:
+                control_block += 1
             controls = [*controls[-1:], control]
             vehicle = observation["vehicle"]
             point = transform_point(rigid_matrix(vehicle["pose"]["matrix"]), vehicle["bounding_box"]["center_actor_m"])
@@ -168,10 +180,28 @@ def fit_actuation_candidate(records, *, calibration_id):
             if feedback is None:
                 excluded["derivative_warmup"] += 1
                 continue
+            # A physical violation must invalidate the run before any fit-domain
+            # exclusion. Use actual interval displacement, not the extrapolated
+            # endpoint velocity that can change sign during a forward stop.
+            if feedback.observed_interval_forward_speed_mps < -.1:
+                raise ContractError("measured reverse motion contradicts the forward-only probe")
             mid_velocity = tuple(finite((positions[2][i] - positions[0][i]) / (2*dt), "midpoint_velocity") for i in range(2))
             speed = finite(math.hypot(*mid_velocity), "midpoint_speed")
+            if mid_velocity[0]*math.cos(feedback.heading_rad) + mid_velocity[1]*math.sin(feedback.heading_rad) < -.1:
+                raise ContractError("measured reverse motion contradicts the forward-only probe")
             if speed < MIN_MOVING_SPEED_MPS:
                 excluded["stationary_or_low_speed"] += 1
+                continue
+            interval_speeds = [math.hypot(*(finite((positions[j+1][i]-positions[j][i])/dt,
+                                                  "derivative_interval_velocity") for i in range(2))) for j in (0, 1)]
+            if min(interval_speeds) < MIN_MOVING_SPEED_MPS:
+                # A moving midpoint can straddle the stop/launch boundary. That
+                # window is not entirely in this model's declared moving domain.
+                # Its raw motion remains in the sealed journal and stop analysis.
+                excluded["moving_window_below_minimum_speed"] += 1
+                diagnostics["moving_window_exclusions"].append({
+                    "source_frame": observation["source"]["world_frame"], "midpoint_speed_mps": speed,
+                    "interval_speeds_mps": interval_speeds})
                 continue
             if stable < SETTLE_SAMPLES:
                 excluded["command_or_gear_transition"] += 1
@@ -179,12 +209,11 @@ def fit_actuation_candidate(records, *, calibration_id):
             if abs(control[2]) > 1e-8:
                 excluded["nonzero_steering"] += 1
                 continue
-            if mid_velocity[0]*math.cos(feedback.heading_rad) + mid_velocity[1]*math.sin(feedback.heading_rad) < -.1:
-                raise ContractError("measured reverse motion contradicts the forward-only probe")
             acceleration = finite(sum(mid_velocity[i] * feedback.acceleration_xy_mps2[i] for i in range(2)) / speed,
                                   "measured_center_tangential_acceleration")
             regime = "throttle" if control[0] > 1e-6 else "brake" if control[1] > 1e-6 else "coast"
             samples.append((speed, control[0], control[1], acceleration, regime))
+            sample_sources.append((control_block, observation["source"]["world_frame"], control[3]))
         counts = Counter(sample[4] for sample in samples)
         diagnostics.update(excluded_samples=dict(excluded), retained_samples=len(samples), regime_samples=dict(counts),
                            source_fingerprint=source,
@@ -206,22 +235,48 @@ def fit_actuation_candidate(records, *, calibration_id):
         if rank != 4 or condition > 1e6:
             raise ContractError("longitudinal design is rank-deficient or ill-conditioned")
         b0, b1, throttle_gain, brake_gain = (finite(float(v), "coefficient") for v in coefficients)
-        if throttle_gain <= 0 or brake_gain <= 0:
-            raise ContractError("identified throttle/brake gain is not physically positive")
         residual = y - x @ coefficients
         def rmse(mask):
             return finite(math.hypot(*(float(v) for v in residual[mask])) / math.sqrt(int(mask.sum())), "fit_rmse")
         maximum = max(speeds)
-        model = ActuationModel(calibration_id, source["type_id"], (0., maximum),
-                               (b0, finite(b0+b1*maximum, "coast_at_max_speed")),
-                               (throttle_gain, throttle_gain), (brake_gain, brake_gain), None, None,
-                               "candidate_from_measurements", steering_scope="straight_only")
+        blocks = []
+        for block in dict.fromkeys(s[0] for s in sample_sources):
+            mask = np.asarray([s[0] == block for s in sample_sources])
+            indices = np.flatnonzero(mask)
+            first, last = int(indices[0]), int(indices[-1])
+            blocks.append({"control_block": block, "regime": samples[first][4], "samples": int(mask.sum()),
+                           "throttle": samples[first][1], "brake": samples[first][2], "gear": sample_sources[first][2],
+                           "source_frame_first": sample_sources[first][1], "source_frame_last": sample_sources[last][1],
+                           "sample_center_time_span_s": (sample_sources[last][1]-sample_sources[first][1])*dt,
+                           "speed_range_mps": [min(speeds[i] for i in indices), max(speeds[i] for i in indices)],
+                           "rmse_mps2": rmse(mask), "max_abs_residual_mps2": float(np.max(np.abs(residual[mask])))})
         diagnostics.update(coefficients={"b0": b0, "b1": b1, "throttle_gain": throttle_gain, "brake_gain": brake_gain},
                            design_rank=int(rank), design_condition=condition, fit_samples=int(train.sum()),
                            holdout_samples=int(held.sum()), train_rmse_mps2=rmse(train), holdout_rmse_mps2=rmse(held),
                            per_regime_rmse_mps2={k: rmse(np.asarray([s[4] == k for s in samples])) for k in counts},
+                           control_blocks=blocks,
                            measured_speed_range_mps=[min(speeds), maximum], model_speed_range_mps=[0., maximum],
                            zero_to_minimum_measured_speed_is_extrapolation=True)
+        # Preserve coefficients and errors even when identification fails. A
+        # negative estimate says this dataset/model did not identify the gain;
+        # it is not a claim that physical braking accelerates the vehicle.
+        reasons = diagnostics["reasons"]
+        if throttle_gain <= 0 or brake_gain <= 0:
+            reasons.append("identified throttle/brake gain is not physically positive; moving model is not identified")
+        for name in ("train_rmse_mps2", "holdout_rmse_mps2"):
+            if diagnostics[name] > MAX_FIT_RMSE_MPS2:
+                reasons.append(name + " exceeds candidate fit quality limit")
+        if any(value > MAX_GROUP_RMSE_MPS2 for value in diagnostics["per_regime_rmse_mps2"].values()):
+            reasons.append("per-regime acceleration error exceeds candidate fit quality limit")
+        if any(block["rmse_mps2"] > MAX_GROUP_RMSE_MPS2 for block in blocks):
+            reasons.append("per-control-block acceleration error exceeds candidate fit quality limit")
+        if reasons:
+            return report
+        model = ActuationModel(calibration_id, source["type_id"], (0., maximum),
+                               (b0, finite(b0+b1*maximum, "coast_at_max_speed")),
+                               (throttle_gain, throttle_gain), (brake_gain, brake_gain), None, None,
+                               "candidate_from_measurements", steering_scope="straight_only")
+        diagnostics["candidate_checks_passed"] = True
         report.update(status="candidate_available", actuation_model=model.to_dict())
     except (ContractError, TypeError, KeyError, AttributeError, ValueError, OverflowError, ImportError, ArithmeticError) as exc:
         diagnostics["reasons"].append(str(exc))
