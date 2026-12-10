@@ -21,8 +21,30 @@ PURPOSE = "actuator_calibration_not_evaluation"
 MIN_MOVING_SPEED_MPS, MIN_REGIME_SAMPLES, SETTLE_SAMPLES = .3, 8, 5
 # Candidate identification limits, not a substitute for an independent vehicle
 # response test. Freeze them in the report; do not tune them to admit a run.
-FIT_POLICY_VERSION = "center-moving-linear-2.1"
+FIT_POLICY_VERSION = "center-moving-blocked-linear-2.2"
 MAX_FIT_RMSE_MPS2, MAX_GROUP_RMSE_MPS2 = .5, .75
+SPEED_SUPPORT_TOLERANCE_MPS = .15
+
+
+def _protocol_row(row, declaration, previous_segment):
+    """Bind roles to the frozen input plan, not a free-form segment label."""
+    index, tick = row.get("segment_index"), row.get("segment_tick")
+    if (type(index) is not int or not 0 <= index < len(declaration["segments"])
+            or type(tick) is not int or not 0 <= tick < declaration["segments"][index]["ticks"]):
+        raise ContractError("probe measurement has invalid declared segment/tick binding")
+    segment = declaration["segments"][index]
+    if row.get("probe_profile") != declaration["profile"] or row.get("fit_role") != segment["fit_role"]:
+        raise ContractError("probe measurement role/profile differs from the frozen protocol")
+    if any(abs(finite(row["requested"][key], "requested."+key)-segment[key]) > 1e-6
+           for key in ("throttle", "brake", "steer")):
+        raise ContractError("probe requested input differs from its frozen segment")
+    if previous_segment is not None:
+        old_index, old_tick = previous_segment
+        if index < old_index or (index == old_index and tick != old_tick+1) or (index > old_index and tick != 0):
+            raise ContractError("probe segment/tick sequence is not forward and contiguous")
+    elif tick != 0:
+        raise ContractError("first executed probe segment must begin at tick zero")
+    return segment["fit_role"], (index, tick)
 
 
 def _control(value):
@@ -113,11 +135,17 @@ def fit_actuation_candidate(records, *, calibration_id):
                    "quality_limits": {"fit_rmse_mps2": MAX_FIT_RMSE_MPS2,
                                       "group_rmse_mps2": MAX_GROUP_RMSE_MPS2},
                    "moving_sample_domain": "both measured intervals of the three-pose derivative must be moving; no future-frame or residual-based removal",
-                   "moving_window_exclusions": []}
+                   "moving_window_exclusions": [], "data_sufficiency_passed": False,
+                   "rejection_categories": [],
+                   "validation": {"method": "whole_physical_control_blocks_same_session",
+                                  "passed": False, "speed_support_tolerance_mps": SPEED_SUPPORT_TOLERANCE_MPS,
+                                  "limitation": "same-session blocked prediction check; not independent vehicle validation"}}
     report = {"status": "insufficient_data", "actuation_model": None, "diagnostics": diagnostics,
               "actuation_calibrated": False, "formal_evaluation_ready": False}
     excluded, samples, positions, previous, controls, stable = Counter(), [], [], None, [], 0
-    sample_sources, control_block = [], 0
+    sample_sources, control_block, roles = [], 0, []
+    declaration, new_profile, previous_segment = None, False, None
+    fit_minimum, fit_maximum = MIN_MOVING_SPEED_MPS, None
     try:
         records = list(records)
         diagnostics["journal_sha256"] = hashlib.sha256(json.dumps(
@@ -146,6 +174,14 @@ def fit_actuation_candidate(records, *, calibration_id):
                 if hz < 1 or not math.isclose(hz * dt, 1., rel_tol=0, abs_tol=1e-9):
                     raise ContractError("journal does not use an integer fixed world frequency")
                 estimator = CausalFeedback(hz)
+                if row.get("probe_protocol") is not None:
+                    from .calibration_protocols import validate_probe_protocol, DEFAULT_PROBE_PROFILE
+                    declaration = validate_probe_protocol(row["probe_protocol"], world_hz=hz)
+                    new_profile = declaration["profile"] == DEFAULT_PROBE_PROFILE
+                    if new_profile:
+                        fit_minimum, fit_maximum = declaration["identification_speed_range_mps"]
+                diagnostics.update(probe_profile=declaration["profile"] if declaration else "legacy_unversioned",
+                                   minimum_moving_speed_mps=fit_minimum, maximum_identification_speed_mps=fit_maximum)
             elif (kind != "measurement" or row.get("frame_binding_valid") is not True
                   or row.get("applied_control_match") is not True or row["source_before"] != previous["source"]):
                 raise ContractError("journal control acknowledgement or source binding is invalid")
@@ -166,6 +202,15 @@ def fit_actuation_candidate(records, *, calibration_id):
                     raise ContractError("requested and actual transmission mode disagree")
                 if control[0] > 0 and control[1] > 0:
                     raise ContractError("journal requests simultaneous throttle and brake")
+            role = "identification"
+            if new_profile:
+                if previous is None:
+                    role = "transition"
+                else:
+                    role, previous_segment = _protocol_row(row, declaration, previous_segment)
+                    if len(observed_rows) > declaration["protocol_max_ticks"]:
+                        raise ContractError("probe measurements exceed the frozen finite protocol")
+            roles = [*roles[-2:], role]
             same = bool(controls) and control[3] == controls[-1][3] and all(
                 abs(control[i] - controls[-1][i]) <= 1e-6 for i in range(3))
             stable = stable + 1 if same else 1
@@ -189,12 +234,15 @@ def fit_actuation_candidate(records, *, calibration_id):
             speed = finite(math.hypot(*mid_velocity), "midpoint_speed")
             if mid_velocity[0]*math.cos(feedback.heading_rad) + mid_velocity[1]*math.sin(feedback.heading_rad) < -.1:
                 raise ContractError("measured reverse motion contradicts the forward-only probe")
-            if speed < MIN_MOVING_SPEED_MPS:
+            if new_profile and any(role != "identification" for role in roles):
+                excluded["non_identification_window"] += 1
+                continue
+            if speed < fit_minimum:
                 excluded["stationary_or_low_speed"] += 1
                 continue
             interval_speeds = [math.hypot(*(finite((positions[j+1][i]-positions[j][i])/dt,
                                                   "derivative_interval_velocity") for i in range(2))) for j in (0, 1)]
-            if min(interval_speeds) < MIN_MOVING_SPEED_MPS:
+            if min(interval_speeds) < fit_minimum:
                 # A moving midpoint can straddle the stop/launch boundary. That
                 # window is not entirely in this model's declared moving domain.
                 # Its raw motion remains in the sealed journal and stop analysis.
@@ -202,6 +250,9 @@ def fit_actuation_candidate(records, *, calibration_id):
                 diagnostics["moving_window_exclusions"].append({
                     "source_frame": observation["source"]["world_frame"], "midpoint_speed_mps": speed,
                     "interval_speeds_mps": interval_speeds})
+                continue
+            if fit_maximum is not None and max(speed, *interval_speeds) > fit_maximum:
+                excluded["moving_window_above_identification_speed"] += 1
                 continue
             if stable < SETTLE_SAMPLES:
                 excluded["command_or_gear_transition"] += 1
@@ -219,7 +270,8 @@ def fit_actuation_candidate(records, *, calibration_id):
                            source_fingerprint=source,
                            monitoring_coverage=_monitoring_coverage(records, observed_rows),
                            measurement_method="center position second difference and midpoint velocity; constant reported controls",
-                           split="every fifth retained sample held out; adjacent finite differences overlap, not independent validation")
+                           split=("last physical control block of each input level held out in full; same-session validation only"
+                                  if new_profile else "legacy diagnostic: every fifth retained sample; overlapping differences, no candidate admission"))
         if any(counts[k] < MIN_REGIME_SAMPLES for k in ("coast", "throttle", "brake")):
             raise ContractError("at least eight moving stable samples per coast/throttle/brake regime are required")
         speeds = [sample[0] for sample in samples]
@@ -228,13 +280,19 @@ def fit_actuation_candidate(records, *, calibration_id):
         import numpy as np  # Offline fitter only; never imported in the SDK/control loop.
         x = np.asarray([(1., s[0], s[1], -s[2]) for s in samples], float)
         y = np.asarray([s[3] for s in samples], float)
-        held = np.arange(len(samples)) % 5 == 0
+        all_samples = np.ones(len(samples), dtype=bool)
+        held = np.arange(len(samples)) % 5 == 0 if not new_profile else np.zeros(len(samples), dtype=bool)
         train = ~held
-        condition = finite(float(np.linalg.cond(x[train])), "design_condition")
-        coefficients, _, rank, _ = np.linalg.lstsq(x[train], y[train], rcond=None)
-        if rank != 4 or condition > 1e6:
-            raise ContractError("longitudinal design is rank-deficient or ill-conditioned")
-        b0, b1, throttle_gain, brake_gain = (finite(float(v), "coefficient") for v in coefficients)
+
+        def solve(mask):
+            condition = finite(float(np.linalg.cond(x[mask])), "design_condition")
+            values, _, rank, _ = np.linalg.lstsq(x[mask], y[mask], rcond=None)
+            if rank != 4 or condition > 1e6:
+                raise ContractError("longitudinal design is rank-deficient or ill-conditioned")
+            return tuple(finite(float(v), "coefficient") for v in values), int(rank), condition
+
+        coefficients, rank, condition = solve(all_samples if new_profile else train)
+        b0, b1, throttle_gain, brake_gain = coefficients
         residual = y - x @ coefficients
         def rmse(mask):
             return finite(math.hypot(*(float(v) for v in residual[mask])) / math.sqrt(int(mask.sum())), "fit_rmse")
@@ -252,7 +310,9 @@ def fit_actuation_candidate(records, *, calibration_id):
                            "rmse_mps2": rmse(mask), "max_abs_residual_mps2": float(np.max(np.abs(residual[mask])))})
         diagnostics.update(coefficients={"b0": b0, "b1": b1, "throttle_gain": throttle_gain, "brake_gain": brake_gain},
                            design_rank=int(rank), design_condition=condition, fit_samples=int(train.sum()),
-                           holdout_samples=int(held.sum()), train_rmse_mps2=rmse(train), holdout_rmse_mps2=rmse(held),
+                           holdout_samples=int(held.sum()), train_rmse_mps2=rmse(train),
+                           holdout_rmse_mps2=rmse(held) if held.any() else None,
+                           all_fit_rmse_mps2=rmse(all_samples),
                            per_regime_rmse_mps2={k: rmse(np.asarray([s[4] == k for s in samples])) for k in counts},
                            control_blocks=blocks,
                            measured_speed_range_mps=[min(speeds), maximum], model_speed_range_mps=[0., maximum],
@@ -263,15 +323,106 @@ def fit_actuation_candidate(records, *, calibration_id):
         reasons = diagnostics["reasons"]
         if throttle_gain <= 0 or brake_gain <= 0:
             reasons.append("identified throttle/brake gain is not physically positive; moving model is not identified")
-        for name in ("train_rmse_mps2", "holdout_rmse_mps2"):
-            if diagnostics[name] > MAX_FIT_RMSE_MPS2:
+        for name in ("train_rmse_mps2", "holdout_rmse_mps2", "all_fit_rmse_mps2"):
+            if diagnostics[name] is not None and diagnostics[name] > MAX_FIT_RMSE_MPS2:
                 reasons.append(name + " exceeds candidate fit quality limit")
         if any(value > MAX_GROUP_RMSE_MPS2 for value in diagnostics["per_regime_rmse_mps2"].values()):
             reasons.append("per-regime acceleration error exceeds candidate fit quality limit")
         if any(block["rmse_mps2"] > MAX_GROUP_RMSE_MPS2 for block in blocks):
             reasons.append("per-control-block acceleration error exceeds candidate fit quality limit")
         if reasons:
+            diagnostics["rejection_categories"].append("model_mismatch")
+        if not new_profile:
+            reasons.append("legacy probe lacks the frozen repeated-input identification protocol; diagnostics only")
+            diagnostics["rejection_categories"].append("protocol_not_supported")
             return report
+
+        # Only actual input/gear changes create a physical block. Segment names
+        # or role annotations cannot turn an uninterrupted input into repeats.
+        validation = diagnostics["validation"]
+        level_support, held_blocks = [], []
+        block_ids = [item[0] for item in sample_sources]
+        for number, level in enumerate(declaration["required_control_levels"]):
+            mask = np.asarray([abs(s[1]-level["throttle"]) <= 1e-6 and abs(s[2]-level["brake"]) <= 1e-6
+                               for s in samples])
+            ids = list(dict.fromkeys(block_ids[index] for index in np.flatnonzero(mask)))
+            qualified = [block for block in ids if sum(mask[index] and block_ids[index] == block
+                                                     for index in range(len(samples))) >= MIN_REGIME_SAMPLES]
+            support = {"level": number, **level, "samples": int(mask.sum()), "control_blocks": ids,
+                       "qualified_control_blocks": qualified}
+            level_support.append(support)
+            if len(qualified) < 2 or not ids or ids[-1] not in qualified:
+                reasons.append(f"input level {number} requires two separate physical control blocks with at least eight moving samples, including its last block")
+            elif ids:
+                held_blocks.append(ids[-1])
+        validation["control_levels"] = level_support
+        if len(held_blocks) != len(level_support):
+            diagnostics["rejection_categories"].append("insufficient_input_support")
+            return report
+        held = np.asarray([block in held_blocks for block in block_ids])
+        train = ~held
+        validation.update(training_blocks=list(dict.fromkeys(block_ids[index] for index in np.flatnonzero(train))),
+                          holdout_blocks=held_blocks)
+        poses = lambda mask: {frame-offset for index in np.flatnonzero(mask)
+                              for frame in (sample_sources[index][1],) for offset in (0, 1, 2)}
+        training_poses, held_poses = poses(train), poses(held)
+        validation.update(training_pose_support_frames=sorted(training_poses), holdout_pose_support_frames=sorted(held_poses),
+                          source_support_disjoint=not bool(training_poses & held_poses))
+        support_ok = not bool(training_poses & held_poses)
+        for support in level_support:
+            level = declaration["required_control_levels"][support["level"]]
+            level_mask = np.asarray([abs(s[1]-level["throttle"]) <= 1e-6 and abs(s[2]-level["brake"]) <= 1e-6
+                                     for s in samples])
+            train_speeds = [speeds[i] for i in np.flatnonzero(train & level_mask)]
+            held_speeds = [speeds[i] for i in np.flatnonzero(held & level_mask)]
+            minimum, maximum = min(train_speeds), max(train_speeds)
+            within = sum(minimum-SPEED_SUPPORT_TOLERANCE_MPS <= speed <= maximum+SPEED_SUPPORT_TOLERANCE_MPS
+                         for speed in held_speeds)
+            support.update(training_samples=len(train_speeds), holdout_samples=len(held_speeds),
+                           training_speed_range_mps=[minimum, maximum],
+                           holdout_speed_range_mps=[min(held_speeds), max(held_speeds)],
+                           supported_holdout_samples=within, outside_training_speed_support=len(held_speeds)-within)
+            if within < MIN_REGIME_SAMPLES:
+                support_ok = False
+                reasons.append(f"input level {support['level']} has fewer than eight holdout samples in training speed support")
+        if not validation["source_support_disjoint"]:
+            reasons.append("training and holdout derivatives share raw pose support")
+        if not support_ok:
+            diagnostics["rejection_categories"].append("insufficient_input_support")
+            return report
+        diagnostics["data_sufficiency_passed"] = True
+        # The entire last block is held out. No holdout sample, including those
+        # outside training speed support, is discarded from its error metrics.
+        training_coefficients, training_rank, training_condition = solve(train)
+        validation_residual = y-x @ np.asarray(training_coefficients)
+        validation_rmse = lambda mask: finite(float(np.linalg.norm(validation_residual[mask])) /
+                                               math.sqrt(int(mask.sum())), "validation_rmse")
+        training_errors, held_errors = validation_rmse(train), validation_rmse(held)
+        validation.update(coefficients=dict(zip(("b0", "b1", "throttle_gain", "brake_gain"), training_coefficients)),
+                          design_rank=training_rank, design_condition=training_condition,
+                          training_rmse_mps2=training_errors, holdout_rmse_mps2=held_errors,
+                          all_fit_coefficient_change={key: diagnostics["coefficients"][key]-value
+                                                      for key, value in zip(("b0", "b1", "throttle_gain", "brake_gain"), training_coefficients)})
+        diagnostics.update(fit_samples=int(train.sum()), holdout_samples=int(held.sum()),
+                           train_rmse_mps2=training_errors, holdout_rmse_mps2=held_errors)
+        validation_reasons = []
+        if training_coefficients[2] <= 0 or training_coefficients[3] <= 0:
+            validation_reasons.append("blocked training fit identified a non-positive throttle/brake gain; moving model is not identified")
+        if max(training_errors, held_errors) > MAX_FIT_RMSE_MPS2:
+            validation_reasons.append("whole-block training/holdout acceleration error exceeds candidate fit quality limit")
+        for block in blocks:
+            mask = np.asarray([value == block["control_block"] for value in block_ids])
+            block["validation_role"] = "holdout" if block["control_block"] in held_blocks else "training"
+            block["validation_rmse_mps2"] = validation_rmse(mask)
+            if block["validation_rmse_mps2"] > MAX_GROUP_RMSE_MPS2:
+                validation_reasons.append(f"whole-block validation: physical control block {block['control_block']} acceleration error exceeds candidate fit quality limit")
+        validation["passed"] = not validation_reasons
+        reasons.extend(validation_reasons)
+        if validation_reasons and "model_mismatch" not in diagnostics["rejection_categories"]:
+            diagnostics["rejection_categories"].append("model_mismatch")
+        if reasons:
+            return report
+        maximum = max(speeds)
         model = ActuationModel(calibration_id, source["type_id"], (0., maximum),
                                (b0, finite(b0+b1*maximum, "coast_at_max_speed")),
                                (throttle_gain, throttle_gain), (brake_gain, brake_gain), None, None,
@@ -281,4 +432,6 @@ def fit_actuation_candidate(records, *, calibration_id):
     except (ContractError, TypeError, KeyError, AttributeError, ValueError, OverflowError, ImportError, ArithmeticError) as exc:
         diagnostics["reasons"].append(str(exc))
         diagnostics["excluded_samples"] = dict(excluded)
+        if not diagnostics["rejection_categories"]:
+            diagnostics["rejection_categories"].append("invalid_or_insufficient_evidence")
     return report

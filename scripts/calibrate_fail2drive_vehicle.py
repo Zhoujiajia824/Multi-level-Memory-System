@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ep_driver_fail2drive.calibration_analysis import CalibrationCriteria, analyze_calibration_records
 from ep_driver_fail2drive.calibration_artifacts import load_calibration_run, load_candidate_evidence
 from ep_driver_fail2drive.calibration_site import audit_calibration_site
+from ep_driver_fail2drive.calibration_protocols import DEFAULT_PROBE_PROFILE, PROBE_PROFILES, probe_protocol
 from ep_driver_fail2drive.contracts import ContractError, positive
 
 
@@ -37,6 +38,8 @@ def parser():
         child.add_argument("--max-speed", type=float, default=5.)
         child.add_argument("--max-distance", type=float, default=80.)
         child.add_argument("--output-dir", type=Path)
+        if name == "probe":
+            child.add_argument("--profile", choices=PROBE_PROFILES, default=DEFAULT_PROBE_PROFILE)
         if name == "tracking":
             child.add_argument("--model", type=Path, required=True)
     recovery = commands.add_parser("recover", help="restore an empty world after a failed calibration cleanup")
@@ -136,6 +139,12 @@ def run(args, *, client_factory=None, sdk=None):
         positive(args.max_speed, "max_speed")
         positive(args.max_distance, "max_distance")
         output = _output(args.output_dir, args.action)
+        protocol = probe_protocol(args.profile) if args.action == "probe" else None
+        if protocol is not None and any(value is not None and value >= args.max_speed
+                for segment in protocol["segments"]
+                for value in (segment["until_speed_mps"], segment["speed_ceiling_mps"],
+                              segment["entry_speed_range_mps"][1] if segment["entry_speed_range_mps"] else None)):
+            raise ContractError("selected probe profile requires its targets and domains below the speed bound")
         if args.action == "tracking":
             model, model_evidence = load_candidate_evidence(args.model)
             if model.provenance != "candidate_from_measurements" or model.vehicle_type_id != args.blueprint:
@@ -144,6 +153,8 @@ def run(args, *, client_factory=None, sdk=None):
             return {"dry_run": True, "purpose": "actuator_calibration_not_evaluation", "mode": args.action,
                     "host": args.host, "port": args.port, "spawn_index": args.spawn_index,
                     "blueprint": args.blueprint, "output_dir": str(output),
+                    "speed_limit_mps": args.max_speed, "distance_limit_m": args.max_distance,
+                    "probe_protocol": protocol,
                     "response_criteria": asdict(CalibrationCriteria()), "world_modified": False}
         if not args.exclusive_world or args.spawn_index is None or args.spawn_index < 0:
             raise ContractError("execution requires --exclusive-world and an explicit --spawn-index")
@@ -181,6 +192,7 @@ def run(args, *, client_factory=None, sdk=None):
                                  spawn_index=args.spawn_index, blueprint_id=args.blueprint,
                                  exclusive_world=True, model=model, speed_limit_mps=args.max_speed,
                                  distance_limit_m=args.max_distance, model_evidence=model_evidence,
+                                 probe_profile=args.profile if args.action == "probe" else DEFAULT_PROBE_PROFILE,
                                  **_code_provenance())
 
 

@@ -28,6 +28,10 @@ class ProbeSegment:
     brake: float
     steer: float = 0.
     until_speed_mps: float | None = None
+    fit_role: str = "legacy"
+    entry_speed_range_mps: tuple[float, float] | None = None
+    speed_ceiling_mps: float | None = None
+    speed_floor_mps: float | None = None
 
     def __post_init__(self):
         if not isinstance(self.label, str) or not self.label.strip():
@@ -40,6 +44,26 @@ class ProbeSegment:
             raise ContractError("probe pedal or steering exceeds the bounded calibration envelope")
         if self.throttle > 0 and self.brake > 0:
             raise ContractError("probe cannot request simultaneous throttle and brake")
+        if self.fit_role not in ("legacy", "identification", "transition", "stop_response"):
+            raise ContractError("unknown probe fitting role")
+        if self.entry_speed_range_mps is not None:
+            try:
+                interval = tuple(finite(v, "entry_speed_range_mps") for v in self.entry_speed_range_mps)
+            except TypeError as exc:
+                raise ContractError("entry speed range must contain two finite speeds") from exc
+            if len(interval) != 2 or not 0 <= interval[0] < interval[1] or self.fit_role != "identification":
+                raise ContractError("entry speed range requires a positive ordered identification domain")
+            object.__setattr__(self, "entry_speed_range_mps", interval)
+        if self.speed_ceiling_mps is not None:
+            ceiling = positive(self.speed_ceiling_mps, "speed_ceiling_mps")
+            if not self.throttle or self.steer or self.until_speed_mps is not None:
+                raise ContractError("speed ceiling requires a straight fixed throttle pulse without a speed target")
+            object.__setattr__(self, "speed_ceiling_mps", ceiling)
+        if self.speed_floor_mps is not None:
+            floor = positive(self.speed_floor_mps, "speed_floor_mps")
+            if self.throttle or self.steer or self.until_speed_mps is not None or self.fit_role != "identification":
+                raise ContractError("speed floor requires a straight fixed coast/brake identification pulse")
+            object.__setattr__(self, "speed_floor_mps", floor)
         if self.until_speed_mps is not None:
             target = finite(self.until_speed_mps, "until_speed_mps")
             if target < 0 or self.steer or not (self.throttle > 0 or self.brake > 0):
@@ -98,7 +122,7 @@ def _submission_evidence(submit_control):
 def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                        episode_start_elapsed_s, client_version, server_version, record_callback,
                        exclusive_world=False, world_hz=20, speed_limit_mps=5., distance_limit_m=80.,
-                       wheel_locations=None, submit_control=None):
+                       wheel_locations=None, submit_control=None, probe_protocol=None):
     """Run a finite development probe and retain actual next-frame evidence.
 
     The overall protocol is capped at 600 physical ticks. Speed-ended inputs
@@ -131,6 +155,11 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
         raise ContractError("probe segments must be nonempty validated ProbeSegment objects")
     if sum(s.ticks for s in protocol) > 600:
         raise ContractError("complete probe protocol cannot exceed 600 physical ticks")
+    if probe_protocol is not None:
+        from .calibration_protocols import validate_probe_protocol
+        probe_protocol = validate_probe_protocol(probe_protocol, protocol, world_hz=world_hz)
+    elif any(segment.fit_role != "legacy" for segment in protocol):
+        raise ContractError("non-legacy fitting roles require a complete declared probe protocol")
     first, last = protocol[0], protocol[-1]
     if first.throttle or first.steer or first.brake < .3 or first.ticks < 3 or first.until_speed_mps is not None:
         raise ContractError("first segment must provide at least three straight brake-only warmup ticks")
@@ -153,6 +182,12 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
     for segment in protocol:
         if segment.until_speed_mps is not None and segment.until_speed_mps >= speed_limit:
             raise ContractError("probe speed target must stay below its hard speed bound")
+        if segment.speed_ceiling_mps is not None and segment.speed_ceiling_mps >= speed_limit:
+            raise ContractError("probe speed ceiling must stay below its hard speed bound")
+        if segment.speed_floor_mps is not None and segment.speed_floor_mps >= speed_limit:
+            raise ContractError("probe speed floor must stay below its hard speed bound")
+        if segment.entry_speed_range_mps is not None and segment.entry_speed_range_mps[1] >= speed_limit:
+            raise ContractError("probe entry domain must stay below its hard speed bound")
         requested = _request(segment.throttle, segment.brake, segment.steer)
         command = control_factory(**requested)
         if not _matches(requested, command):
@@ -187,14 +222,25 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
     try:
         emit({"purpose": PURPOSE, "kind": "initial_measurement", "requested": None,
               "source_before": None, "observation": current, "feedback": None,
-              "applied_control_match": None, "bounds": None})
+              "applied_control_match": None, "bounds": None,
+              **({"probe_protocol": probe_protocol} if probe_protocol is not None else {})})
         for segment_index, (segment, requested, command) in enumerate(prepared):
             initial_speed = feedback.speed_mps if feedback is not None else None
             outcome = {"index": segment_index, "label": segment.label, "executed_ticks": 0,
                        "max_ticks": segment.ticks, "target_speed_mps": segment.until_speed_mps,
                        "initial_speed_mps": initial_speed, "final_speed_mps": initial_speed,
-                       "outcome": None}
+                       "fit_role": segment.fit_role,
+                       "entry_speed_range_mps": segment.entry_speed_range_mps,
+                       "speed_ceiling_mps": segment.speed_ceiling_mps,
+                       "speed_floor_mps": segment.speed_floor_mps, "outcome": None}
             segment_outcomes.append(outcome)
+            if segment.entry_speed_range_mps is not None and (initial_speed is None or not
+                    segment.entry_speed_range_mps[0] <= initial_speed <= segment.entry_speed_range_mps[1]):
+                outcome["outcome"] = "entry_speed_outside_domain"
+                continue
+            if segment.speed_ceiling_mps is not None and initial_speed is not None and initial_speed >= segment.speed_ceiling_mps:
+                outcome["outcome"] = "already_at_speed_ceiling"
+                continue
             if _probe_target_reached(segment, initial_speed):
                 outcome["outcome"] = "already_at_target"
                 continue
@@ -238,14 +284,22 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                 confirmations = (confirmations + 1 if frame_ok and matched
                                  and _probe_target_reached(segment, speed) else 0)
                 reached = confirmations >= 3
+                ceiling_reached = segment.speed_ceiling_mps is not None and speed is not None and speed >= segment.speed_ceiling_mps
+                floor_reached = segment.speed_floor_mps is not None and speed is not None and speed <= segment.speed_floor_mps
                 segment_exit = None
                 if reached:
                     segment_exit = "target_reached"
+                elif ceiling_reached:
+                    segment_exit = "speed_ceiling_reached"
+                elif floor_reached:
+                    segment_exit = "speed_floor_reached"
                 elif segment_tick+1 == segment.ticks:
                     segment_exit = "fixed_input_completed" if segment.until_speed_mps is None else "finite_cap_reached"
                 outcome.update(executed_ticks=segment_tick+1, final_speed_mps=speed, outcome=segment_exit)
                 emit({"purpose": PURPOSE, "kind": "measurement", "segment": segment.label,
                       "segment_index": segment_index, "segment_tick": segment_tick,
+                      **({"probe_profile": probe_protocol["profile"], "fit_role": segment.fit_role}
+                         if probe_protocol is not None else {}),
                       "speed_target_mps": segment.until_speed_mps, "speed_target_reached": reached,
                       "speed_target_confirmations": confirmations, "segment_exit": outcome["outcome"],
                       "physical_tick": ticks, "requested": requested,
@@ -260,7 +314,7 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                                         + ", ".join(violations))
                 if after["world"]["settings"]["synchronous_mode"] is not True:
                     raise ContractError("probe lost synchronous world ownership")
-                if reached:
+                if reached or ceiling_reached or floor_reached:
                     break
         return {"purpose": PURPOSE, "status": "probe_completed", "physical_ticks": ticks,
                 "tick_calls": tick_calls,
@@ -270,7 +324,11 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                 "stationary_at_end": feedback is not None and feedback.speed_mps <= .05,
                 "segment_outcomes": segment_outcomes,
                 "protocol_max_ticks": sum(segment.ticks for segment in protocol),
-                "excitation_targets_reached": all(s["outcome"] != "finite_cap_reached" for s in segment_outcomes),
+                "excitation_targets_reached": all(s["outcome"] not in
+                    ("finite_cap_reached", "entry_speed_outside_domain", "already_at_speed_ceiling")
+                    and not (s["fit_role"] == "identification" and s["executed_ticks"] == 0)
+                    for s in segment_outcomes),
+                "probe_profile": probe_protocol["profile"] if probe_protocol is not None else "undeclared_legacy",
                 "motion_reference_verified": False, "actuation_calibrated": False}
     except BaseException as exc:
         failed_submission = _submission_evidence(submit_control)

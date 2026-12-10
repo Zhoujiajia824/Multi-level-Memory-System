@@ -21,7 +21,7 @@ import uuid
 from .actuation_model import ActuationModel
 from .calibration import PURPOSE, _matches, run_actuator_probe, run_tracking_probe
 from .calibration_analysis import CalibrationCriteria
-from .calibration_protocols import probe_segments, TrackingSchedule
+from .calibration_protocols import DEFAULT_PROBE_PROFILE, probe_protocol, probe_segments, TrackingSchedule
 from .calibration_site import audit_calibration_site
 from .contracts import ContractError, finite, positive
 from .control_submission import SynchronousControlSubmitter
@@ -131,13 +131,21 @@ def _require_owner(client, epoch, expected_settings, owned_ids=()):
 def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, blueprint_id,
                           exclusive_world=False, model=None, speed_limit_mps=5.,
                           distance_limit_m=80., drain_seconds=.5, model_evidence=None,
-                          code_revision=None, code_dirty=None):
+                          code_revision=None, code_dirty=None, probe_profile=DEFAULT_PROBE_PROFILE):
     if exclusive_world is not True or mode not in ("probe", "tracking"):
         raise ContractError("calibration requires explicit exclusive ownership and probe/tracking mode")
     if type(spawn_index) is not int or spawn_index < 0 or not isinstance(blueprint_id, str) or not blueprint_id.startswith("vehicle."):
         raise ContractError("an explicit spawn index and vehicle blueprint are required")
     speed_limit = positive(speed_limit_mps, "speed_limit_mps")
     distance_limit = positive(distance_limit_m, "distance_limit_m")
+    protocol = probe_protocol(probe_profile) if mode == "probe" else None
+    if protocol is not None:
+        for segment in probe_segments(probe_profile):
+            upper = [v for v in (segment.until_speed_mps, segment.speed_ceiling_mps,
+                                segment.entry_speed_range_mps[1] if segment.entry_speed_range_mps else None)
+                     if v is not None]
+            if upper and max(upper) >= speed_limit:
+                raise ContractError("selected probe profile requires its targets and domains below the speed bound")
     drain = finite(drain_seconds, "drain_seconds")
     if not 0 <= drain <= 60:
         raise ContractError("callback drain must lie within 0..60 seconds")
@@ -186,6 +194,7 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
                 "spawn_index": spawn_index, "site": site, **versions, "completed": False, "cleanup_ok": False,
                 "response_criteria": asdict(CalibrationCriteria()), "code_revision": code_revision, "code_dirty": code_dirty,
                 "model_evidence": deepcopy(dict(model_evidence)) if mode == "tracking" else None,
+                "probe_protocol": protocol,
                 "setup_frames": [], "saved_world_settings": _settings_values(saved_settings),
                 "configured_world_settings": expected_settings,
                 "speed_limit_mps": speed_limit, "distance_limit_m": distance_limit,
@@ -312,7 +321,8 @@ def run_owned_calibration(client, sdk, *, mode, output_dir, spawn_index, bluepri
                       speed_limit_mps=speed_limit, distance_limit_m=distance_limit,
                       wheel_locations=wheel_locations, submit_control=submitter, **versions)
         if mode == "probe":
-            low_level = run_actuator_probe(world, vehicle, segments=probe_segments(), **kwargs)
+            low_level = run_actuator_probe(world, vehicle, segments=probe_segments(probe_profile),
+                                           probe_protocol=protocol, **kwargs)
         else:
             schedule = TrackingSchedule(model, replan_hz=10)
             follower = TrajectoryFollower(model, world_id=epoch, actor_id=vehicle.id)
