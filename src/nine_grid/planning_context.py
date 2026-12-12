@@ -10,7 +10,7 @@ from .prediction import Predictor
 
 
 def prepare_planning_context(scene, config, answer=None, predictor=None, existing=None):
-    scoped, selection = perception_scene(scene, config)
+    scoped, selection = perception_scene(scene, config, for_planning=True)
     if existing is None:
         predictions = (predictor or Predictor(config)).predict(scoped)
     else:

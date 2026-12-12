@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from copy import deepcopy
 import numpy as np
 import shapely
 from shapely.geometry import Polygon
@@ -12,9 +13,11 @@ from .local_reference import LocalReferenceManager, LocalReferenceResult
 from .goals import GoalManager, goal_seed_path, first_arrival_residual
 from .lane_potential import LanePotentialGeometry
 from .potential_domain import build_lane_potential_domain
+from .following_channel import candidate_following_leads
+from .borrowing_timing import maneuver_timing
 from .navigation_connections import confirmed_navigation_connections
 from .realtime_solver import Dynamics, QuadraticSolver, rectangle_gap, circle_gap, bicycle_geometry
-from .stop_control import brake_acceleration_limit
+from .stop_control import brake_acceleration_limit, jerk_limited_speed_transition
 from .geometry import (clean_polyline, ego_to_world, world_to_ego,
                        rectangle_corners, polyline_lengths, project_polyline, sample_polyline, wrap_angle)
 
@@ -230,19 +233,56 @@ class Planner:
         self.rule_evidence=[]
         self.references=LocalReferenceManager(config)
         self.goals=GoalManager(config)
+        self.borrowing=None
+        if (config.get('platform')=='interplan' and
+                config.get('interplan',{}).get('temporary_oncoming_borrowing',{}).get('enabled') is True):
+            from .borrowing_reference import BorrowingManager
+            self.borrowing=BorrowingManager(config)
         self.previous_reference_revision=None
 
     def restore_reference_state(self,state):
         """后台仅恢复原帧选择前的几何意图，不共享前台求解器或控制。"""
         self.references.import_state(state['local_reference'])
         self.goals.import_state(state['goals'])
+        if self.borrowing is not None and state.get('borrowing') is not None:
+            self.borrowing.import_state(state['borrowing'])
 
     def export_reference_state(self):
-        return {'local_reference':self.references.export_state(),'goals':self.goals.export_state()}
+        state={'local_reference':self.references.export_state(),'goals':self.goals.export_state()}
+        if self.borrowing is not None:
+            state['borrowing']=self.borrowing.export_state()
+        return state
+
+    def commit_borrowing(self,scene,plan):
+        """Register only the final selected maneuver, after same-frame reflection."""
+        if self.borrowing is not None:
+            registration=self.borrowing.commit(scene,plan)
+            if registration is not None:
+                plan.diagnostics.setdefault('interplan_borrowing',{})['registration']=registration
+            contract=plan.diagnostics.get('interplan_borrowing')
+            if isinstance(contract,dict):
+                witness=(self.borrowing.state or {}).get('motion_witness')
+                if (isinstance(witness,dict) and witness.get('source_frame_id')==plan.frame_id
+                        and abs(float(witness.get('source_time',float('inf')))-plan.time)<=1e-8):
+                    contract['motion_witness']=deepcopy(witness)
+                else:
+                    # A braking fallback cannot publish an old selected plan
+                    # as a newly admitted current motion witness.
+                    contract.pop('motion_witness',None)
 
     def clear_semantic_guidance(self):
-        """新请求失败清除整个目标和全部派生偏好，仍由同一个MPC求解。"""
+        """清除失效语义；interPlan公开必需导航独立接受当前观测复核。"""
         self.goals.clear()
+        if self.borrowing is not None and self.borrowing.is_active:
+            return
+        state=self.references.state
+        if self.config.get('platform')=='interplan' and (
+                state.get('selected_source') in ('navigation_lane_change','navigation_speed_preparation')
+                or state.get('navigation_budget') is not None):
+            # A missing model answer clears that model's goal, not an ongoing
+            # public task maneuver. The next solve rechecks current topology,
+            # traffic and geometry before reusing any reference or controls.
+            return
         self.references.reset_intent()
         self.previous=None
 
@@ -341,6 +381,21 @@ class Planner:
 
     def emergency_brake(self,scene,predictions,reason,answer=None):
         """执行前重审失败时，从当前物理状态单独生成制动，不借用旧控制。"""
+        from dataclasses import replace
+        contract=scene.diagnostics.get('interplan_borrowing')
+        if isinstance(contract,dict):
+            # Braking never certifies a through/return schedule. A new proposal
+            # also cannot grant an opposing lane to a braking fallback. Keep
+            # its observed hazards, but use the original public corridor until
+            # admitted; an existing borrower retains its bounded map area.
+            diagnostics=deepcopy(scene.diagnostics)
+            diagnostics['interplan_borrowing']=dict(contract,execution_admitted=False)
+            if not contract.get('already_committed',False):
+                diagnostics['interplan_borrowing'].update(active=False,gap_accepted=False,
+                    request_phase='proposal',phase='wait')
+            for key in ('planning_scope','perception_scope','object_scope','road_rule_observations'):
+                diagnostics.pop(key,None)
+            scene=replace(scene,diagnostics=diagnostics)
         braking_planner=Planner(self.config)
         # 保留本帧关注带来的实体约束，但制动实例不激活模型目标。
         scoped, scoped_predictions, _ = planning_view(scene,predictions,self.config,answer)
@@ -357,6 +412,10 @@ class Planner:
         if postsolve_policy not in ('enforce','audit_only'):
             raise ValueError('未知的规划后安全审核策略')
         audit_only=postsolve_policy=='audit_only'
+        tracking_policy=p.get('tracking_corridor_policy','hard')
+        if tracking_policy not in ('hard','soft'):
+            raise ValueError('未知的中心线跟踪约束策略')
+        soft_tracking=bool((navsim and audit_only) or tracking_policy=='soft')
         actor_tracking_reserve_m=execution_policy.get('actor_tracking_margin_m',0.)
         if (type(actor_tracking_reserve_m) not in (int,float)
                 or not np.isfinite(actor_tracking_reserve_m) or actor_tracking_reserve_m<0.):
@@ -367,6 +426,25 @@ class Planner:
             raise ValueError('道路执行跟踪裕量必须是有限非负米数')
         original_scene,original_predictions=scene,predictions
         _validate_prediction_input(scene,predictions,n*dt)
+        borrowing_selection=None
+        if self.borrowing is not None and not _brake_only:
+            borrowing_selection=self.borrowing.select(scene,predictions,
+                proposal=scene.diagnostics.get('interplan_borrowing_proposal'))
+            if borrowing_selection is not None:
+                scene.diagnostics['interplan_borrowing']=borrowing_selection.diagnostics
+                contract=borrowing_selection.diagnostics
+                if (contract.get('already_committed') and contract.get('active')
+                        and not contract.get('gap_accepted')):
+                    # No admitted return schedule remains. Do not optimize a
+                    # normal candidate toward an entry-only wait line that
+                    # may already be behind the actual borrower. Generate and
+                    # audit fresh braking on its existing bounded corridor.
+                    result=self.emergency_brake(scene,predictions,
+                        '借道中完整归回间隙失效且无可执行提前归回，重算当前状态制动',answer)
+                    result.diagnostics['interplan_borrowing']=dict(contract,execution_admitted=False)
+                    result.diagnostics['maneuver_completion_feasible']=False
+                    self.previous=None
+                    return result
         # 完整输入必须先验明；局部MPC视图不污染模型、检索、反思和独立审计。
         scene,predictions,object_selection=planning_view(scene,predictions,self.config,answer)
         wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
@@ -396,27 +474,75 @@ class Planner:
         active_goal=self.goals.update(scene,answer)
         goal_changed=self.goals.revision!=goal_revision_before
         new_goal_active=goal_changed and active_goal is not None
+        public_intent=scene.diagnostics.get('interplan_navigation',{})
+        required_navigation=bool(self.config.get('platform')=='interplan' and isinstance(public_intent,dict)
+            and public_intent.get('source_lane_id')==scene.ego.lane_id
+            and type(public_intent.get('remaining_lane_changes')) is int
+            and public_intent['remaining_lane_changes']>0 and public_intent.get('next_lane_id'))
         if goal_changed:
             # 旧目标的几何意图始终清除；新有效目标允许继承数值控制初值，
             # 后续必须按本帧状态、新目标及当前风险重新积分、计价与验算。
-            self.references.reset_intent()
+            if not required_navigation and borrowing_selection is None:
+                self.references.reset_intent()
             if not new_goal_active:
                 self.previous=None
+        mandatory_selection=(self.references.select(scene,predictions)
+            if required_navigation and not _brake_only and borrowing_selection is None else None)
+        navigation_goal_arbitration=None
         if _brake_only:
             lane_table={lane.id:lane for lane in scene.lanes}
             # NAVSIM's route is the public navigation path. A geometrically
             # nearby lane label can belong to another junction branch.
             own_lane=None if navsim else self.references._lane(scene,lane_table)
-            seed_world=scene.route if own_lane is None else self.references._continuation(scene,own_lane,lane_table)
+            from .borrowing_contract import borrowing_geometry
+            borrow_geometry=borrowing_geometry(scene)
+            seed_world=(borrow_geometry['traversal_points'] if borrow_geometry is not None
+                else scene.route if own_lane is None else self.references._continuation(scene,own_lane,lane_table))
             selection=LocalReferenceResult(seed_world,0,{'phase':'brake_only',
                 'selected_source':'public_navigation' if navsim else 'navigation_consistent_current_lane','maneuver_active':False})
+        elif borrowing_selection is not None:
+            seed_world=borrowing_selection.world_path
+            details=borrowing_selection.diagnostics
+            if active_goal is not None:
+                goal=np.asarray(active_goal['world_goal'],float)
+                station=project_polyline(goal,seed_world,heading=angle)[0]
+                distance=float(np.linalg.norm(goal-sample_polyline(seed_world,station)))
+                if distance>max(.5,scene.ego.width/2):
+                    navigation_goal_arbitration=dict(policy='bounded_obstacle_pass_and_return',
+                        source_goal_id=active_goal['goal_id'],action='end_goal_conflicting_with_borrowing_return',
+                        distance_to_selected_reference_m=distance)
+                    self.goals._end(active_goal,'invalid','局部目标与已选清障及归回路径冲突',scene)
+                    active_goal=None;new_goal_active=False
+            selection=LocalReferenceResult(seed_world,int(borrowing_selection.revision)+self.goals.revision,
+                dict(phase=details.get('phase'),selected_source='interplan_borrowing',
+                    maneuver_active=bool(details.get('active')),interplan_borrowing=details))
+        elif mandatory_selection is not None and mandatory_selection.diagnostics.get('maneuver_active'):
+            # Public task alignment cannot be hidden by a new model goal on
+            # the source lane each second. Use the verified, traffic-checked
+            # maneuver and its dynamic spatial budget. A compatible semantic
+            # goal keeps its attraction; a conflicting goal is explicitly ended.
+            target=mandatory_selection.diagnostics.get('target_lane_id')
+            if active_goal is not None and active_goal.get('target_lane_id')!=target:
+                navigation_goal_arbitration=dict(policy='public_required_maneuver',
+                    source_goal_id=active_goal['goal_id'],model_target_lane_id=active_goal.get('target_lane_id'),
+                    required_target_lane_id=target,action='end_conflicting_local_goal')
+                self.goals._end(active_goal,'invalid','局部目标与当前公开必需归道冲突',scene)
+                active_goal=None;new_goal_active=False
+            elif active_goal is not None:
+                navigation_goal_arbitration=dict(policy='public_required_maneuver',
+                    source_goal_id=active_goal['goal_id'],required_target_lane_id=target,
+                    action='keep_attraction_on_verified_navigation_reference')
+            selection=mandatory_selection
+            selection.revision+=self.goals.revision
+            seed_world=selection.world_path
         elif active_goal is not None:
             try:
                 seed_world=goal_seed_path(scene,active_goal)
             except (ValueError,FloatingPointError) as error:
                 self.goals._end(active_goal,'invalid','当前物理状态无法连接原目标：'+str(error),scene)
-                self.references.reset_intent()
-                if audit_only:
+                if not required_navigation:
+                    self.references.reset_intent()
+                if audit_only or self.config.get('platform')=='interplan':
                     # A rejected model geometry is not a braking decision.
                     # Restart base planning from the original perception bundle,
                     # so model-attention filtering cannot leak into the fallback.
@@ -445,9 +571,12 @@ class Planner:
                 {'phase':'goal_active','selected_source':'local_goal','maneuver_active':False,
                  'selection_wall_s':0.,'goal_geometry_role':'quintic_reference_before_first_crossing'})
         else:
-            selection=self.references.select(scene,predictions)
+            selection=mandatory_selection if mandatory_selection is not None else self.references.select(scene,predictions)
             selection.revision+=self.goals.revision
             seed_world=selection.world_path
+        if mandatory_selection is not None and selection is not mandatory_selection:
+            selection.diagnostics['navigation_lane_change_budget']=mandatory_selection.diagnostics.get('navigation_lane_change_budget')
+            selection.diagnostics['required_navigation_selection']=mandatory_selection.diagnostics
         local_arc=polyline_lengths(selection.world_path)
         selected_s=project_polyline(origin,selection.world_path,heading=angle)[0]
         local_begin=max(0.,selected_s-20.)
@@ -458,18 +587,60 @@ class Planner:
         signed_curvature=np.gradient(tangents,np.maximum.accumulate(reference_arc+np.arange(len(reference_arc))*1e-9))
         curve_acceleration=float(self.config.get('rules',{}).get('curve_reference_lateral_acceleration_mps2',3.5))
         speed_profile=np.minimum(float(scene.rules.get('desired_speed',25.)),np.sqrt(curve_acceleration/np.maximum(np.abs(signed_curvature),.001)))
+        borrowing_contract=selection.diagnostics.get('interplan_borrowing')
+        admitted_borrow_tracking=bool(self.config.get('platform')=='interplan'
+            and borrowing_contract is not None and borrowing_contract.get('active')
+            and borrowing_contract.get('gap_accepted') and not borrowing_contract.get('completed')
+            and not _brake_only)
+        if admitted_borrow_tracking:
+            # Traffic admission concerns this complete out/pass/return route.
+            # Bound its execution deviation using the existing tracking tube;
+            # ordinary lane-centre preferences remain soft. A later brake is
+            # explicitly excluded below and can use its full physical area.
+            soft_tracking=False
+        if borrowing_contract is not None:
+            cap=borrowing_contract.get('speed_cap_mps')
+            if type(cap) not in (int,float) or not np.isfinite(cap) or cap<0.:
+                raise ValueError('借道参考的速度上限必须是有限非负m/s')
+            speed_profile=np.minimum(speed_profile,float(cap))
+        navigation_budget=selection.diagnostics.get('navigation_lane_change_budget')
+        if self.config.get('platform')=='interplan' and navigation_budget is not None:
+            cap=navigation_budget.get('speed_cap_mps')
+            if type(cap) not in (int,float) or not np.isfinite(cap) or cap<0.:
+                raise ValueError('公开连续变道速度预算必须是有限非负m/s')
+            # This is a desired speed, not an impossible instantaneous speed
+            # limit. Real acceleration/jerk bounds still govern deceleration.
+            speed_profile=np.minimum(speed_profile,float(cap))
         for k in range(len(speed_profile)-2,-1,-1):
             speed_profile[k]=min(speed_profile[k],np.sqrt(speed_profile[k+1]**2+2*braking*(reference_arc[k+1]-reference_arc[k])))
         stop_s,wait_reason=self._rules(scene,predictions)
+        if borrowing_contract is not None and borrowing_contract.get('stop_world') is not None:
+            stop_point=np.asarray(borrowing_contract['stop_world'],float)
+            if stop_point.shape!=(2,) or not np.isfinite(stop_point).all():
+                raise ValueError('借道等待位置必须是本帧世界坐标')
+            proposed=project_polyline(stop_point,scene.route,previous_s=ego_s,heading=angle)[0]
+            if stop_s is None or proposed<stop_s:
+                stop_s=proposed;wait_reason=borrowing_contract.get('rejection') or '等待可完成清障并归回的交通间隙'
         # 规则的弧长始终属于全局导航；不能把换道路径的弧长当成停车线坐标。
         stop_local=None if stop_s is None else stop_s-start_arc
         previous_control=np.asarray(scene.diagnostics.get('previous_control',[0.,0.]),float)
         horizon=n*dt;risk_cfg=self.config.get('risk',{})
         reach=speed*horizon+.5*max(0.,float(p.get('acceleration_max_mps2',3.)))*horizon**2+np.hypot(scene.ego.length,scene.ego.width)/2+.01
-        local_world=scene.drivable.intersection(shapely.box(origin[0]-reach,origin[1]-reach,origin[0]+reach,origin[1]+reach))
+        from .borrowing_contract import borrowing_geometry
+        authorized_borrowing=borrowing_geometry(scene)
+        execution_road=(scene.drivable if authorized_borrowing is None
+            else scene.drivable.intersection(authorized_borrowing['corridor']))
+        if _brake_only:
+            pending=scene.diagnostics.get('interplan_borrowing')
+            if isinstance(pending,dict) and not pending.get('already_committed',False):
+                ids=(pending.get('registration') or {}).get('source_lane_ids',[])
+                source_faces=[shapely.Polygon(lane.polygon) for lane in scene.lanes if lane.id in ids]
+                if source_faces:
+                    execution_road=execution_road.intersection(shapely.union_all(source_faces))
+        local_world=execution_road.intersection(shapely.box(origin[0]-reach,origin[1]-reach,origin[0]+reach,origin[1]+reach))
         if local_world.is_empty:
             # 已离开局部地图时仍向真实道路计算软距离，不能构造空边界后返回空轨迹。
-            local_world=scene.drivable
+            local_world=execution_road
         if local_world.is_empty:
             raise ValueError('MPC缺少可用道路几何，不能计算规划代价')
         road=shapely.transform(local_world,lambda xy:world_to_ego(xy,origin,angle));boundary=road.boundary
@@ -551,6 +722,40 @@ class Planner:
         max_a=float(p.get('acceleration_max_mps2',3));min_a=float(p.get('acceleration_min_mps2',-6))
         max_delta=float(p.get('steering_abs_max_rad',.6));max_jerk=float(p.get('jerk_abs_max_mps3',8));max_rate=float(p.get('steering_rate_abs_max_radps',.8));max_lat=float(p.get('lateral_acceleration_abs_max_mps2',4.89))
         max_speed=min(float(p.get('maximum_speed_mps',33.3333333)),float(scene.rules.get('speed_limit',33.3333333)))
+        borrowing_timing=None
+        if (borrowing_contract is not None and borrowing_contract.get('gap_accepted')
+                and borrowing_contract.get('active') and not borrowing_contract.get('completed')):
+            cap=float(borrowing_contract['speed_cap_mps'])
+            borrowing_timing=maneuver_timing(speed,float(previous_control[0]),cap,
+                float(borrowing_contract.get('minimum_traversal_speed_mps',.8*cap)),
+                dt,max_a,-min_a,max_jerk,steps=n,
+                progress_acceleration=float(borrowing_contract.get('traversal_acceleration_mps2',1.5)),
+                progress_jerk=float(borrowing_contract.get('traversal_jerk_mps3',3.5)))
+            if not borrowing_timing['feasible']:
+                result=self.emergency_brake(original_scene,original_predictions,
+                    '通过时序与当前执行状态不可达：'+str(borrowing_timing['reason']),answer)
+                result.diagnostics['borrowing_timing']=borrowing_timing
+                return result
+        preparation_profile=None;preparation_upper=None
+        if (self.config.get('platform')=='interplan' and navigation_budget is not None
+                and (navigation_budget.get('preparing') or not navigation_budget.get('reachable'))):
+            initial_acceleration=max(float(previous_control[0]),
+                float(scene.ego.acceleration@np.array([np.cos(angle),np.sin(angle)])))
+            try:
+                preparation_profile=jerk_limited_speed_transition(speed,float(navigation_budget['speed_cap_mps']),
+                    initial_acceleration,dt,max_jerk,float(navigation_budget['braking_bound_mps2']),
+                    max_acceleration=max_a,steps=n)
+            except ValueError as error:
+                # An already infeasible actuator state is not a reason to
+                # terminate the official scenario or fabricate a speed jump.
+                result=self.emergency_brake(original_scene,original_predictions,
+                    '公开归道准备的制动释放不可达：'+str(error),answer)
+                result.diagnostics['navigation_preparation']=dict(feasible=False,error=str(error),
+                    policy='fresh_minimum_risk_braking_on_infeasible_observed_state',budget=navigation_budget)
+                self.previous=None
+                return result
+            preparation_upper=np.maximum(float(navigation_budget['speed_cap_mps']),
+                np.asarray(preparation_profile['speeds'],float)[1:])
         speed_hard_upper=np.full(n,max_speed);speed_recovery=None
         if navsim and speed>max_speed+speed_tolerance:
             speed_hard_upper,speed_recovery=_navsim_speed_recovery_envelope(n,speed,dt,max_speed,
@@ -566,7 +771,8 @@ class Planner:
         if headway<=0 or terminal_braking<=0 or follow_gap<0:
             raise ValueError('跟驰时距、制动减速度必须为正，停车间距不得为负')
         lead_rear=np.full(n+1,np.inf);lead_speed=np.zeros(n+1);lead_ids=[None]*(n+1)
-        lead_classification=[]
+        lead_classification=[];following_candidates=[]
+        candidate_following=self.config.get('platform')=='interplan'
         stationary_speed=float(self.config.get('prediction',{}).get('low_speed_mps',.3))
         follow_initial_d=0.
         follow_recovery_length=float(p.get('tracking_recovery_distance_m',15.))
@@ -602,6 +808,11 @@ class Planner:
             else:
                 spatial=(np.linalg.norm(offset,axis=1)<=across+scene.ego.width/2+clearance)&(actor_s>local_s0)
             eligible=spatial&(stationary|same_direction)
+            if candidate_following:
+                actor_d=np.einsum('ni,ni->n',offset,np.c_[-actor_tangent[:,1],actor_tangent[:,0]])
+                following_candidates.append(dict(id=actor.id,actor_s=actor_s,actor_d=actor_d,
+                    along=along,across=across,eligible=eligible,stationary=stationary,
+                    speed=np.maximum(0.,sample[:,3]*np.cos(phi))))
             lead_classification.append({'id':actor.id,'current_front':True,
                 'eligible_steps':np.flatnonzero(eligible).tolist(),
                 'stationary_blocker_steps':np.flatnonzero(spatial&stationary).tolist(),
@@ -610,9 +821,21 @@ class Planner:
             lead_rear[mask]=rear_s[mask]
             lead_speed[mask]=np.maximum(0.,sample[mask,3]*np.cos(phi[mask]))
             for index in np.flatnonzero(mask):lead_ids[index]=actor.id
-        def following_speed(ss, indices):
-            net_gap=lead_rear[indices]-np.asarray(ss)-scene.ego.length/2
-            return _following_speed_with_slope(net_gap,lead_speed[indices],follow_gap,headway,terminal_braking)
+        def following_speed(ss, indices, candidate_rear=lead_rear, candidate_speed=lead_speed):
+            net_gap=candidate_rear[indices]-np.asarray(ss)-scene.ego.length/2
+            return _following_speed_with_slope(net_gap,candidate_speed[indices],follow_gap,headway,terminal_braking)
+        borrowing_feedforward=None
+        if borrowing_contract is not None and self.borrowing is not None:
+            path=np.asarray(selection.world_path,float)
+            yaw,steering,_=self.borrowing._body_geometry(scene,path)
+            borrowing_feedforward=dict(points=world_to_ego(path,origin,angle),arc=polyline_lengths(path),
+                headings=np.unwrap(yaw-angle),steering=steering)
+        borrowing_anchor=(None if borrowing_feedforward is None else
+            float(project_polyline(initial[:2],borrowing_feedforward['points'],heading=initial[2])[0]))
+        borrowing_completion=None
+        if borrowing_timing is not None and borrowing_contract.get('aborted_before_obstacle'):
+            point=world_to_ego(np.asarray(borrowing_contract['gap_review_end_world'],float),origin,angle)
+            borrowing_completion=float(project_polyline(point,borrowing_feedforward['points'])[0])
         # 目标纵向截面之后，仅由预测位置所在的同向合法车道确定基础引导。
         lane_references=[]
         for lane in scene.lanes:
@@ -625,7 +848,7 @@ class Planner:
             hd,hd_d=_interpolate_with_slope(ss,reference_arc,tangents)
             goal_mask=np.ones(len(current),bool)
             post_goal_corridor=np.zeros(len(current))
-            if active_goal is not None:
+            if active_goal is not None and borrowing_contract is None:
                 source_s=project_polyline(current[:,:2],goal_context[0],previous_s=active_goal['last_s'],window=120.)[0]
                 goal_mask=source_s<active_goal['s_goal_m']
                 for k in np.flatnonzero(~goal_mask):
@@ -673,6 +896,10 @@ class Planner:
                             connection_matches.append((ch,np.arctan(np.tan(theta-ch)/axle_ratio)))
                 if len(connection_matches)==1:
                     heading,feed=connection_matches[0]
+                if borrowing_feedforward is not None:
+                    bs=project_polyline(state[:2],borrowing_feedforward['points'],heading=state[2])[0]
+                    heading=float(np.interp(bs,borrowing_feedforward['arc'],borrowing_feedforward['headings']))
+                    feed=float(np.interp(bs,borrowing_feedforward['arc'],borrowing_feedforward['steering']))
                 steer=feed+1.2*float(wrap_angle(heading-state[2]))-.3*np.arctan(d/max(state[3],2.))
                 navigation_s=s if active_goal is None else project_polyline(state[:2],reference)[0]
                 desired=min(max_speed,float(scene.rules.get('desired_speed',25.))*scale,np.sqrt(max_lat*2*rear/max(2*abs(np.sin(np.arctan(axle_ratio*np.tan(steer)))),.001))*.9,float(np.interp(navigation_s,reference_arc,speed_profile)))
@@ -681,7 +908,10 @@ class Planner:
                 if stop_local is not None:
                     global_s=project_polyline(state[:2],global_reference)[0]
                     desired=min(desired,np.sqrt(max(0.,2*braking*(stop_local-global_s-scene.ego.length/2))))
-                control=np.clip([np.clip((desired-state[3])*1.2,last[0]-max_jerk*dt,last[0]+max_jerk*dt),np.clip(steer,last[1]-max_rate*dt,last[1]+max_rate*dt)],[min_a,-max_delta],[max_a,max_delta])
+                wanted_acceleration=(desired-state[3])*1.2
+                if preparation_profile is not None:
+                    wanted_acceleration=min(wanted_acceleration,preparation_profile['accelerations'][step_index])
+                control=np.clip([np.clip(wanted_acceleration,last[0]-max_jerk*dt,last[0]+max_jerk*dt),np.clip(steer,last[1]-max_rate*dt,last[1]+max_rate*dt)],[min_a,-max_delta],[max_a,max_delta])
                 control[0]=max(control[0],-max(0.,state[3])/dt)
                 controls.append(control);state=propagate(state,control,scene.ego.length,dt,self.substeps,wheelbase,rear);last=control
             return np.asarray(controls)
@@ -817,6 +1047,14 @@ class Planner:
             field_query={key:value[1:] for key,value in field_projection.items()}
             geometry_started=time.perf_counter()
             s,path_residual,tangent,path_interior,heading,heading_derivative,goal_tracking_mask,s_tangent,s_interior,post_goal_corridor=tracking_geometry(current)
+            trajectory_leads=None
+            current_lead_rear,current_lead_speed=lead_rear,lead_speed
+            if candidate_following:
+                follow_s,follow_residual,follow_tangent,_=_path_projection(states[:,:2],reference)
+                follow_d=np.einsum('ni,ni->n',follow_residual,np.c_[-follow_tangent[:,1],follow_tangent[:,0]])
+                trajectory_leads=candidate_following_leads(states,follow_s,follow_d,follow_tangent,
+                    scene.ego.length,scene.ego.width,following_candidates,clearance_m=actor_clearance)
+                current_lead_rear,current_lead_speed=trajectory_leads['lead_rear'],trajectory_leads['lead_speed']
             navigation_s,_,navigation_tangent,navigation_interior=_path_projection(current[:,:2],global_reference)
             vertices=body_vertices(current,scene.ego.length,scene.ego.width);polygons=shapely.polygons(vertices)
             fullbody_road_gap=(signed_body_road_clearance(polygons,road,boundary)
@@ -860,7 +1098,7 @@ class Planner:
                 +current[:,3,None]**2/rear*np.cos(beta[:,None])*bp[:,None]*steer_selector))
             minima=[min(float(road_distance.min()),extra_road_minimum),float(current[:,3].min()),float((max_speed-current[:,3]).min()),float((max_jerk*dt-np.abs(delta[:,0])).min()),float((max_rate*dt-np.abs(delta[:,1])).min()),float((max_lat-np.abs(lateral)).min())]
             evaluations['geometry_seconds']+=time.perf_counter()-geometry_started
-            residuals=[];jacobians=[];components={}
+            residuals=[];jacobians=[];components={};hard_row_minima={}
             def residual(name,value,jac,weight,scale=1.):
                 factor=np.sqrt(float(weight)/n)/scale
                 residuals.append(np.asarray(value)*factor);jacobians.append((jac,factor))
@@ -871,6 +1109,7 @@ class Planner:
                 derivative=lambda c:(jac(c) if callable(jac) else np.asarray(jac))*active[:,None]
                 residual('penalty_'+name,np.minimum(margin,0.),derivative,penalties.get(name,100.),scale)
                 hard_margin=margin if constraint_margin is None else np.asarray(constraint_margin)
+                hard_row_minima[name]=min(hard_row_minima.get(name,float('inf')),float(np.min(hard_margin)))
                 rows.append(jac);lower.append(-hard_margin);upper.append(np.full(len(margin),np.inf))
                 if merit_units is not None:
                     unit=(scales['position_m']**2 if name=='tracking_corridor' else
@@ -918,6 +1157,29 @@ class Planner:
                 residual('penalty_road_clearance',areas/scene.ego.width,outside_area_jac,penalties['road_clearance'])
             penalty('speed_limit',max_speed-current[:,3],lambda c:-c['sens'][:,3],scales['speed_mps'],
                     constraint_margin=speed_hard_upper-current[:,3])
+            if preparation_upper is not None:
+                penalty('navigation_preparation_speed',preparation_upper-current[:,3],
+                    lambda c:-c['sens'][:,3],scales['speed_mps'])
+            if borrowing_timing is not None and not is_brake:
+                bs,_,bt,bi=_path_projection(current[:,:2],borrowing_feedforward['points'])
+                lower_v=np.asarray(borrowing_timing['lower_v'],float)[1:].copy()
+                lower_s=np.asarray(borrowing_timing['lower_s'],float)[1:].copy()
+                if borrowing_completion is not None:
+                    # An early return before an obstacle ends in an own-lane
+                    # stop. End the passing floor only after the actual future
+                    # footprint is back in the original native corridor.
+                    own_ids=set(authorized_borrowing['source_lane_ids'])
+                    own=shapely.union_all([shapely.Polygon(lane.polygon) for lane in scene.lanes if lane.id in own_ids])
+                    own=shapely.transform(own,lambda xy:world_to_ego(xy,origin,angle)).buffer(tolerance)
+                    returned=shapely.covers(own,polygons)&(bs>=borrowing_completion-.1)
+                    lower_v[returned]=0.
+                    lower_s=np.minimum(lower_s,max(0.,borrowing_completion-borrowing_anchor))
+                bjac=lambda c:np.einsum('ni,nij->nj',bt,c['sens'][:,:2])*bi[:,None]
+                penalty('borrowing_speed_lower',current[:,3]-lower_v,lambda c:c['sens'][:,3],scales['speed_mps'])
+                penalty('borrowing_speed_upper',np.asarray(borrowing_timing['upper_v'])[1:]-current[:,3],lambda c:-c['sens'][:,3],scales['speed_mps'])
+                penalty('borrowing_progress_lower',bs-borrowing_anchor-lower_s,bjac,scales['position_m'])
+                penalty('borrowing_progress_upper',borrowing_anchor+np.asarray(borrowing_timing['upper_s'])[1:]-bs,
+                    lambda c:-bjac(c),scales['position_m'])
             penalty('lateral_acceleration',max_lat-np.abs(lateral),
                     lambda c:-np.sign(lateral)[:,None]*lateral_jac(c),max_lat)
             rows.extend([difference@accel_selector,difference@steer_selector])
@@ -930,13 +1192,13 @@ class Planner:
             target_derivative=np.where(target>max_speed,0.,target_derivative)
             target=np.minimum(target,max_speed)
             target_direction=target_derivative[:,None]*s_tangent*s_interior[:,None]
-            follow_target,follow_derivative=following_speed(s,np.arange(1,n+1))
+            follow_target,follow_derivative=following_speed(s,np.arange(1,n+1),current_lead_rear,current_lead_speed)
             following=follow_target<target
             target=np.minimum(target,follow_target)
             target_direction=np.where(following[:,None],follow_derivative[:,None]*s_tangent*s_interior[:,None],target_direction)
             # 时距是舒适跟驰目标而非初态可行性门槛；近距/切入时允许连续减速恢复。
             # 单独惩罚欠距，避免导航进度收益长期抵消速度跟踪而再次贴近前车。
-            headway_margin=lead_rear[1:]-s-scene.ego.length/2-follow_gap-headway*current[:,3]
+            headway_margin=current_lead_rear[1:]-s-scene.ego.length/2-follow_gap-headway*current[:,3]
             residual('penalty_following_headway',np.minimum(headway_margin,0.),
                 lambda c:(-c['sj']-headway*c['sens'][:,3])*(headway_margin<0.)[:,None],
                 penalties['following_headway'],scales['position_m'])
@@ -968,13 +1230,16 @@ class Planner:
             recovery_slope=np.where(goal_tracking_mask,recovery_slope,0.)
             tracking_margin=allowed**2-np.sum(path_residual**2,axis=1)
             tracking_jac=lambda c:2*allowed[:,None]*recovery_slope[:,None]*c['sj']-2*np.einsum('ni,nij->nj',path_residual,c['sens'][:,:2])
-            if navsim and audit_only:
+            if soft_tracking or (is_brake and admitted_borrow_tracking):
                 # A centreline is a tracking preference. It cannot rule out a
                 # lawful in-lane avoidance move while physical road, vehicle,
                 # line and control constraints still require that very move.
-                # Keep its original cost and diagnostics, without a hard row.
+                # Keep contour/heading costs. An optional extra corridor cost
+                # preserves older platform behavior; interPlan omits this
+                # duplicate quartic wall rather than suppressing lawful nudging.
                 residual('penalty_tracking_corridor',np.minimum(tracking_margin,0.),
-                    lambda c:tracking_jac(c)*(tracking_margin<0.)[:,None],penalties.get('tracking_corridor',100.))
+                    lambda c:tracking_jac(c)*(tracking_margin<0.)[:,None],
+                    float(p.get('tracking_corridor_soft_penalty',penalties.get('tracking_corridor',100.))))
             else:
                 penalty('tracking_corridor',tracking_margin,tracking_jac)
             goal_evidence=None
@@ -1079,12 +1344,12 @@ class Planner:
                 minima.append(float(gap.min()))
             # 时域末端仍保留停车空间。车体前缘而非中心到障碍物的距离。
             terminal_margins=[]
-            if np.isfinite(lead_rear[-1]):
-                gap_end=lead_rear[-1]-s[-1]-scene.ego.length/2-follow_gap
-                stopping_difference=max(0.,(current[-1,3]**2-lead_speed[-1]**2)/(2*terminal_braking))
+            if np.isfinite(current_lead_rear[-1]):
+                gap_end=current_lead_rear[-1]-s[-1]-scene.ego.length/2-follow_gap
+                stopping_difference=max(0.,(current[-1,3]**2-current_lead_speed[-1]**2)/(2*terminal_braking))
                 terminal_gap=gap_end-stopping_difference
                 def terminal_follow_jac(c):
-                    dv=current[-1,3]/terminal_braking if current[-1,3]>lead_speed[-1] else 0.
+                    dv=current[-1,3]/terminal_braking if current[-1,3]>current_lead_speed[-1] else 0.
                     return (-c['sj'][-1]-dv*c['sens'][-1,3])[None,:]
                 penalty('terminal_stopping',np.array([terminal_gap]),terminal_follow_jac)
                 terminal_margins.append(terminal_gap)
@@ -1101,6 +1366,11 @@ class Planner:
             objective=float(residual_vector@residual_vector+progress-goal_constant)
             for key in ('actor_risk','line_risk','goal_attraction','contour','heading'):components.setdefault(key,0.)
             metrics={name:value for name,value in zip(labels,minima)}
+            # Keep legacy physical diagnostics, but every newly registered hard
+            # row must also participate in nonlinear candidate acceptance.
+            # Merely adding its QP row does not certify a warm/seed/line-search
+            # rollout against that constraint.
+            metrics.update({name:value for name,value in hard_row_minima.items() if name not in metrics})
             metrics['tracking_corridor']=float(tracking_margin.min())
             metrics['potential_domain']=float(domain_margin.min())
             if terminal_margins:metrics['terminal_stopping']=float(min(terminal_margins))
@@ -1122,8 +1392,9 @@ class Planner:
                         'jerk','steering_rate','lateral_acceleration')})
                 valid=bool(valid and execution_constraints['control_projection_residual']<=1e-8)
             dense=dense_check(controls,dense_states)
-            safety_feasible=(all(initial_safety.values()) and all(value>=-(speed_tolerance if key=='speed_limit' else tolerance) for key,value in metrics.items()
-                             if key!='tracking_corridor' or not is_brake)
+            constrained_minima={key:value for key,value in metrics.items()
+                if key!='tracking_corridor' or (not is_brake and not soft_tracking)}
+            safety_feasible=(all(initial_safety.values()) and all(value>=-(speed_tolerance if key in ('speed_limit','navigation_preparation_speed','borrowing_speed_lower','borrowing_speed_upper') else tolerance) for key,value in constrained_minima.items())
                              and dense['valid']
                              and bool(domain_inside.all()) and field_invalid==0
                              and (goal_evidence is None or goal_evidence['potential_valid'])
@@ -1135,15 +1406,21 @@ class Planner:
                 # misses an actual hard recovery margin. This flag never
                 # changes the audit-only candidate ordering or control output.
                 safety_feasible=bool(safety_feasible and hard_bounds_satisfied)
+            maneuver_feasible=bool(not is_brake and all(value>=-(speed_tolerance if 'speed' in key else tolerance)
+                for key,value in constrained_minima.items() if key.startswith('borrowing_')))
             result=dict(states=states,controls=controls.copy(),objective=objective,components=components,
                 lower=lower_values,upper=upper_values,minima=metrics,valid=bool(valid),polygons=polygons,
                 same_qp_hard_bounds_satisfied=hard_bounds_satisfied,
                 complete_footprint_road_min_m=None if fullbody_road_gap is None else float(fullbody_road_gap.min()),
                 complete_footprint_recovery_margin_min_m=None if fullbody_road_gap is None else float((fullbody_road_gap-road_hard_margin[1:]).min()),
                 following_headway_minimum=(float(np.min(headway_margin)) if np.isfinite(headway_margin).any() else None),
-                safety_feasible=bool(safety_feasible),dense_validation=dense,is_brake=bool(is_brake),
+                following_channel=(None if trajectory_leads is None else dict(
+                    policy='candidate_body_stationary_release',lead_ids=trajectory_leads['lead_ids'],
+                    released_stationary_ids_per_step=trajectory_leads['released_stationary_ids_per_step'])),
+                safety_feasible=bool(safety_feasible),maneuver_feasible=maneuver_feasible,
+                dense_validation=dense,is_brake=bool(is_brake),
                 execution_constraints=execution_constraints,
-                violation=max(0.,-min(metrics.values()),-control_margin),goal_evidence=goal_evidence,
+                violation=max(0.,-min(constrained_minima.values()),-control_margin),goal_evidence=goal_evidence,
                 potential_invalid_samples=field_invalid)
             def linearize():
                 linearization_started=time.perf_counter();evaluations['linearizations']+=1
@@ -1198,6 +1475,57 @@ class Planner:
             initial_diagnostics.append({'source':source,'minimum':min(value['minima'].values()),
                 'minimum_by_group':value['minima'],'cost':value['objective'],'cost_terms':value['components']})
         record_initial(nominal,nominal_source)
+        motion_seed_evidence=dict(eligible=False,evaluated=False,selected=False,
+            policy='same_maneuver_selected_controls_fresh_current_frame_evaluation',
+            old_safety_reused=False)
+        if (borrowing_contract is not None and borrowing_contract.get('motion_witness')
+                and borrowing_contract.get('active') and borrowing_contract.get('gap_accepted')
+                and not _brake_only):
+            # Numerical/semantic revision within the SAME physical maneuver
+            # must not erase a useful causal control
+            # initialization. This is only a new full-horizon candidate: even
+            # the unchanged prefix is reintegrated and checked against ALL
+            # current constraints; an appended tail has no old certificate.
+            from .borrowing_motion import selected_motion_prefix
+            motion_seed_evidence['eligible']=True
+            motion=selected_motion_prefix(scene,borrowing_contract.get('motion_witness'),self.config)
+            if motion is not None:
+                suffix=np.asarray(motion['used_controls'],float)
+                fresh_tail_steps=max(0,n-len(suffix))
+                candidate_controls=np.vstack((suffix[:n],np.repeat(suffix[-1:],fresh_tail_steps,axis=0)))
+                candidate=terms(project(candidate_controls))
+                record_initial(candidate,'causal_selected_motion_seed')
+                motion_seed_evidence.update(evaluated=True,
+                    witness_source_frame_id=motion['witness_source_frame_id'],
+                    witness_source_time=motion['witness_source_time'],
+                    start_segment_index=motion['start_segment_index'],
+                    witnessed_control_steps=min(n,len(suffix)),new_candidate_tail_steps=fresh_tail_steps,
+                    source_bound=True,current_safety_feasible=bool(candidate['safety_feasible']),
+                    current_maneuver_feasible=bool(candidate['maneuver_feasible']),
+                    minimum_by_group=candidate['minima'],cost=candidate['objective'])
+                if (candidate['valid'] and candidate['safety_feasible']
+                        and preference(candidate)<preference(nominal)):
+                    nominal,nominal_source=candidate,'causal_selected_motion_seed'
+                    controls=nominal['controls']
+                    motion_seed_evidence['selected']=True
+        initial_warm_recovery={'enabled':bool(p.get('warm_start_initial_recovery',False)),
+            'evaluated':False,'selected':False,'policy':'same_objective_feasible_forward_seed_before_QP'}
+        if (initial_warm_recovery['enabled'] and warm and not _brake_only and stop_local is None
+                and speed<float(p.get('warm_start_recovery_speed_mps',.3))
+                and float(controls[0,0])<=.05
+                and float(nominal['states'][-1,3])>speed+.5):
+            # A receding near-stop warm start can postpone its acceleration to
+            # the horizon tail indefinitely. Compare the same MPC's forward
+            # seed before the QP consumes the budget, using all real constraints
+            # and the unchanged objective. A blocked seed never overrides a
+            # feasible warm candidate simply because it moves further.
+            forward=terms(project(seed()));record_initial(forward,'low_speed_forward_seed')
+            initial_warm_recovery.update(evaluated=True,forward_safety_feasible=forward['safety_feasible'],
+                forward_cost=forward['objective'],warm_cost=nominal['objective'])
+            if forward['valid'] and forward['safety_feasible'] and preference(forward)<preference(nominal):
+                nominal,nominal_source=forward,'low_speed_forward_seed'
+                controls=nominal['controls']
+                initial_warm_recovery['selected']=True
         initial_reselection={'evaluated':False,'selected':False}
         if not nominal['valid'] or (not audit_only and not nominal['safety_feasible']):
             initial_reselection.update(evaluated=True,original_violation=nominal['violation'])
@@ -1550,6 +1878,7 @@ class Planner:
             termination='validated_brake' if accepted['safety_feasible'] else 'emergency_braking_no_certified_solution'
         execution_mode=(('safe_brake' if accepted.get('is_brake') else 'normal') if accepted['safety_feasible']
                         else ('emergency_unverified' if accepted.get('is_brake') else 'diagnostic_unverified'))
+        reported_soft_tracking=bool(soft_tracking or (admitted_borrow_tracking and accepted.get('is_brake')))
         elapsed=time.perf_counter()-started
         diagnostics={'solver_seconds':time.perf_counter()-solver_started,'planning_seconds':elapsed,'solver_status':statuses,
             'planning_object_selection':object_selection,'execution_mode':execution_mode,
@@ -1558,6 +1887,18 @@ class Planner:
             'braking_reference_source':'public_navigation' if navsim else 'navigation_consistent_current_lane',
             'execution_constraints':accepted.get('execution_constraints'),
             'initial_speed_recovery':speed_recovery,
+            'tracking_corridor_policy':'soft' if reported_soft_tracking else 'hard',
+            'admitted_maneuver_tracking':dict(enabled=admitted_borrow_tracking and not accepted.get('is_brake'),
+                reference='reviewed_out_pass_return_path_not_lane_center',
+                base_error_m=float(p.get('tracking_max_error_m',.25)),braking_excluded=True),
+            'following_channel':accepted.get('following_channel'),
+            'borrowing_timing':borrowing_timing,
+            'navigation_preparation':(None if preparation_profile is None else dict(
+                policy='same_jerk_limited_profile_for_budget_seed_and_hard_speed_envelope',
+                speed_cap_mps=float(navigation_budget['speed_cap_mps']),
+                upper_speed_mps=preparation_upper.tolist(),profile=preparation_profile)),
+            'initial_warm_start_recovery':initial_warm_recovery,
+            'borrowing_motion_initialization':motion_seed_evidence,
             'failed_qp_reseed':failed_qp_reseed,
             'tracking_reserve_recovery':reserve_recovery,
             'linearized_qp_trust_recovery':qp_trust_recovery,
@@ -1616,7 +1957,8 @@ class Planner:
                 'stationary_speed_threshold_mps':stationary_speed,'candidate_classification':lead_classification,
                 'entity_collision_target_ids':[actor.id for actor,_,_ in targets]},
             'tracking_policy':{'before_goal_or_no_goal_max_error_m':float(p.get('tracking_max_error_m',.25)),
-                'corridor_enforcement':'soft_preference' if navsim and audit_only else 'hard_and_soft',
+                'corridor_enforcement':'soft_preference' if reported_soft_tracking else 'hard_and_soft',
+                'extra_soft_corridor_penalty':float(p.get('tracking_corridor_soft_penalty',penalties.get('tracking_corridor',100.))) if reported_soft_tracking else None,
                 'initial_offset_recovery_distance_m':float(p.get('tracking_recovery_distance_m',15.)),
                 'after_predicted_goal_crossing':'实际同向车道内车体可容纳范围，保留基础中心/方向代价，不保留目标吸引',
                 'after_actual_goal_pass':'GoalManager释放；下一周期从实际状态生成基础参考'},
@@ -1638,7 +1980,10 @@ class Planner:
             'value_evaluation_seconds':evaluations['value_seconds'],'linearization_seconds':evaluations['linearization_seconds'],
             'geometry_evaluation_seconds':evaluations['geometry_seconds'],
             'cold_start':cold_start,
-            'local_reference':selection.diagnostics,'reference_state_before':reference_state_before,
+            'local_reference':selection.diagnostics,'navigation_goal_arbitration':navigation_goal_arbitration,
+            'interplan_borrowing':(borrowing_contract if borrowing_contract is not None
+                else scene.diagnostics.get('interplan_borrowing')),
+            'reference_state_before':reference_state_before,
             'goal_state':self.goals.diagnostics(),'goal_events':self.goals.events,
             'goal_state_before':reference_state_before['goals'],
             'local_reference_revision':selection.revision,'reference_changed':reference_changed,
@@ -1660,7 +2005,8 @@ class Planner:
             accepted_initialization_source=accepted['initialization_source'],
             minimum_constraint=min(accepted['minima'].values()),constraint_minima=accepted['minima'],semantic_enabled=answer is not None,
             active_goal=active_goal is not None,goal_evaluation=accepted.get('goal_evidence'),
-            constraint_policy='physical_constraints_recoverable_tracking_reserve_diagnostic_postsolve_v3' if audit_only else 'safety_first_tracking_v2',trajectory_available=True,
+            constraint_policy=('physical_constraints_recoverable_tracking_reserve_diagnostic_postsolve_v3' if audit_only
+                else 'safety_first_physical_constraints_soft_tracking_v3' if soft_tracking else 'safety_first_tracking_v2'),trajectory_available=True,
             tracking_reserve_enforcement=dict(
                 policy='recoverable_hard_tracking_reserve_with_physical_floor' if navsim and audit_only else 'original_hard_and_soft_constraints',
                 road_hard_clearance_m=0. if navsim and audit_only else road_tracking_reserve_m-tolerance,
@@ -1681,10 +2027,28 @@ class Planner:
             speed_numerical_tolerance_mps=speed_tolerance,
             hard_constraint_groups=['dynamics','acceleration','steering','nonnegative_speed','jerk','steering_rate',
                 'road','potential_domain','noncrossable_line','actor_clearance','speed_limit','lateral_acceleration','stop_line','terminal_stopping']
-                +([] if navsim and audit_only else ['tracking_corridor']),
+                +([] if reported_soft_tracking else ['tracking_corridor'])
+                +(['navigation_preparation_speed'] if preparation_upper is not None else [])
+                +(['borrowing_speed_lower','borrowing_speed_upper','borrowing_progress_lower','borrowing_progress_upper']
+                    if borrowing_timing is not None else []),
             soft_constraint_violations={key:max(0.,-value) for key,value in accepted['minima'].items()
                                         if key not in ('nonnegative_speed','control_box')},
             geometry_progress='closest_point_eliminated_free_progress')
+        if borrowing_contract is not None:
+            contract=deepcopy(borrowing_contract)
+            contract['execution_admitted']=bool(accepted['safety_feasible'] and not accepted['is_brake']
+                and accepted['maneuver_feasible'] and contract.get('gap_accepted')
+                and contract.get('active') and borrowing_timing is not None)
+            diagnostics['interplan_borrowing']=contract
+            diagnostics['maneuver_completion_feasible']=contract['execution_admitted']
+            if not contract['execution_admitted'] and not contract.get('already_committed',False):
+                braking_result=self.emergency_brake(original_scene,original_predictions,
+                    '尚未接纳的清障时序不可执行，保持原车道制动',answer)
+                braking_result.diagnostics['rejected_borrowing_candidate']=dict(
+                    maneuver_id=contract.get('maneuver_id'),execution_admitted=False,
+                    constraint_minima=accepted['minima'],gap=contract.get('gap'))
+                self.previous=None
+                return braking_result
         # 首控制差分锚定真实已执行控制；数值热启动不等于硬连续性保证。
         diagnostics['control_transition']={
             'previous_executed':previous_control.tolist(),

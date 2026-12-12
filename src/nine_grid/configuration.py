@@ -380,6 +380,12 @@ def validate_config(config):
     if 'speed_numerical_tolerance_mps' in mpc:_nonnegative(mpc['speed_numerical_tolerance_mps'],'mpc.speed_numerical_tolerance_mps')
     if 'warm_start_recovery_speed_mps' in mpc:
         _nonnegative(mpc['warm_start_recovery_speed_mps'],'mpc.warm_start_recovery_speed_mps')
+    if mpc.get('tracking_corridor_policy','hard') not in ('hard','soft'):
+        raise ValueError('mpc.tracking_corridor_policy 必须为 hard 或 soft')
+    if 'tracking_corridor_soft_penalty' in mpc:
+        _nonnegative(mpc['tracking_corridor_soft_penalty'],'mpc.tracking_corridor_soft_penalty')
+    if type(mpc.get('warm_start_initial_recovery',False)) is not bool:
+        raise ValueError('mpc.warm_start_initial_recovery 必须为布尔值')
     if mpc.get('acceleration_min_mps2',-6)>=0 or mpc.get('acceleration_max_mps2',3)<=0:
         raise ValueError('加速度边界必须包含制动负值和驱动正值')
     if 'restarts' in mpc:raise ValueError('mpc.restarts 已取消；实时SQP不执行多次慢NLP重启')

@@ -280,7 +280,7 @@ def _historical_situation(situation):
     return result
 
 
-def _reflection_diagnostics(value):
+def _reflection_diagnostics(value,allowed_actor_ids=None,forbidden_actor_ids=None):
     """原帧身份留在任务与日志中，不通过诊断嵌套字段重新进入模型请求。"""
     value=plain(value)
     excluded={'visible','history','observed','object_scope','perception_scope','prediction_scope','planning_object_selection',
@@ -292,23 +292,53 @@ def _reflection_diagnostics(value):
               'crosswalks','traffic_lights','map_available','road_priority_available','goal_s',
               'route','route_lane_ids','reference','observed_lane_id','stable_navigation_lane_id',
               'reference_state_before','local_reference','goal_reference',
-              'goal_state','goal_state_before','goal_events'}
+              'goal_state','goal_state_before','goal_events',
+              'interplan_borrowing','interplan_borrowing_observation','interplan_borrowing_proposal',
+              'interplan_borrowing_observed_state',
+              'planning_hazard_scope','borrowing_hazard_scope','borrowing_hazard_ids','planning_only_ids',
+              'hazard_actor_ids','hazard_lane_ids','registration','source_route_points',
+              'corridor_wkt','borrow_corridor_wkt','traversal_points','world_path'}
+    forbidden=set(forbidden_actor_ids or ())
+    ids_keys={'actor_ids','evaluated_actor_ids','entity_collision_target_ids','blocking_actor_ids',
+              'lead_ids','released_stationary_ids_per_step'}
     if isinstance(value,dict):
+        if (allowed_actor_ids is not None and value.get('actor_id') is not None
+                and value['actor_id'] not in allowed_actor_ids):
+            return None
+        if (allowed_actor_ids is not None and 'id' in value and
+                ('eligible_steps' in value or 'current_front' in value) and value['id'] not in allowed_actor_ids):
+            return None
         result={}
         for key,item in value.items():
-            if key in excluded:
+            if (key in excluded or key in forbidden or
+                    (allowed_actor_ids is not None and key.startswith('actor_clearance:')
+                     and key.split(':',1)[1] not in allowed_actor_ids)):
                 continue
-            if key=='goal_evaluation':
-                result[key]=({name:scalar for name,scalar in item.items()
+            if allowed_actor_ids is not None and key in ids_keys:
+                def permitted_ids(data):
+                    if isinstance(data,list):return [permitted_ids(entry) for entry in data]
+                    return data if data is None or data in allowed_actor_ids else None
+                result[key]=permitted_ids(item)
+            elif key=='goal_evaluation':
+                result[key]=({name:_reflection_diagnostics(scalar,allowed_actor_ids,forbidden) for name,scalar in item.items()
                               if scalar is None or isinstance(scalar,(str,int,float,bool))}
                              if isinstance(item,dict) else None)
             elif key=='active_goal':
-                result[key]=item if item is None or isinstance(item,(str,int,float,bool)) else None
+                result[key]=(_reflection_diagnostics(item,allowed_actor_ids,forbidden)
+                    if item is None or isinstance(item,(str,int,float,bool)) else None)
             else:
-                result[key]=_reflection_diagnostics(item)
+                result[key]=_reflection_diagnostics(item,allowed_actor_ids,forbidden)
         return result
     if isinstance(value,list):
-        return [_reflection_diagnostics(item) for item in value]
+        result=[]
+        for item in value:
+            filtered=_reflection_diagnostics(item,allowed_actor_ids,forbidden)
+            if filtered is not None or item is None:result.append(filtered)
+        return result
+    if isinstance(value,str):
+        for identity in sorted(forbidden,key=len,reverse=True):
+            value=re.sub(r'(?<![A-Za-z0-9_])'+re.escape(identity)+r'(?![A-Za-z0-9_])',
+                         '[planning-only traffic]',value)
     return value
 
 
@@ -333,5 +363,10 @@ def build_prompt(scene,reps,retrieval=None,reflection=None):
         prompt+='\n历史经验（不包含历史图像，不代表当前坐标）\n'+json.dumps(plain(examples),ensure_ascii=False)
     if reflection is not None:
         prompt+='\n原始快答案\n'+reflection.raw_answer
-        prompt+='\n原帧诊断\n'+json.dumps(_reflection_diagnostics({'errors':reflection.errors,'plan':reflection.plan,'quality':reflection.quality}),ensure_ascii=False,allow_nan=False)
+        model_scene,_=perception_scene(scene)
+        allowed={actor.id for actor in model_scene.actors}
+        forbidden=set(reflection.predictions.actors)-allowed
+        prompt+='\n原帧诊断\n'+json.dumps(_reflection_diagnostics(
+            {'errors':reflection.errors,'plan':reflection.plan,'quality':reflection.quality},allowed,forbidden),
+            ensure_ascii=False,allow_nan=False)
     return prompt

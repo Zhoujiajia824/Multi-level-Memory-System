@@ -73,6 +73,44 @@ def adjacent_road_evidence(scene, current, lanes, side, tolerance=.3):
 def lane_role_geometry(scene, current_lane_id=None, front_m=40., rear_m=20.):
     """返回角色链、邻道权限、地图归属缓存；不读取任何对象隐藏路线。"""
     lanes = {lane.id: lane for lane in scene.lanes}
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene) if current_lane_id is None else None
+    if borrowing is not None and borrowing['allowed_added_lane_ids']:
+        registration=borrowing['registration']
+        source_id=registration['source_anchor_lane_id']
+        own=trace_lane(scene,source_id,back_m=rear_m,front_m=front_m,center_role=True)
+        if own is None:
+            raise ValueError('借道缺少可核验的原公共车道链')
+        route=borrowing['source_route_points']
+        side=registration.get('side')
+        if side not in ('left','right'):
+            probe=borrowing['borrow_corridor'].representative_point()
+            station,foot,heading,_=project(route,np.asarray(probe.coords[0]))
+            offset=float(np.dot(np.asarray(probe.coords[0])-foot,[-math.sin(heading),math.cos(heading)]))
+            side='left' if offset>=0 else 'right'
+        borrowed=dict(points=route,lane_ids=borrowing['allowed_added_lane_ids'],
+            shape=borrowing['borrow_corridor'],validated_corridor=borrowing['added_field_corridor'],
+            ego_s=project(route,scene.ego.position)[0],navigation_connections=[],
+            decisions=[dict(source='registered_temporary_borrowing',
+                native_direction_unchanged=True,reference_direction='original_public_task_traversal')],
+            current_lane_association=dict(source='bounded_temporary_native_lane_borrowing',
+                physical_lane_id=scene.ego.lane_id,source_lane_id=source_id,
+                maneuver_id=registration['maneuver_id']))
+        traces=dict(center=own,left=None,right=None)
+        if scene.ego.lane_id in borrowing['allowed_added_lane_ids']:
+            traces['center']=borrowed
+            traces['right' if side=='left' else 'left']=own
+        else:
+            traces[side]=borrowed
+        reason=dict(known=True,exists=True,crossable=True,
+            reason='registered_bounded_temporary_borrowing',
+            permission_source='explicit_interplan_maneuver_policy_not_inferred_native_markings')
+        roads={key:(reason.copy() if traces[key] is not None else
+            dict(known=True,exists=False,crossable=False,reason='outside_registered_maneuver'))
+            for key in ('left','right')}
+        cache={key:(lane,Polygon(lane.polygon),LineString(lane.center)) for key,lane in lanes.items()
+               if len(lane.polygon)>=3 and len(lane.center)>=2}
+        return traces,roads,cache
     from .navigation_initialization import initialization_geometry
     recovery = initialization_geometry(scene) if current_lane_id is None else None
     if recovery is not None:

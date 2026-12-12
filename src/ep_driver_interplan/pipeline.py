@@ -26,6 +26,7 @@ from nine_grid.prediction import Predictor
 from nine_grid.quality import evaluate
 from nine_grid.representations import DINOExtractor, NineGridBuilder, build_representations, render_goal_overlay
 from nine_grid.retrieval import retrieve
+from ep_driver_navsim.model import NoLegalGoalReference
 from .memory_snapshot import FrozenMemoryStore
 
 
@@ -59,7 +60,7 @@ def _certified(plan, quality, scene):
     """A reflection cannot promote an emergency/unsafe candidate to normal."""
     return bool(_executable(plan, scene) and _finite_score(quality, scene)
                 and not quality.collision and not quality.precollision
-                and plan.diagnostics.get('safety_feasible') is not False
+                and plan.diagnostics.get('safety_feasible') is True
                 and not plan.diagnostics.get('emergency', False))
 
 
@@ -233,7 +234,12 @@ class InterplanPipeline:
     def _representations(self, scene, capture):
         from nine_grid.runner import capture_payload
         scene.assets['scene_json'] = self._save(str(capture/'scene.json'), capture_payload(scene))
-        return self.build_representations(scene, self.root/capture/'representations',
+        # Keep the original observation as audit evidence, but construct every
+        # model/retrieval modality from the SAME standard perception view.
+        # Internal long-approach borrowing hazards must not enter BEV, OCC or
+        # the eight-direction tensor through this separate representation path.
+        model_scene,_ = perception_scene(scene,self.config)
+        return self.build_representations(model_scene, self.root/capture/'representations',
                                           self.extractor, grid_builder=self.grids)
 
     def _request(self, role, scene, reps, retrieval=None, task=None):
@@ -253,15 +259,26 @@ class InterplanPipeline:
                      request_version=self.request_version,
                      original_reference=copy.deepcopy(scene.diagnostics['goal_reference']))
         raw = None
+        stage = 'request_preparation_or_transport'
         try:
             raw = (client.call_for_scene(prompt, images, scene, self.config)
                    if hasattr(client, 'call_for_scene') else client.call(prompt, images))
+            stage = 'answer_validation'
             answer = self.parse_answer(raw, scene, source=role, reference=scene.diagnostics['goal_reference'],
                 config=self.config, max_characters=self.config.get('models', {}).get('answer_max_characters', 6000))
         except Exception as exc:
             # Never log a remote exception message which may contain credentials.
             self.counts[role+'_failures'] += 1
-            event.update(status='request_or_answer_failed', error_type=type(exc).__name__, raw=raw)
+            event.update(status='request_or_answer_failed', error_type=type(exc).__name__,
+                         error_stage=stage, raw=raw)
+            if stage == 'answer_validation' and isinstance(exc, ValueError):
+                # This is our local parser's diagnostic, never the remote
+                # transport exception (which can contain API credentials).
+                event['validation_error'] = str(exc)[:600]
+            elif isinstance(exc, NoLegalGoalReference):
+                event.update(error_stage='local_goal_reference_preparation',
+                             validation_error=str(exc)[:600],
+                             reason_code=exc.reason_code)
             answer = None
         else:
             self.counts[role+'_valid_answers'] += 1
@@ -293,6 +310,24 @@ class InterplanPipeline:
         timings = {}
         current_index = self.counts['planning_steps']
         capture = Path('captures')/f'{current_index:06d}'
+        prepared_predictions=None
+        borrowing=getattr(self.planner,'borrowing',None)
+        if borrowing is not None:
+            tick=time.perf_counter()
+            proposal=borrowing.prepare(scene)
+            if proposal is not None:
+                scene.diagnostics['interplan_borrowing_proposal']=proposal
+                scene.diagnostics['interplan_borrowing_observation']=proposal['observation']
+                _,prepared_predictions=self.context_builder(scene,self.config,predictor=self.predictor)
+                selection=borrowing.select(scene,prepared_predictions,proposal=proposal)
+                if selection is not None:
+                    scene.diagnostics['interplan_borrowing']=selection.diagnostics
+                # Actor state/map remain frozen. Rebuild role membership after
+                # the gap decision; internal-only hazards never enter the model
+                # view. The same actor predictions are reused below.
+                for key in ('perception_scope','object_scope','planning_scope','road_rule_observations'):
+                    scene.diagnostics.pop(key,None)
+            timings['borrowing_preparation_s']=time.perf_counter()-tick
         scene.diagnostics['bev_label_options'] = copy.deepcopy(self.config.get('bev', {}).get('labels', {}))
         if self.grids is not None:
             self.grids.update(scene, build=False)
@@ -321,7 +356,8 @@ class InterplanPipeline:
             if self.active_answer is None:
                 self.planner.clear_semantic_guidance()
         tick = time.perf_counter()
-        scoped, predictions = self.context_builder(scene, self.config, self.active_answer, predictor=self.predictor)
+        scoped, predictions = self.context_builder(scene, self.config, self.active_answer,
+            predictor=self.predictor,existing=prepared_predictions)
         timings['prediction_s'] = time.perf_counter()-tick
         state_before = _planner_state(self.planner)
         tick = time.perf_counter()
@@ -345,7 +381,7 @@ class InterplanPipeline:
         reflection = dict(triggered=False, accepted=False)
         valid_score = _finite_score(quality, scene)
         self.counts['quality_invalid'] += int(not valid_score)
-        if valid_score and quality.score < self.threshold and self.active_answer is not None:
+        if valid_score and quality.score < self.threshold:
             self.counts['reflection_triggers'] += 1
             reflection['triggered'] = True
             if reps is None:
@@ -402,6 +438,8 @@ class InterplanPipeline:
                     self.counts['reflection_rejected'] += 1
             # No recursive quality-triggered reflection on the revised plan.
             self._append('reflection', dict(frame_id=scene.frame_id, time=scene.time, **reflection))
+        if hasattr(self.planner,'commit_borrowing'):
+            self.planner.commit_borrowing(scene,plan)
         plan.diagnostics['interplan_pipeline'] = dict(
             semantic_source_frame=self.active_answer.frame_id if self.active_answer else None,
             semantic_source_time=self.active_answer.time if self.active_answer else None,

@@ -182,7 +182,7 @@ def select_planning_objects(scene, config=None, answer=None):
             raise ValueError('已筛选规划场景不能重解释关注对象，须从完整冻结帧重新筛选')
         # 验明身份后保留原选择；子集不能冒充完整感知候选。
         return list(scene.actors), deepcopy(existing)
-    perceived, perception = perception_scene(scene, config)
+    perceived, perception = perception_scene(scene, config, for_planning=True)
     scope = perception['lane_scope']
     available = {actor.id: actor for actor in perceived.actors}
     within = {key: available[key] for key in perception['lane_scope_ids']}
@@ -210,7 +210,16 @@ def select_planning_objects(scene, config=None, answer=None):
             exceptions[identity] = sorted(set(reasons))
     winners = {role: min(rows)[2] if rows else None for role, rows in candidates.items()}
     base_ids = sorted({key for key in winners.values() if key is not None})
-    selected_ids = set(within)
+    hazard_ids=set(perception.get('borrowing_hazard_ids',[]))
+    if not hazard_ids<=set(available):
+        raise ValueError('借道危险对象必须在本帧已冻结规划感知集合内')
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene)
+    # During a committed/gap-approved lateral maneuver every already observed
+    # P object remains a collision target. A crossing pedestrian need not own
+    # an incoming native lane to intersect the optimizer's lateral deviation.
+    borrowing_collision_ids=set(available) if borrowing is not None else set()
+    selected_ids = set(within)|hazard_ids|borrowing_collision_ids
     exception_added = sorted(set(exceptions)-set(base_ids))
     attention_selected, attention_added, attention_rejected = [], [], []
     if answer is not None:
@@ -245,7 +254,9 @@ def select_planning_objects(scene, config=None, answer=None):
         lane_scope_ids=sorted(within), lane_scope_count=len(within),
         perception_ids=perception['selected_ids'], perception_count=perception['selected_count'],
         prediction_only_ids=sorted(set(available)-selected_ids),
-        optimization_policy='all_lane_scope_objects_union_model_attention;representatives_for_retrieval_only',
+        optimization_policy=('all_current_planning_perception_collision_targets_during_registered_borrowing'
+            if borrowing_collision_ids else 'all_lane_scope_objects_union_model_attention_and_bounded_borrowing_hazards;representatives_for_retrieval_only'
+            if hazard_ids else 'all_lane_scope_objects_union_model_attention;representatives_for_retrieval_only'),
         attention_signature=_attention_signature(answer),
         effective_front_m=scope['settings']['front_m'], effective_rear_m=scope['settings']['rear_m'],
         stopping_distance_m=speed*settings['reaction_s']+speed**2/(2*settings['braking_mps2'])+settings['stopping_margin_m'],
@@ -255,6 +266,9 @@ def select_planning_objects(scene, config=None, answer=None):
         conflict_screen='仅限已准入车道弧长范围的当前速度冲突补充，不扩展对象范围',
         attention_added_ids=attention_added, attention_added_count=len(attention_added),
         attention_selected_ids=attention_selected, attention_rejected=attention_rejected,
+        borrowing_hazard_ids=sorted(hazard_ids),
+        borrowing_collision_ids=sorted(borrowing_collision_ids),
+        planning_only_ids=perception.get('planning_only_ids',[]),
         selected_ids=sorted(selected_ids), selected_count=len(selected_ids),
         visible_count=sum(a.visible for a in scene.actors), within_range_count=len(within),
         selected_roles={key:scope['objects'].get(key, {}).get('roles', []) for key in sorted(selected_ids)},
@@ -286,7 +300,7 @@ def planning_scene(scene, config=None, answer=None):
             raise ValueError('已筛选规划场景不能用新配置扩大或重解释范围，须从完整原帧重新筛选')
         selected, diagnostic = select_planning_objects(scene, config, answer)
         return replace(scene, actors=selected), diagnostic
-    scene, perception = perception_scene(scene, config)
+    scene, perception = perception_scene(scene, config, for_planning=True)
     rule_observations=road_rule_observations(scene)
     selected,diagnostic=select_planning_objects(scene,config,answer)
     diagnostics={**scene.diagnostics,'planning_scope':deepcopy(diagnostic)}

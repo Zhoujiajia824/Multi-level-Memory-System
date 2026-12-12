@@ -212,7 +212,7 @@ def preflight(settings, check_imports=True, *, check_memory=True):
                 runtime=settings,
                 model_condition="Qwen3-VL-32B decision + conditional memory reflection",
                 input_condition="simulated current tracks + map + BEV; no replay RGB",
-                limitations=["temporary oncoming-lane borrowing is not implemented",
+                limitations=["temporary borrowing is bounded by native-map geometry, observed traffic and predicted return timing",
                              "offline validation does not certify closed-loop driving"])
 
 

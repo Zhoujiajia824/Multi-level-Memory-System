@@ -9,12 +9,14 @@ from __future__ import annotations
 import heapq
 import math
 from collections import deque
+from copy import copy, deepcopy
+from dataclasses import replace
 
 import numpy as np
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
-from nine_grid.contracts import Actor, Lane, SceneSnapshot
+from nine_grid.contracts import Actor, Lane, SceneSnapshot, plain
 from . import INPUT_CONDITION
 
 
@@ -103,12 +105,341 @@ class InterplanInputAdapter:
         self.t0_us = None
         self.previous_time_us = None
         self.previous_lane_id = None
+        self.previous_physical_lane_id = None
         self.route_cursor = 0
         self._goal_binding = None
         self.objects = {}
         self._lane_cache = {}
         self._route_blocks = {}
+        self._connector_blocks = set()
+        self._route_bridge = None
+        self._failure_context = {}
+        self._last_observation = None
+        self._navigation_observation = None
+        self._history_velocity_alignment = {}
+        self._bootstrap_position_evidence = {}
         self._history = {}
+        self._borrowing = None
+        self._completed_borrowing_ids = set()
+        self._last_completed_borrowing = None
+
+    def _borrowing_enabled(self):
+        return self.config.get('interplan', {}).get('temporary_oncoming_borrowing', {}).get('enabled') is True
+
+    @staticmethod
+    def _body_polygon(position, heading, length, width):
+        c, s = math.cos(heading), math.sin(heading)
+        corners = np.asarray([[length/2, width/2], [length/2, -width/2],
+                              [-length/2, -width/2], [-length/2, width/2]])
+        return Polygon(corners @ np.asarray([[c, s], [-s, c]]) + position)
+
+    @staticmethod
+    def _registration_geometry(scene, registration):
+        from nine_grid.borrowing_contract import borrowing_geometry
+        diagnostic = deepcopy(scene.diagnostics)
+        diagnostic['interplan_borrowing'] = dict(active=True, registration=registration)
+        return borrowing_geometry(replace(scene, diagnostics=diagnostic), require_active=False)
+
+    def register_borrowing_plan(self, scene, plan):
+        """Register only the selected, source-bound candidate's native map area.
+
+        The numerical process sends lane IDs and a frozen PUBLIC source chart,
+        never a polygon granting itself permission. The official SDK rebuilds
+        this area before accepting the next physical opposite-lane observation.
+        A missing/unsafe update retains an already occupied bounded area solely
+        for a currently observed return/braking manoeuvre; it cannot expand it.
+        """
+        if not self._borrowing_enabled():
+            return
+        payload = plan.diagnostics.get('interplan_borrowing', {})
+        old = self._borrowing
+        if (old is not None and plan.frame_id==scene.frame_id
+                and math.isfinite(float(plan.time)) and abs(float(plan.time)-scene.time)<=1e-8
+                and (not isinstance(payload,dict) or payload.get('execution_admitted') is not True)):
+            # A new selected brake/cancellation supersedes the old control
+            # suffix. Keep its physical return area, never its old prediction
+            # as a confirmed newly executed control sequence.
+            old.get('reference_metadata',{}).pop('motion_witness',None)
+        registration = payload.get('registration') if isinstance(payload, dict) else None
+        if registration is None:
+            return
+        old = self._borrowing
+        if (isinstance(registration, dict) and old is not None
+                and registration.get('maneuver_id') == old['registration']['maneuver_id']
+                and registration.get('phase') in ('cancelled', 'cancelled_before_borrow')
+                and plan.frame_id == scene.frame_id and abs(float(plan.time)-scene.time) <= 1e-8):
+            lanes = {lane.id: lane for lane in scene.lanes}
+            source = unary_union([Polygon(lanes[key].polygon) for key in old['registration']['source_lane_ids']])
+            body = self._body_polygon(scene.ego.position, scene.ego.heading, scene.ego.length, scene.ego.width)
+            heading = project(np.asarray(old['registration']['source_route_points'], float), scene.ego.position)[2]
+            if (not old.get('observed_outside_source', False) and source.covers(body)
+                    and abs(_wrap(heading-scene.ego.heading)) <= .35):
+                self._completed_borrowing_ids.add(registration['maneuver_id'])
+                self._last_completed_borrowing = dict(active=False, phase='cancelled',
+                    cancelled_before_borrow=True, observed_return_complete=False,
+                    completion_time=float(scene.time), registration=deepcopy(plain(old['registration'])),
+                    physical_lane_id=scene.ego.lane_id,
+                    source_lane_id=scene.diagnostics.get('stable_navigation_lane_id',scene.ego.lane_id))
+                self._borrowing = None
+            else:
+                old.update(last_selected_phase='returning', return_requested=True)
+                old['registration']['phase'] = 'returning'
+            return
+        if (payload.get('active') is not True or payload.get('gap_accepted') is not True
+                or payload.get('request_phase') == 'proposal'):
+            return
+        if (plan.frame_id != scene.frame_id or abs(float(plan.time)-scene.time) > 1e-8
+                or not plan.valid or plan.diagnostics.get('safety_feasible') is not True
+                or plan.diagnostics.get('emergency', False)):
+            # An emergency never creates or enlarges a borrowing permission.
+            return
+        if not isinstance(registration, dict) or registration.get('schema') != 'interplan-temporary-borrowing-1':
+            raise ValueError('Malformed temporary-borrowing registration schema')
+        registration = deepcopy(plain(registration))
+        if not isinstance(registration.get('maneuver_id'), str) or not registration['maneuver_id']:
+            raise ValueError('Borrowing registration requires a manoeuvre identity')
+        if registration['maneuver_id'] in self._completed_borrowing_ids:
+            # The worker may observe completion one request after the SDK's
+            # full-body hold. An old phase cannot re-open a returned permission.
+            return
+        old = self._borrowing
+        same = old is not None and registration['maneuver_id'] == old['registration']['maneuver_id']
+        if not same:
+            mode = plan.diagnostics.get('execution_mode')
+            admitted = payload.get('execution_admitted')
+            if (admitted is False or mode in ('safe_brake', 'safe_braking')
+                    or plan.diagnostics.get('candidate_source') == 'current_state_braking'
+                    or (mode is not None and admitted is not True)):
+                # Physical safety of a stopping candidate does not certify
+                # the through/return schedule used by a NEW traffic gap.
+                # Missing mode/flag is retained only for legacy offline fakes.
+                return
+        if same:
+            frozen = ('source_frame_id', 'source_time', 'source_route_points', 'source_lane_ids',
+                      'source_anchor_lane_id', 'borrowed_lane_ids', 'entry_s', 'pass_s', 'return_s',
+                      'additional_same_direction_lane_ids', 'max_duration_s', 'body_margin_m', 'max_lateral_m',
+                      'side', 'lateral_extent_m')
+            if any(registration.get(key) != old['registration'].get(key) for key in frozen):
+                raise ValueError('An active borrowing registration cannot change its frozen map or deadline')
+            geometry = old['geometry']
+        else:
+            if old is not None and not old.get('observed_return_complete', False):
+                raise ValueError('Cannot replace a borrowing manoeuvre before an observed return')
+            if (registration.get('source_frame_id') != scene.frame_id
+                    or type(registration.get('source_time')) not in (int, float)
+                    or abs(registration['source_time']-scene.time) > 1e-8):
+                raise ValueError('Initial borrowing registration must use its current source observation')
+            points = np.asarray(registration.get('source_route_points'), dtype=float)
+            if (points.shape != scene.route.shape or not np.isfinite(points).all()
+                    or not np.allclose(points, scene.route, rtol=0., atol=1e-6)):
+                raise ValueError('Borrowing source chart differs from the current public navigation')
+            source_ids = registration.get('source_lane_ids')
+            prefix = scene.diagnostics.get('route_association', {}).get('reference_prefix', {}).get('lane_ids', [])
+            expected_source_ids = list(dict.fromkeys(list(prefix)+list(scene.route_lane_ids)))
+            if (not isinstance(source_ids, list) or not source_ids
+                    or source_ids != expected_source_ids[:len(source_ids)]
+                    or registration.get('source_anchor_lane_id') != scene.diagnostics.get(
+                        'stable_navigation_lane_id', scene.ego.lane_id)):
+                raise ValueError('Borrowing source lanes must retain current ordered public navigation')
+            duration = registration.get('max_duration_s')
+            if type(duration) not in (int, float) or not math.isfinite(duration) or not 0. < duration <= 30.:
+                raise ValueError('Temporary borrowing needs a finite, at most 30-second deadline')
+            body_margin = registration.get('body_margin_m', scene.ego.length/2+.5)
+            if not math.isfinite(float(body_margin)) or not 0. <= body_margin <= scene.ego.length/2+1.:
+                raise ValueError('Borrowing longitudinal body margin exceeds the real vehicle allowance')
+            geometry = self._registration_geometry(scene, registration)
+            if geometry is None:
+                raise ValueError('Borrowing registration has no validated native corridor')
+        lane_table = {lane.id: lane for lane in scene.lanes}
+        source_road = unary_union([Polygon(lane_table[key].polygon) for key in registration['source_lane_ids']])
+        permitted = source_road.union(geometry['corridor']).intersection(scene.drivable)
+        tolerance = float(self.config.get('mpc', {}).get('body_constraint_tolerance_m', .001))
+        accepted = permitted.buffer(min(.01, max(0., tolerance)))
+        if not all(accepted.covers(self._body_polygon(row[:2], row[2], scene.ego.length, scene.ego.width))
+                   for row in np.asarray(plan.states, dtype=float)):
+            raise ValueError('Selected borrowing trajectory leaves its native source/borrowed map area')
+        metadata_keys = ('out_end_s', 'obstacle_ids', 'speed_cap_mps', 'offset_m', 'kind',
+                         'side', 'traversal_points', 'world_path', 'settings',
+                         'minimum_traversal_speed_mps', 'nominal_speed_cap_mps',
+                         'traversal_acceleration_mps2', 'traversal_jerk_mps3',
+                         'gap_review_end_world', 'early_return', 'physical_borrow_started',
+                         'recovery_only', 'aborted_before_obstacle', 'early_return_end_s',
+                         'remaining_duration_s', 'complete_since', 'motion_witness')
+        metadata = {key: deepcopy(plain(payload[key])) for key in metadata_keys if key in payload}
+        if 'motion_witness' in metadata:
+            witness=metadata['motion_witness']
+            if (not isinstance(witness,dict) or witness.get('schema')!='interplan-selected-motion-1'
+                    or witness.get('source_frame_id')!=plan.frame_id
+                    or type(witness.get('source_time')) not in (int,float)
+                    or not math.isfinite(witness['source_time'])
+                    or abs(witness['source_time']-scene.time)>1e-8
+                    or type(witness.get('step_s')) not in (int,float)
+                    or not math.isfinite(witness['step_s'])
+                    or abs(witness['step_s']-float(self.config.get('mpc',{}).get('step_s',.1)))>1e-10
+                    or payload.get('execution_admitted') is not True):
+                raise ValueError('Motion reference must bind the actual selected current plan')
+            try:
+                controls=np.asarray(witness.get('controls'),dtype=float)
+                selected_controls=np.asarray(plan.controls,dtype=float)
+            except (ValueError,TypeError) as exc:
+                raise ValueError('Motion reference controls must match the selected plan') from exc
+            if (controls.ndim!=2 or controls.shape[1]!=2 or not len(controls)
+                    or controls.shape!=selected_controls.shape or not np.isfinite(controls).all()
+                    or not np.array_equal(controls,selected_controls)):
+                raise ValueError('Motion reference controls differ from the actual selected plan')
+        for key in ('traversal_points', 'world_path'):
+            if key in metadata:
+                points = np.asarray(metadata[key], dtype=float)
+                if (points.ndim != 2 or points.shape[1] != 2 or len(points) < 2
+                        or not np.isfinite(points).all()):
+                    raise ValueError('Borrowing reference metadata must have finite world XY points')
+                # A reconnected reference can carry a Taylor prefix solely
+                # for derivatives at its EXACT current observed anchor. It is
+                # not an executable past manoeuvre or extra map permission.
+                # Without that verified anchor retain the full-path check;
+                # every future reference point and all actual plan bodies
+                # above still have to stay in the unchanged native corridor.
+                anchors = np.flatnonzero(np.linalg.norm(points-np.asarray(scene.ego.position), axis=1) <= 1e-6)
+                future_points = points[int(anchors[0]):] if len(anchors) else points
+                if not all(accepted.covers(Point(point)) for point in future_points):
+                    raise ValueError('Borrowing reference metadata leaves its native permission')
+        if not same:
+            self._last_completed_borrowing = None
+            self._borrowing = dict(registration=registration, geometry=geometry,
+                registered_time=float(scene.time), registered_cursor=self.route_cursor,
+                source_navigation_ids=list(scene.route_lane_ids),
+                observed_outside_source=not source_road.covers(self._body_polygon(
+                    scene.ego.position, scene.ego.heading, scene.ego.length, scene.ego.width)),
+                return_since=None, observed_return_complete=False)
+        else:
+            self._borrowing['registration']['phase'] = registration.get('phase')
+        self._borrowing.update(last_selected_frame_id=scene.frame_id, last_selected_time=float(scene.time),
+                               last_selected_phase=registration.get('phase'))
+        self._borrowing['reference_metadata'] = metadata
+
+    def _borrowing_association(self, ego, lanes, time_s):
+        """Return physical lane plus a separately verified public-route proxy."""
+        stored = self._borrowing
+        if not self._borrowing_enabled() or stored is None:
+            return None
+        registration, geometry = stored['registration'], stored['geometry']
+        source_ids = registration['source_lane_ids']
+        borrow_ids = registration['borrowed_lane_ids']+registration.get('additional_same_direction_lane_ids', [])
+        if any(key not in lanes for key in source_ids+borrow_ids):
+            raise ValueError('Registered borrowing native geometry disappeared from current map')
+        source_road = unary_union([Polygon(lanes[key].polygon) for key in source_ids])
+        point = Point(ego.position)
+        body = self._body_polygon(ego.position, ego.heading, ego.length, ego.width)
+        if not source_road.covers(body):
+            stored['observed_outside_source'] = True
+        route = np.asarray(registration['source_route_points'], dtype=float)
+        distances = np.r_[0., np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))]
+        margin = float(registration.get('body_margin_m', 0.))
+        begin, finish = max(0.,float(registration['entry_s'])-margin), min(
+            float(distances[-1]),float(registration['return_s'])+margin)
+        stations = np.r_[begin,distances[(distances>begin)&(distances<finish)],finish]
+        chart = np.column_stack([np.interp(stations, distances, route[:,axis]) for axis in (0,1)])
+        station, _, _ = project(chart, ego.position)
+        s = station+begin
+        source_candidates = []
+        for index, key in enumerate(stored['source_navigation_ids']):
+            arc, residual, heading = project(lanes[key].center, ego.position)
+            difference = abs(_wrap(heading-ego.heading))
+            if difference <= math.pi/2:
+                line = LineString(lanes[key].center)
+                foot = np.asarray(line.interpolate(arc).coords[0])
+                longitudinal_error = abs(project(chart,foot)[0]-station)
+                source_candidates.append((residual+difference+2*longitudinal_error,index,key,arc,difference))
+        if not source_candidates:
+            raise ValueError('Borrowing pose has no forward public source reference')
+        _, _, proxy, _, source_angle = min(source_candidates)
+        phase = str(stored.get('last_selected_phase', '')).lower()
+        returning = phase in ('return', 'returning', 'abort', 'aborting', 'complete', 'completed', 'cancel', 'cancelled')
+        if (source_road.covers(body) and source_angle <= .35
+                and (s >= float(registration['return_s'])-.35 or returning)):
+            if stored['return_since'] is None:
+                stored['return_since'] = float(time_s)
+            if time_s-stored['return_since'] >= .3-1e-8:
+                stored['observed_return_complete'] = True
+                self._completed_borrowing_ids.add(registration['maneuver_id'])
+                self._last_completed_borrowing = dict(active=False, phase='completed',
+                    observed_return_complete=True, completion_time=float(time_s),
+                    registration=deepcopy(registration),physical_lane_id=proxy,source_lane_id=proxy)
+                self._borrowing = None
+                return None
+        else:
+            stored['return_since'] = None
+        # Before entry the vehicle may still be wholly on its original lane.
+        # Only actual borrowed-area occupancy needs the opposite-heading exception.
+        allowed = geometry['corridor'].union(source_road)
+        if not allowed.buffer(.05).covers(point):
+            raise ValueError('Actual borrowing pose left the bounded registered native corridor')
+        candidates = []
+        for key in dict.fromkeys(source_ids+borrow_ids):
+            polygon = Polygon(lanes[key].polygon)
+            covered = polygon.covers(point)
+            if not covered and not polygon.buffer(.05).covers(point):
+                continue
+            arc, residual, heading = project(lanes[key].center, ego.position)
+            candidates.append((not covered, residual, abs(_wrap(heading-ego.heading)), key, arc))
+        if not candidates:
+            raise ValueError('Borrowing observation does not occupy a registered native lane')
+        _, residual, angle, physical, arc = min(candidates)
+        expired = time_s > float(registration['source_time'])+float(registration['max_duration_s'])
+        status = deepcopy(stored.get('reference_metadata', {}))
+        status.update({key: deepcopy(value) for key,value in registration.items()
+                       if key not in ('schema', 'phase')})
+        status.update(active=True, committed=True, already_committed=True,
+            registration_confirmed_by_sdk=True,
+            registration=deepcopy(registration),
+            phase=stored.get('last_selected_phase'), request_phase='registered_previous_plan',
+            source_lane_id=proxy, physical_lane_id=physical,
+            corridor_wkt=geometry['corridor'].wkt, borrow_corridor_wkt=geometry['borrow_corridor'].wkt,
+            gap_accepted=False, expired=bool(expired),
+            requires_return_or_brake=bool(expired or stored.get('return_requested', False)),
+            authorization_source='previous_selected_safe_plan_and_native_map;not_current_collision_certificate',
+            last_selected_frame_id=stored.get('last_selected_frame_id'),
+            source_heading_error_rad=source_angle,
+            actual_body_within_registered_road=bool(allowed.covers(body)))
+        if 'traversal_points' not in status:
+            status['traversal_points'] = np.asarray(geometry['traversal_points'],float).tolist()
+        association = dict(projection_residual_m=residual, lane_s_m=arc, valid=True,
+            source='actual_current_pose_native_map_with_registered_temporary_borrowing',
+            physical_heading_error_rad=angle, native_direction_unchanged=True)
+        self._failure_context['temporary_borrowing'] = dict(
+            registration=deepcopy(registration), physical_lane_id=physical,
+            navigation_lane_id=proxy, observed_source_s_m=s, expired=bool(expired),
+            current_gap_certificate=False,
+            actual_body_within_registered_road=status['actual_body_within_registered_road'])
+        return physical, association, proxy, status
+
+    def failure_diagnostics(self):
+        """Current observation/map evidence for an offline failure archive only."""
+        result = deepcopy(self._failure_context)
+        observation = self._last_observation
+        container = getattr(observation, "tracked_objects", None)
+        values = getattr(container, "tracked_objects", container) if container is not None else []
+        tracks = []
+        def finite(value):
+            value = float(value)
+            return value if math.isfinite(value) else None
+        for item in values:
+            pose, box = getattr(item, "center", None), getattr(item, "box", None)
+            kind = getattr(item, "tracked_object_type", None)
+            row = dict(id=str(getattr(item, "track_token", "")),
+                       kind=str(getattr(kind, "fullname", getattr(kind, "name", "unknown"))))
+            if pose is not None:
+                row.update(position=[finite(pose.x), finite(pose.y)], heading=finite(pose.heading))
+            velocity = getattr(item, "velocity", None)
+            if velocity is not None:
+                row["velocity"] = [finite(velocity.x), finite(velocity.y)]
+            if box is not None:
+                row.update(length=finite(box.length), width=finite(box.width))
+            tracks.append(row)
+        result["current_observed_objects"] = tracks
+        result["bootstrap_velocity_alignment"] = deepcopy(self._history_velocity_alignment)
+        result["unverified_bootstrap_position_evidence"] = deepcopy(self._bootstrap_position_evidence)
+        return result
 
     def _block(self, key):
         from nuplan.common.maps.maps_datatypes import SemanticMapLayer as Layer
@@ -116,6 +447,8 @@ class InterplanInputAdapter:
             obj = self.map_api.get_map_object(str(key), Layer.ROADBLOCK)
             if obj is None:
                 obj = self.map_api.get_map_object(str(key), Layer.ROADBLOCK_CONNECTOR)
+                if obj is not None:
+                    self._connector_blocks.add(str(key))
             if obj is None:
                 raise ValueError("Missing public roadblock: " + str(key))
             self._route_blocks[str(key)] = obj
@@ -197,7 +530,16 @@ class InterplanInputAdapter:
         for block_id in self.public_order:
             for obj in self._block(block_id).interior_edges:
                 lane_objects[str(obj.id)] = obj
+        if self._borrowing is not None:
+            # The immutable public map does not disappear when the moving
+            # proximal query drops a lane just passed during this manoeuvre.
+            # Keep only previously registered native map objects, never actors.
+            registration = self._borrowing['registration']
+            for key in registration['borrowed_lane_ids']+registration.get('additional_same_direction_lane_ids', []):
+                if key in self.objects:
+                    lane_objects.setdefault(key, self.objects[key])
         lanes = {key: self._lane(obj, fallback) for key, obj in lane_objects.items()}
+        self._connector_blocks.update(str(obj.get_roadblock_id()) for obj in nearby[Layer.LANE_CONNECTOR])
         if not lanes:
             raise ValueError("No usable current map lanes")
         road_parts = [obj.polygon for layer in (Layer.ROADBLOCK, Layer.INTERSECTION, Layer.CARPARK_AREA)
@@ -212,23 +554,71 @@ class InterplanInputAdapter:
 
     def _associate(self, actor, lanes, *, strict=False):
         candidates = []
+        evidence = []
+        previous = lanes.get(self.previous_physical_lane_id or self.previous_lane_id) if strict else None
+        active_order = self.public_order[self.route_cursor:self.route_cursor + 3]
         for key, lane in lanes.items():
             arc, residual, heading = project(lane.center, actor.position)
             difference = abs(_wrap(heading - actor.heading))
-            if difference > math.pi / 2:
-                continue
             polygon = Polygon(lane.polygon)
-            covers = polygon.buffer(.05).covers(Point(actor.position))
-            if not covers and residual > lane.width / 2 + (2. if strict else .5):
+            inside = polygon.covers(Point(actor.position))
+            covers = inside or polygon.buffer(.05).covers(Point(actor.position))
+            block = str(self.objects[key].get_roadblock_id())
+            relation = ("previous_lane" if previous is not None and key == previous.id else
+                        "direct_successor" if previous is not None and key in previous.successors else
+                        "adjacent_lane" if previous is not None and key in (previous.left, previous.right) else
+                        "unconnected_or_initial")
+            rejection = None
+            if difference > math.pi / 2:
+                rejection = "opposite_heading"
+            elif not covers and residual > lane.width / 2 + (2. if strict else .5):
+                rejection = "outside_current_lane_geometry"
+            if strict:
+                evidence.append(dict(lane_id=key, roadblock_id=block, inside_polygon=bool(inside),
+                    within_boundary_tolerance=bool(covers), projection_residual_m=residual,
+                    heading_error_rad=difference, lane_s_m=arc, relation=relation, rejection=rejection))
+            if rejection is not None:
                 continue
-            preferred = key == self.previous_lane_id or (self.previous_lane_id in lanes and
-                key in lanes[self.previous_lane_id].successors)
-            candidates.append(((not covers, residual + difference, not preferred, key), key, residual, arc))
+            if strict:
+                # Geometry is authoritative. Topology only disambiguates lanes
+                # that actually cover the observed centre; never snap a real
+                # wrong turn or a completed parallel lane change onto the route.
+                containment = 0 if inside else (1 if covers else 2)
+                continuity = {"previous_lane": 0, "direct_successor": 1, "adjacent_lane": 2}.get(relation, 3)
+                order = active_order.index(block) if block in active_order else len(active_order)
+                rank = (containment, continuity if containment < 2 else 3,
+                        order if containment < 2 else len(active_order), residual + difference, key)
+            else:
+                rank = (not covers, residual + difference, key)
+            candidates.append((rank, key, residual, arc))
+        if strict:
+            self._failure_context["association_candidates"] = sorted(evidence,
+                key=lambda row: (row["rejection"] is not None, row["projection_residual_m"],
+                                 row["heading_error_rad"], row["lane_id"]))[:32]
         if not candidates:
             if strict:
                 raise ValueError("Current ego cannot be associated with nearby directed map geometry")
             return None, None
-        _, key, residual, arc = min(candidates)
+        if strict:
+            # Continuity is a tie-break within a small geometric ambiguity,
+            # not a reason to retain an old lane whose tangent/centre is now
+            # materially worse than the current observation's best match.
+            geometric = min(candidates, key=lambda item: (item[0][0], item[0][3], item[1]))
+            best_rank, best_key, best_residual, _ = geometric
+            angles = {row["lane_id"]: row["heading_error_rad"] for row in evidence}
+            plausible = [item for item in candidates
+                if item[0][0] == best_rank[0] and item[0][3] <= best_rank[3] + .25
+                and item[2] <= best_residual + .25 and angles[item[1]] <= angles[best_key] + .15]
+            _, key, residual, arc = min(plausible or [geometric])
+            self._failure_context["association_policy"] = dict(
+                geometry_first=True, topology_tie_score_tolerance=.25,
+                topology_tie_heading_tolerance_rad=.15,
+                geometric_best_lane_id=best_key, topological_tie_lane_ids=[item[1] for item in plausible])
+        else:
+            _, key, residual, arc = min(candidates)
+        if strict:
+            self._failure_context["selected_lane_id"] = key
+            self._failure_context["selected_roadblock_id"] = str(self.objects[key].get_roadblock_id())
         return key, dict(projection_residual_m=residual, lane_s_m=arc,
                          valid=True, source="actual_current_pose_native_map")
 
@@ -296,11 +686,232 @@ class InterplanInputAdapter:
                 source_lane_id=current.id, goal_lane_id=goal_lane.id, remaining_lane_changes=0,
                 candidate_remaining_lane_changes={}, next_lane_id=None, next_direction=None))
 
+    @staticmethod
+    def _continuous_successor(lanes, source, target):
+        return bool(source in lanes and target in lanes and target in lanes[source].successors
+                    and np.linalg.norm(lanes[source].center[-1] - lanes[target].center[0]) <= 2.)
+
+    def _connector_bridge(self, current, lanes, groups, end):
+        """A native alternative connector may rejoin the next public road.
+
+        No roadblock containing road lanes may be skipped. The observed entry
+        must be a direct successor of the preceding actual lane; a route-wide
+        nearest-lane search or an arbitrary detour is never used.
+        """
+        cached = self._route_bridge
+        if cached is not None and cached["source_cursor"] == self.route_cursor:
+            path = cached["lane_path"]
+            if current.id in path[:-1]:
+                index = path.index(current.id)
+                if (self.previous_lane_id == current.id or
+                        self._continuous_successor(lanes, self.previous_lane_id, current.id)):
+                    return path[index:], cached["join_index"]
+            return None
+        previous = lanes.get(self.previous_lane_id)
+        if (previous is None or groups.get(previous.id) != self.public_order[self.route_cursor]
+                or groups[current.id] not in self._connector_blocks
+                or not self._continuous_successor(lanes, previous.id, current.id)):
+            return None
+        for join in range(self.route_cursor + 1, min(end, self.route_cursor + 5)):
+            skipped = self.public_order[self.route_cursor + 1:join]
+            if any(key not in self._connector_blocks for key in skipped):
+                break
+            target_block = self.public_order[join]
+            queue, found = deque([[current.id]]), None
+            while queue:
+                path = queue.popleft()
+                if len(path) > 5:
+                    continue
+                for successor in lanes[path[-1]].successors:
+                    if successor in path or not self._continuous_successor(lanes, path[-1], successor):
+                        continue
+                    block = groups[successor]
+                    if block == target_block:
+                        found = path + [successor]
+                        break
+                    if block in self._connector_blocks and block not in self.public_order:
+                        queue.append(path + [successor])
+                if found is not None:
+                    break
+            if found is not None:
+                self._route_bridge = dict(source_cursor=self.route_cursor, join_index=join,
+                    lane_path=found, skipped_connector_ids=list(skipped),
+                    policy="observed_native_connector_entry_to_next_ordered_public_block")
+                return found, join
+        return None
+
+    def _ordered_advance(self, ego, current, target_index, lanes, groups):
+        """Verify an observed transition before advancing a public occurrence.
+
+        Being located on a later public block is not proof that its earlier
+        roads were traversed. Between consecutive observations, a short chain
+        of native connector segments may be crossed, but an unobserved public
+        road cannot be silently counted as completed. Alternative connectors
+        can rejoin only the join occurrence retained by an existing bridge.
+        """
+        previous = lanes.get(self.previous_lane_id)
+        evidence = dict(from_cursor=self.route_cursor, to_cursor=target_index,
+            previous_lane_id=self.previous_lane_id, current_lane_id=current.id,
+            policy="observed_native_successors;ordered_occurrences;no_unobserved_public_road_skip")
+        self._failure_context["navigation"]["ordered_advance"] = evidence
+        def observed_motion_allows(path):
+            observed = self._navigation_observation
+            if observed is None:
+                evidence["motion_check"] = "no_previous_snapshot_anchor_for_direct_adapter_call"
+                return True
+            dt = float(self._failure_context["time"] - observed["time"])
+            previous_s, _, _ = project(lanes[path[0]].center, np.asarray(observed["position"]))
+            current_s, _, _ = project(lanes[path[-1]].center, ego.position)
+            distance = float(LineString(lanes[path[0]].center).length) - previous_s + current_s
+            distance += sum(float(LineString(lanes[key].center).length) for key in path[1:-1])
+            distance += sum(float(np.linalg.norm(lanes[a].center[-1] - lanes[b].center[0]))
+                            for a, b in zip(path, path[1:]))
+            initial_speed = float(np.linalg.norm(observed["velocity"]))
+            current_speed = float(np.linalg.norm(ego.velocity))
+            acceleration = float(self.config.get("mpc", {}).get("acceleration_max_mps2", 3.))
+            # One bounded allowance for the entire observed transition, not a
+            # fresh tolerance on every native segment of a long return path.
+            tolerance = 2.
+            upper = max(initial_speed, current_speed) * dt + .5 * acceleration * dt ** 2 + tolerance
+            evidence["observed_motion"] = dict(dt_s=dt, native_path_distance_m=distance,
+                previous_speed_mps=initial_speed, current_speed_mps=current_speed,
+                acceleration_max_mps2=acceleration, geometry_allowance_m=tolerance,
+                maximum_distance_m=upper, valid=bool(dt > 0 and distance <= upper),
+                allowance_policy="one_global_2m_allowance_not_per_segment")
+            return dt > 0 and distance <= upper
+        if self.previous_lane_id is None:
+            evidence.update(valid=True, reason="initial_observed_pose_earliest_matching_occurrence")
+            return True
+        if previous is None:
+            evidence.update(valid=False, reason="previous_observed_lane_geometry_missing")
+            return False
+        bridge = self._route_bridge
+        if (bridge is not None and bridge["source_cursor"] == self.route_cursor
+                and bridge["join_index"] == target_index and previous.id in bridge["lane_path"][:-1]):
+            retained = bridge["lane_path"]
+            start = retained.index(previous.id)
+            path = retained[start:-1] + [current.id]
+            if (all(self._continuous_successor(lanes, a, b) for a, b in zip(path, path[1:]))
+                    and observed_motion_allows(path)):
+                evidence.update(valid=True, reason="verified_connector_bridge_rejoin", lane_path=path)
+                return True
+        if groups[previous.id] != self.public_order[self.route_cursor]:
+            evidence.update(valid=False, reason="previous_lane_not_on_expected_public_occurrence_or_bridge")
+            return False
+        queue = deque([(previous.id, self.route_cursor, [previous.id])])
+        visited = {(previous.id, self.route_cursor)}
+        while queue:
+            identity, index, path = queue.popleft()
+            if len(path) >= 12:
+                continue
+            for successor in lanes[identity].successors:
+                if not self._continuous_successor(lanes, identity, successor):
+                    continue
+                block = groups[successor]
+                next_index = (index if block == self.public_order[index] else
+                              index + 1 if index < target_index and block == self.public_order[index + 1] else None)
+                if next_index is None or next_index > target_index:
+                    continue
+                if successor == current.id and next_index == target_index:
+                    if observed_motion_allows(path + [successor]):
+                        evidence.update(valid=True, reason="ordered_native_transition", lane_path=path + [successor])
+                        return True
+                    continue
+                # The previous road may have several native longitudinal
+                # segments; any intermediate NEW public occurrence must be a
+                # connector, not a road skipped by a route-wide graph search.
+                if next_index > self.route_cursor and block not in self._connector_blocks:
+                    continue
+                node = (successor, next_index)
+                if node not in visited:
+                    visited.add(node)
+                    queue.append((successor, next_index, path + [successor]))
+        evidence.update(valid=False, reason=("native_path_exceeds_observed_travel_bound"
+            if evidence.get("observed_motion", {}).get("valid") is False else
+            "no_observed_ordered_native_transition_without_public_road_skip"))
+        return False
+
+    def _reference_prefix(self, ego, current, route, lanes, groups):
+        """Complete a truncated source chart with verified native incoming tails.
+
+        nuPlan lane polygons can begin before their own baseline. This prefix
+        supplies map geometry for the already occupied approach and rear range;
+        it never changes the current lane, public route cursor or mission.
+        """
+        arc, _, heading = project(current.center, ego.position)
+        along = arc
+        if arc < 1e-6:
+            along = min(0., float(np.dot(ego.position - current.center[0],
+                                        [math.cos(heading), math.sin(heading)])))
+        rear = float(self.config.get("planning_objects", {}).get("rear_m", 20.))
+        needed = max(0., rear - along)
+        evidence = dict(lane_ids=[], length_m=0., required_rear_m=rear,
+            source_lane_id=current.id, source_baseline_s_m=arc,
+            policy="verified_native_incoming_geometry_only;chart_prefix_not_task_progress")
+        if needed <= 1e-6:
+            return route, current.center, evidence
+        parts, visited, tail, occurrence = [], {current.id}, current, self.route_cursor
+        history = [row for row in ego.history if row.get("observed") is True]
+        history.append(dict(position=ego.position.tolist(), heading=ego.heading))
+        while needed > 1e-6 and len(parts) < 8:
+            candidates = []
+            for identity, candidate in lanes.items():
+                if identity in visited or not self._continuous_successor(lanes, identity, tail.id):
+                    continue
+                group = groups[identity]
+                previous_index = (occurrence if group == groups[tail.id] else
+                                  occurrence - 1 if occurrence > 0 and group == self.public_order[occurrence - 1] else None)
+                observed = identity == self.previous_lane_id
+                if previous_index is None and not observed:
+                    continue
+                matches = []
+                length = float(LineString(candidate.center).length)
+                for row in history:
+                    s, residual, tangent = project(candidate.center, np.asarray(row["position"]))
+                    angle = abs(_wrap(tangent - row.get("heading", ego.heading)))
+                    if 1e-6 < s < length - 1e-6 and residual <= candidate.width / 2 + .3 and angle <= .35:
+                        matches.append(residual + angle)
+                candidates.append((not observed, not bool(matches), min(matches) if matches else float("inf"),
+                                   identity, previous_index))
+            supported = [candidate for candidate in candidates if not candidate[0] or not candidate[1]]
+            # A unique directed public predecessor is also unambiguous map
+            # evidence when the supplied history starts at the current lane.
+            choices = supported or (candidates if len(candidates) == 1 else [])
+            if not choices:
+                evidence["stopped_reason"] = "no_unambiguous_observed_or_public_native_predecessor"
+                break
+            _, _, _, identity, previous_index = min(choices)
+            predecessor = lanes[identity]
+            points = predecessor.center
+            lengths = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+            gap = float(np.linalg.norm(points[-1] - tail.center[0]))
+            start = max(0., float(lengths[-1]) - max(1e-3, needed - gap))
+            first = np.array([np.interp(start, lengths, points[:, axis]) for axis in (0, 1)])
+            piece = _clean(np.vstack([first, points[lengths > start + 1e-7]]))
+            parts.insert(0, piece)
+            evidence["lane_ids"].insert(0, identity)
+            added = float(LineString(piece).length) + gap
+            evidence["length_m"] += added
+            needed -= added
+            visited.add(identity)
+            tail = predecessor
+            if previous_index is not None:
+                occurrence = previous_index
+        if not parts:
+            return route, current.center, evidence
+        return (_clean(np.vstack(parts + [route])),
+                _clean(np.vstack(parts + [current.center])), evidence)
+
     def _navigation(self, ego, lanes):
         current = lanes[ego.lane_id]
         block = str(self.objects[current.id].get_roadblock_id())
         groups = {key: str(self.objects[key].get_roadblock_id()) for key in lanes}
         binding = self._bind_mission_goal(lanes, groups)
+        self._failure_context["navigation"] = dict(current_lane_id=current.id,
+            current_roadblock_id=block, current_lane_successors=list(current.successors),
+            current_block_successors=[str(item.id) for item in self._block(block).outgoing_edges],
+            route_cursor=self.route_cursor, expected_roadblock_id=self.public_order[self.route_cursor],
+            goal_association=deepcopy(binding), connector_bridge=deepcopy(self._route_bridge))
         goal_lane = lanes[binding["lane_id"]]
         exit_boundary = self._goal_exit_boundary(ego, lanes, goal_lane, groups, binding)
         if exit_boundary is not None:
@@ -312,13 +923,27 @@ class InterplanInputAdapter:
             # A discarded suffix or an earlier lap must not become a new route.
             if block in self.public_order:
                 raise ValueError("Ego left the retained ordered route to the original mission goal")
-            target = self.public_order[self.route_cursor]
-            if target not in {str(item.id) for item in self._block(block).outgoing_edges}:
+            bridge = self._connector_bridge(current, lanes, groups, end)
+            if bridge is not None:
+                path, join = bridge
+                connector_order = []
+                for key in path[:-1]:
+                    if not connector_order or groups[key] != connector_order[-1]:
+                        connector_order.append(groups[key])
+                order = connector_order + self.public_order[join:end]
+                self._failure_context["navigation"]["connector_bridge"] = deepcopy(self._route_bridge)
+            elif (self.previous_lane_id is None and self.route_cursor == 0
+                    and self.public_order[0] in {str(item.id) for item in self._block(block).outgoing_edges}):
+                order = [block] + self.public_order[:end]
+            else:
                 raise ValueError("Ego left the ordered public route; no arbitrary global route projection")
-            order = [block] + self.public_order[self.route_cursor:end]
         else:
-            self.route_cursor = min(indices)
+            target_index = min(indices)
+            if target_index > self.route_cursor and not self._ordered_advance(ego, current, target_index, lanes, groups):
+                raise ValueError("Public route occurrence transition invalid: cannot skip unobserved public roads or exceed observed travel bound")
+            self.route_cursor = target_index
             order = self.public_order[self.route_cursor:end]
+            self._route_bridge = None
         # Separate mission routing from the *current* geometric reference.
         # A final goal three lanes away must not become today's Frenet source.
         nodes = {(index, key) for index, roadblock in enumerate(order)
@@ -369,28 +994,57 @@ class InterplanInputAdapter:
             if count is not None and count == source_changes - 1:
                 preferred.append((remaining[node], side, identity))
         next_step = min(preferred) if preferred else None
+        def longitudinal_ids(start):
+            ids, node, visited = [start[1]], start, {start}
+            while len(ids) < 128:
+                options = [(remaining[target], distance, target) for target, changes, distance in forward.get(node, [])
+                           if changes == 0 and target in remaining and target not in visited]
+                if not options:
+                    break
+                _, _, node = min(options)
+                visited.add(node)
+                ids.append(node[1])
+            return ids
+        continuation_ids = {key: longitudinal_ids((0, key)) for key in (current.id, current.left, current.right)
+                            if key in lanes and (0, key) in remaining}
+        # Distinguish the lateral moves needed BEFORE the next branch from
+        # optional/required changes on a later roadblock near the mission goal.
+        pre_branch_ids = [current.id]
+        branch_node = source_node
+        if len(order) > 1:
+            while not any(changes == 0 and target[0] == 1 and target in remaining
+                          for target, changes, _ in forward.get(branch_node, [])):
+                moves = [(remaining[target], target) for target, changes, _ in forward.get(branch_node, [])
+                         if changes == 1 and target in remaining and target[0] == 0
+                         and remaining[target][0] == remaining[branch_node][0] - 1
+                         and target[1] not in pre_branch_ids]
+                if not moves:
+                    break
+                _, branch_node = min(moves)
+                pre_branch_ids.append(branch_node[1])
         intent = dict(source="public_mission_goal_and_directed_crossable_same_direction_map",
             source_lane_id=current.id, goal_lane_id=goal_lane.id,
             remaining_lane_changes=int(source_changes),
             candidate_remaining_lane_changes=candidate_changes,
             next_lane_id=next_step[2] if next_step else None,
             next_direction=next_step[1] if next_step else None,
+            lane_continuations=continuation_ids,
+            pre_branch_lane_ids=pre_branch_ids,
+            pre_branch_remaining_lane_changes=len(pre_branch_ids) - 1,
+            current_roadblock_remaining_lane_changes={key: value[0] for (index, key), value in remaining.items()
+                                                     if index == 0},
+            ordered_roadblock_ids=list(order),
+            continuation_policy="native_successors_only;ordered_occurrences;no_lateral_path_jumps",
             definition="one_adjacent_lane_at_a_time;current_traffic_and_MPC_constraints_still_apply")
         # Use only directed longitudinal edges in the source reference. Legal
         # lateral graph edges above describe intent, never jump the path across lanes.
-        ids, node, visited = [current.id], source_node, {source_node}
-        while len(ids) < 128:
-            options = [(remaining[target], distance, target) for target, changes, distance in forward.get(node, [])
-                       if changes == 0 and target in remaining and target not in visited]
-            if not options:
-                break
-            _, _, node = min(options)
-            visited.add(node)
-            ids.append(node[1])
+        ids = continuation_ids[current.id]
         route = _clean(np.vstack([lanes[key].center for key in ids]))
+        route, source_chart, prefix = self._reference_prefix(ego, current, route, lanes, groups)
+        self._failure_context["navigation"]["reference_prefix"] = deepcopy(prefix)
         # The first native lane is the current navigation occurrence.  Do not
         # let a spatially close later lap minimize the projection residual.
-        arc, residual, _ = project(lanes[ids[0]].center, ego.position)
+        arc, residual, _ = project(source_chart, ego.position)
         # A nearby parallel lane is legitimate navigation for a required lane
         # change. A distant return branch is never accepted as valid progress.
         if residual > max(12., 3 * current.width):
@@ -399,6 +1053,8 @@ class InterplanInputAdapter:
             valid=True, route_cursor=self.route_cursor, public_roadblock_ids=self.public_order,
             selected_navigation_lane_ids=ids, source="directed_public_route_and_mission_goal",
             goal_world=[float(self.goal.x), float(self.goal.y), float(self.goal.heading)],
+            connector_bridge=deepcopy(self._route_bridge),
+            reference_prefix=prefix,
             goal_lane_id=goal_lane.id, goal_route_index=binding["route_index"],
             goal_roadblock_id=binding["roadblock_id"], goal_association=dict(binding),
             adjacent_navigation_intent=intent)
@@ -456,6 +1112,59 @@ class InterplanInputAdapter:
         self._history = {key: rows for key, rows in self._history.items() if key in current_ids}
         return actors, ignored
 
+    @staticmethod
+    def _align_bootstrap_velocity(rows):
+        """Check initial supplied history against observed past motion.
+
+        Official interPlan's spawned history preserves a body-frame velocity
+        while its live IDM detections explicitly expose world-frame velocity.
+        The planner API does not label that distinction. A least-squares fit
+        over at least three supplied past poses is used ONLY to distinguish
+        these frame hypotheses; noisy synthetic positions never become an
+        acceleration measurement or replace a trusted velocity magnitude.
+        """
+        report = dict(source="initial_supplied_history_only", observations=len(rows),
+            position_fit_use="velocity_frame_evidence_only_not_acceleration",
+            raw_velocity_frame="SDK_unspecified", action="omit_unverified_velocity_history")
+        if len(rows) < 3:
+            report["reason"] = "fewer_than_three_observed_past_poses"
+            return [], report
+        times = np.asarray([row["time"] for row in rows], dtype=float)
+        position = np.asarray([row["position"] for row in rows], dtype=float)
+        velocity = np.asarray([row["velocity"] for row in rows], dtype=float)
+        headings = np.asarray([row["heading"] for row in rows], dtype=float)
+        if (not np.isfinite(times).all() or not np.isfinite(position).all()
+                or not np.isfinite(velocity).all() or not np.isfinite(headings).all()
+                or np.any(np.diff(times) <= 0)):
+            raise ValueError("Invalid supplied past tracked-object history")
+        span = float(times[-1] - times[0])
+        report["time_span_s"] = span
+        if span < .2 - 1e-8:
+            report["reason"] = "observed_past_span_too_short"
+            return [], report
+        centered = times - float(np.mean(times))
+        fitted = np.sum(centered[:, None] * (position - np.mean(position, axis=0)), axis=0) / np.sum(centered ** 2)
+        rotated = np.asarray([_rotate(value, heading) for value, heading in zip(velocity, headings)])
+        raw_error = float(np.linalg.norm(np.mean(velocity, axis=0) - fitted))
+        rotated_error = float(np.linalg.norm(np.mean(rotated, axis=0) - fitted))
+        scale = max(float(np.median(np.linalg.norm(velocity, axis=1))), float(np.linalg.norm(fitted)))
+        tolerance = max(.75, .15 * scale)
+        report.update(observed_position_fit_mps=fitted.tolist(), world_hypothesis_error_mps=raw_error,
+                      body_rotated_hypothesis_error_mps=rotated_error, evidence_tolerance_mps=tolerance)
+        if (rotated_error <= tolerance and raw_error > tolerance
+                and rotated_error + .25 < raw_error and rotated_error < .35 * raw_error):
+            result = [dict(row, velocity=value.tolist(), velocity_frame="world_xy_mps",
+                           velocity_source="SDK_body_rotated_verified_by_observed_past_poses")
+                      for row, value in zip(rows, rotated)]
+            report.update(action="rotate_verified_body_velocity_to_world",
+                          reason="body_hypothesis_explains_observed_past_motion")
+            return result, report
+        if raw_error <= tolerance:
+            report.update(action="retain_verified_world_velocity", reason="native_world_velocity_matches_past_motion")
+            return rows, report
+        report["reason"] = "neither_velocity_frame_explains_observed_past_motion"
+        return [], report
+
     def _seed_observed_history(self, history, timestamp_us):
         """Bootstrap only past entries already supplied in the live history buffer."""
         ego_states = list(getattr(history, "ego_states", []) or [])
@@ -464,6 +1173,7 @@ class InterplanInputAdapter:
             raise ValueError("Live ego/object histories have different lengths")
         previous_us = None
         ego_rows = []
+        pending = {}
         for state, observation in zip(ego_states, observations):
             when = int(state.time_point.time_us)
             if previous_us is not None and when <= previous_us:
@@ -482,16 +1192,33 @@ class InterplanInputAdapter:
                 if not hasattr(item, "velocity"):
                     continue
                 identity = str(item.track_token)
+                known = self._history.get(identity, [])
+                if known and known[-1]["time"] >= time_s:
+                    continue
                 row = dict(time=time_s, position=_xy(item.center).tolist(),
                            velocity=_xy(item.velocity).tolist(), heading=float(item.center.heading), observed=True)
-                known = self._history.setdefault(identity, [])
-                if not known or known[-1]["time"] < time_s:
-                    known.append(row)
+                pending.setdefault(identity, []).append(row)
+        for identity, rows in pending.items():
+            known = self._history.setdefault(identity, [])
+            if known:
+                # These entries follow this adapter's already observed live
+                # frames; do not reinterpret current/global velocities as body.
+                known.extend(rows)
+                continue
+            aligned, report = self._align_bootstrap_velocity(rows)
+            self._history_velocity_alignment[identity] = report
+            if not aligned:
+                # Keep the position evidence for diagnostics, but never turn
+                # an unverified velocity convention into a fictitious delta-v.
+                self._bootstrap_position_evidence[identity] = [
+                    {key: row[key] for key in ("time", "position", "heading", "observed")} for row in rows]
+            known.extend(aligned)
         return ego_rows
 
-    def _rules(self, data, lanes, route, ids, ego, crosswalks, timestamp_us):
+    def _rules(self, data, lanes, route, ids, ego, crosswalks, timestamp_us, navigation_anchor_s):
         signals, stops = [], []
-        ego_s, navigation_offset, _ = project(lanes[ids[0]].center, ego.position)
+        _, navigation_offset, _ = project(lanes[ids[0]].center, ego.position)
+        ego_s = float(navigation_anchor_s)
         current_lane = lanes[ego.lane_id]
         current_group = str(self.objects[current_lane.id].get_roadblock_id())
         next_group = next((str(self.objects[key].get_roadblock_id()) for key in ids
@@ -533,7 +1260,15 @@ class InterplanInputAdapter:
 
     def snapshot(self, current_input):
         state, observation = current_input.history.current_state
+        self._last_observation = observation
         timestamp_us = int(state.time_point.time_us)
+        self._failure_context = dict(schema="interplan-current-input-failure-1",
+            frame_id="%s:%d" % (self.scenario_id, timestamp_us), source_timestamp_us=timestamp_us,
+            previous_lane_id=self.previous_lane_id, route_cursor=self.route_cursor,
+            previous_physical_lane_id=self.previous_physical_lane_id,
+            public_roadblock_ids=list(self.public_order), goal_association=deepcopy(self._goal_binding),
+            official_goal=[float(self.goal.x), float(self.goal.y), float(self.goal.heading)],
+            use="offline_failure_diagnosis_only", exposed_to_planner_or_model=False)
         if timestamp_us != int(current_input.iteration.time_point.time_us):
             raise ValueError("Current ego and simulation iteration timestamps differ")
         if self.previous_time_us is not None and timestamp_us <= self.previous_time_us:
@@ -542,34 +1277,70 @@ class InterplanInputAdapter:
             self.t0_us = timestamp_us
         time_s = (timestamp_us - self.t0_us) / 1e6
         ego = ego_actor(state, time_s)
+        self._failure_context.update(time=time_s, ego=dict(id=ego.id,
+            position=ego.position.tolist(), velocity=ego.velocity.tolist(), acceleration=ego.acceleration.tolist(),
+            heading=ego.heading, length=ego.length, width=ego.width))
         ego_history = self._seed_observed_history(current_input.history, timestamp_us)
         if ego_history:
             ego.history = ego_history
         lanes, road, crosswalks = self._map(ego)
-        ego.lane_id, association = self._associate(ego, lanes, strict=True)
-        route, ids, groups, navigation = self._navigation(ego, lanes)
+        borrowed = self._borrowing_association(ego, lanes, time_s)
+        if borrowed is None:
+            ego.lane_id, association = self._associate(ego, lanes, strict=True)
+            navigation_ego, borrowing_status = ego, None
+        else:
+            ego.lane_id, association, navigation_id, borrowing_status = borrowed
+            navigation_ego = copy(ego)
+            navigation_ego.lane_id = navigation_id
+        route, ids, groups, navigation = self._navigation(navigation_ego, lanes)
         actors, ignored = self._actors(observation, time_s, lanes)
-        rules = self._rules(current_input.traffic_light_data, lanes, route, ids, ego, crosswalks, timestamp_us)
+        rules = self._rules(current_input.traffic_light_data, lanes, route, ids, navigation_ego, crosswalks, timestamp_us,
+                            navigation["route_s"])
         if navigation.get("goal_exit_pending_official_check"):
             rules["desired_speed"] = 0.
         self.previous_time_us = timestamp_us
-        self.previous_lane_id = ego.lane_id
+        self.previous_lane_id = navigation_ego.lane_id
+        self.previous_physical_lane_id = ego.lane_id
+        self._navigation_observation = dict(time=time_s, position=ego.position.tolist(),
+                                            velocity=ego.velocity.tolist())
         acceleration = float(np.dot(ego.acceleration, [math.cos(ego.heading), math.sin(ego.heading)]))
         diagnostics = dict(route_s=navigation["route_s"], reference_anchor_s=navigation["route_s"],
             route_association=navigation, current_lane_association=association,
-            stable_navigation_lane_id=ego.lane_id, navigation_lane_groups=groups,
+            stable_navigation_lane_id=navigation_ego.lane_id, physical_lane_id=ego.lane_id,
+            navigation_lane_groups=groups,
             lane_map_complete=True, lane_map_complete_scope="proximal_map_plus_public_route",
             reference_revision=0, has_occlusion=False, observation_policy=INPUT_CONDITION,
             visibility_source="range_filtered_current_simulated_truth_no_occlusion",
             ignored_object_types=ignored, source_timestamp_us=timestamp_us,
             coordinate_contract="world_XY;ego_geometric_center;SDK_rear_velocity_body_to_world",
+            history_velocity_alignment=dict(
+                policy="observed_past_position_evidence_for_initial_velocity_frame_only",
+                verified_world_tracks=sum(report["action"] == "retain_verified_world_velocity"
+                                          for report in self._history_velocity_alignment.values()),
+                corrected_or_unverified={identity: deepcopy(report) for identity, report in self._history_velocity_alignment.items()
+                                         if report["action"] != "retain_verified_world_velocity"}),
             official_mission_goal=navigation["goal_world"], mission_goal_lane_id=navigation["goal_lane_id"],
             interplan_navigation=navigation["adjacent_navigation_intent"],
             previous_control=[acceleration, float(state.tire_steering_angle)],
             bev_label_options=self.config.get("bev", {}).get("labels", {}),
             planning_objects_config=self.config.get("planning_objects", {}),
             camera_input_policy="no_logged_RGB_in_closed_loop",
-            oncoming_corridor_support="no_direction_or_permission_fabrication")
+            map_radius_m=self.map_radius,
+            observed_actor_radius_m=100.,
+            observed_track_coverage='official_current_tracked_objects_radius_filtered_no_occlusion;adapter_does_not_filter_tracks',
+            observation_scope=dict(source='pinned_official_idm_modified_agents_observation',
+                radius_m=100., ordinary_agents_beyond_radius_removed=True,
+                special_tracks_may_extend_beyond_radius=True, adapter_actor_filter='none',
+                full_global_or_continuous_coverage_claim=False),
+            oncoming_corridor_support=('bounded_registered_temporary_borrowing;native_direction_unchanged'
+                if self._borrowing_enabled() else 'no_direction_or_permission_fabrication'))
+        if borrowing_status is not None:
+            diagnostics['interplan_borrowing'] = borrowing_status
+        elif self._last_completed_borrowing is not None:
+            diagnostics['interplan_borrowing'] = deepcopy(self._last_completed_borrowing)
+        diagnostics['interplan_borrowing_observed_state'] = dict(
+            frame_id="%s:%d" % (self.scenario_id,timestamp_us),time=float(time_s),
+            state=deepcopy(diagnostics.get('interplan_borrowing',{})))
         return SceneSnapshot("%s:%d" % (self.scenario_id, timestamp_us), time_s, ego, actors,
             list(lanes.values()), route, ids, road, "interplan", rules=rules,
             assets={"camera_images": []}, diagnostics=diagnostics)

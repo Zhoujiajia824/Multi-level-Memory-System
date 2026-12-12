@@ -1,0 +1,1332 @@
+"""Observed-blocker bypass with a bounded native lane permission and return.
+
+This is a geometric/traffic proposal for the same MPC, never an executable
+trajectory or a safety certificate. Native opposing lanes retain their heading.
+No scenario label, scorer, hidden agent policy or future logged state is read.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+
+import numpy as np
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
+
+from .geometry import (actor_shape, clean_polyline, polyline_lengths,
+                       project_polyline, rectangle_corners, sample_polyline, wrap_angle)
+from .quintic_reference import frame_geometry, initial_lateral_state, quintic_offsets, spatial_samples
+
+
+SCHEMA = 'interplan-temporary-borrowing-1'
+DEFAULTS = dict(blocker_speed_mps=.3, stationary_history_s=.8, lookahead_m=65.,
+    rear_m=20., hazard_front_m=120., body_clearance_m=.3, maximum_offset_m=5.5,
+    maximum_speed_mps=5., minimum_candidate_speed_mps=1.5,
+    traversal_speed_fraction=.8,progress_acceleration=1.5,progress_jerk=3.5,
+    maximum_duration_s=18., return_blend_m=15., prediction_step_s=.2,
+    oncoming_acceleration_bound_mps2=1., time_margin_s=1.,
+    completion_lateral_m=.35, completion_heading_rad=.15, completion_hold_s=.3,
+    unknown_arrival_gate=False)
+
+
+@dataclass
+class BorrowingResult:
+    world_path: np.ndarray
+    diagnostics: dict
+    revision: int = 0
+
+
+def _polygon(lane):
+    return Polygon(np.asarray(lane.polygon, float))
+
+
+def _offset_world(route, ss, dd):
+    base = sample_polyline(route, ss)
+    heading = project_polyline(base, route)[2]
+    return base+np.c_[-np.sin(heading), np.cos(heading)]*np.asarray(dd)[:, None]
+
+
+class BorrowingManager:
+    """Keep one causal out/pass/return intent across ordinary semantic requests."""
+
+    def __init__(self, config):
+        self.config = config
+        options = config.get('interplan', {}).get('temporary_oncoming_borrowing', {})
+        if not isinstance(options,dict):
+            raise ValueError('interplan.temporary_oncoming_borrowing must be an options object')
+        self.enabled = config.get('platform') == 'interplan' and options.get('enabled') is True
+        self.p = {**DEFAULTS, **{key: value for key, value in options.items() if key in DEFAULTS}}
+        for name,value in self.p.items():
+            if name=='unknown_arrival_gate':
+                if type(value) is not bool:raise ValueError('unknown_arrival_gate must be boolean')
+            elif isinstance(value,(bool,np.bool_)) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<=0.:
+                raise ValueError('Borrowing '+name+' must be finite positive numeric')
+        if (self.p['traversal_speed_fraction']>1. or self.p['hazard_front_m']>120.
+                or self.p['rear_m']>20. or self.p['maximum_duration_s']>30.
+                or self.p['maximum_offset_m']>8. or self.p['lookahead_m']>100.):
+            raise ValueError('Borrowing options exceed the bounded implementation domain')
+        self.state = None
+        self.pending = None
+        self.last_diagnostics = {}
+        self._revision = 0
+        self._prepared_key = None
+        self._prepared = None
+        self._selected_key = self._selected = None
+        self._geometry_key=self._geometry_proposal=None
+        self._last_selected_path_key=None
+        self._alternative_key=self._alternative_geometry=None
+        self._body_geometry_epoch=None
+        self._body_geometry_cache={}
+
+    def export_state(self):
+        return deepcopy(dict(state=self.state, pending=self.pending,
+            last_diagnostics=self.last_diagnostics, revision=self._revision,
+            last_selected_path_key=self._last_selected_path_key))
+
+    def import_state(self, state):
+        self.state = deepcopy(state.get('state'))
+        self.pending = deepcopy(state.get('pending'))
+        self.last_diagnostics = deepcopy(state.get('last_diagnostics', {}))
+        self._revision = int(state.get('revision', 0))
+        self._prepared_key = self._prepared = None
+        self._selected_key = self._selected = None
+        self._geometry_key=self._geometry_proposal=None
+        self._last_selected_path_key=state.get('last_selected_path_key')
+        self._alternative_key=self._alternative_geometry=None
+        self._body_geometry_epoch=None
+        self._body_geometry_cache={}
+
+    def diagnostics(self):
+        return deepcopy(self.last_diagnostics)
+
+    @property
+    def is_active(self):
+        return self.state is not None and not self.state.get('completed', False)
+
+    def _traversal_floor(self,proposal,cap):
+        """A numerical re-anchor cannot tighten the selected maneuver's floor."""
+        value=float(self.p['traversal_speed_fraction'])*float(cap)
+        if self.state is not None or proposal.get('already_committed'):
+            previous=(self.state if self.state is not None else proposal).get('minimum_traversal_speed_mps')
+            if previous is not None:
+                if (isinstance(previous,(bool,np.bool_)) or not isinstance(previous,(int,float))
+                        or not math.isfinite(previous) or previous<0.):
+                    raise ValueError('Committed traversal speed floor must be finite nonnegative m/s')
+                value=min(value,float(previous))
+        return float(value)
+
+    def _source(self, scene):
+        lanes = {lane.id: lane for lane in scene.lanes}
+        identity = scene.diagnostics.get('stable_navigation_lane_id', scene.ego.lane_id)
+        if identity not in lanes:
+            identity = scene.ego.lane_id
+        prefix=scene.diagnostics.get('route_association',{}).get('reference_prefix',{}).get('lane_ids',[])
+        ids = list(dict.fromkeys(key for key in [*prefix,*scene.route_lane_ids] if key in lanes))
+        if identity not in ids:
+            ids.insert(0, identity)
+        if not ids or any(key not in lanes for key in ids):
+            return None
+        return lanes, identity, ids, unary_union([_polygon(lanes[key]) for key in ids])
+
+    def _stationary(self, actor):
+        if actor.kind == 'static_obstacle':
+            return True
+        if actor.kind not in ('vehicle', 'bicycle') or np.linalg.norm(actor.velocity) > self.p['blocker_speed_mps']:
+            return False
+        rows = [row for row in actor.history if 'time' in row and 'velocity' in row]
+        if len(rows) < 3 or rows[-1]['time']-rows[0]['time'] < self.p['stationary_history_s']:
+            return False
+        return all(np.linalg.norm(row['velocity']) <= self.p['blocker_speed_mps'] for row in rows)
+
+    def _obstacles(self, scene, route, ego_s):
+        result = []
+        for actor in scene.actors:
+            if not actor.visible or not self._stationary(actor):
+                continue
+            s, d, heading = project_polyline(actor.position, route, previous_s=ego_s,
+                window=self.p['lookahead_m']+20.)
+            phi = float(actor.heading-heading)
+            along = actor.length/2*abs(math.cos(phi))+actor.width/2*abs(math.sin(phi))
+            across = actor.length/2*abs(math.sin(phi))+actor.width/2*abs(math.cos(phi))
+            if (s+along < ego_s-scene.ego.length/2 or s-along > ego_s+self.p['lookahead_m']
+                    or abs(d) > across+scene.ego.width/2+self.p['body_clearance_m']):
+                continue
+            result.append(dict(actor=actor, s=float(s), d=float(d), along=float(along), across=float(across)))
+        return sorted(result, key=lambda row: row['s']-row['along'])
+
+    def _path(self, scene, route, out_end, pass_end, return_end, offset):
+        ego_s, d0, heading = project_polyline(scene.ego.position, route, heading=scene.ego.heading)
+        start = initial_lateral_state(scene, route, ego_s, d0, heading)
+        return self._path_from_boundary(route,ego_s,start,out_end,pass_end,return_end,offset)
+
+    def _path_from_boundary(self,route,ego_s,start,out_end,pass_end,return_end,offset):
+        """Pure geometry for an actual or explicitly modelled boundary."""
+        total = polyline_lengths(route)[-1]
+        ss = spatial_samples(max(0., ego_s-10.), min(total, return_end+25.), .35,
+            anchors=(ego_s, out_end, pass_end, return_end))
+        dd = np.zeros(len(ss))
+        before = ss < ego_s
+        dd[before] = start[0]+(ss[before]-ego_s)*start[1]+.5*(ss[before]-ego_s)**2*start[2]
+        outgoing = (ss >= ego_s)&(ss <= out_end)
+        dd[outgoing] = quintic_offsets(ss[outgoing]-ego_s, out_end-ego_s, start, (offset, 0., 0.))
+        middle = (ss > out_end)&(ss < pass_end)
+        dd[middle] = offset
+        returning = (ss >= pass_end)&(ss <= return_end)
+        dd[returning] = quintic_offsets(ss[returning]-pass_end, return_end-pass_end,
+            (offset, 0., 0.), (0., 0., 0.))
+        return clean_polyline(_offset_world(route, ss, dd))
+
+    def _geometry_ok(self, scene, path, allowed, obstacles):
+        headings,_,_=self._body_geometry(scene,path)
+        es = project_polyline(scene.ego.position, path)[0]
+        arc = polyline_lengths(path)
+        indices = np.flatnonzero(arc >= es-1e-5)
+        bodies = [Polygon(rectangle_corners(path[i], headings[i], scene.ego.length, scene.ego.width)) for i in indices]
+        road = allowed.intersection(scene.drivable).buffer(.001)
+        # An explicitly noncrossable physical marking cannot be overridden by
+        # an interPlan virtual/unknown divider permission.
+        lines = [LineString(edge['points']) for lane in scene.lanes for edge in lane.boundaries
+            if not edge.get('crossable', True) and edge.get('kind') not in ('virtual_lane_boundary','virtual_connection')
+            and len(edge.get('points', [])) >= 2]
+        blockers = [actor_shape(row['actor']).buffer(self.p['body_clearance_m']) for row in obstacles]
+        for body in bodies:
+            if not road.covers(body):
+                self._geometry_failure=dict(reason='road',outside_area=float(body.difference(road).area),
+                    body=list(body.exterior.coords))
+                return False
+            if any(body.intersects(line) for line in lines) or any(body.intersects(obj) for obj in blockers):
+                self._geometry_failure=dict(reason='line_or_blocker',body=list(body.exterior.coords))
+                return False
+        return True
+
+    def _body_geometry(self,scene,path,*,boundary_position=None,boundary_heading=None):
+        """Integrate body yaw along a centre path; course is not body heading."""
+        from .realtime_solver import bicycle_geometry
+        epoch=(scene.frame_id,float(scene.time))
+        if epoch!=self._body_geometry_epoch:
+            self._body_geometry_epoch=epoch
+            self._body_geometry_cache={}
+        path=np.asarray(path)
+        position=np.asarray(scene.ego.position if boundary_position is None else boundary_position,float)
+        initial_heading=float(scene.ego.heading if boundary_heading is None else boundary_heading)
+        if position.shape!=(2,) or not np.isfinite(position).all() or not math.isfinite(initial_heading):
+            raise ValueError('Body reference boundary must be a finite mathematical pose')
+        key=(path.shape,path.dtype.str,path.tobytes(),tuple(position),
+            initial_heading,scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
+        cached=self._body_geometry_cache.get(key)
+        if cached is not None:
+            return tuple(values.copy() for values in cached)
+        wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
+        arc=polyline_lengths(path)
+        course=np.unwrap(np.arctan2(np.gradient(path[:,1],arc),np.gradient(path[:,0],arc)))
+        start=float(project_polyline(position,path)[0])
+        heading=np.empty(len(path));heading[:]=course
+        current=initial_heading;previous=start
+        for i in np.flatnonzero(arc>=start-1e-7):
+            ds=max(0.,float(arc[i]-previous))
+            if ds:
+                # RK4 of d(yaw)/ds = sin(course-yaw)/rear for the exact
+                # centre-reference bicycle, initialized by the observed yaw.
+                def f(station,value):
+                    return math.sin(float(np.interp(station,arc,course))-value)/rear
+                a=f(previous,current);b=f(previous+ds/2,current+a*ds/2)
+                c=f(previous+ds/2,current+b*ds/2);d=f(previous+ds,current+c*ds)
+                current+=ds*(a+2*b+2*c+d)/6
+            heading[i]=current;previous=float(arc[i])
+        beta=wrap_angle(course-heading)
+        steering=np.arctan(wheelbase/rear*np.tan(beta))
+        if len(self._body_geometry_cache)>=128:
+            self._body_geometry_cache.pop(next(iter(self._body_geometry_cache)))
+        self._body_geometry_cache[key]=(heading.copy(),steering.copy(),beta.copy())
+        return heading,steering,beta
+
+    def _speed_cap(self, scene, path,*,boundary_position=None,boundary_heading=None):
+        from .realtime_solver import bicycle_geometry
+        arc = polyline_lengths(path)
+        position=scene.ego.position if boundary_position is None else boundary_position
+        start = project_polyline(position, path)[0]
+        mask = arc >= max(0., start-.1)
+        points, arc = path[mask], arc[mask]
+        if len(points) < 4:
+            return None
+        _,all_steering,all_beta=self._body_geometry(scene,path,
+            boundary_position=boundary_position,boundary_heading=boundary_heading)
+        wheelbase, rear = bicycle_geometry(scene.ego.length, scene.ego.wheelbase_m, scene.ego.rear_axle_to_center_m)
+        steering=all_steering[mask];beta=all_beta[mask]
+        mpc = self.config.get('mpc', {})
+        if np.max(np.abs(steering)) > float(mpc.get('steering_abs_max_rad', .6))+.001:
+            return None
+        rate = np.gradient(steering, arc)
+        cap = min(float(self.p['maximum_speed_mps']), float(scene.rules.get('speed_limit', 12.)),
+            math.sqrt(float(mpc.get('lateral_acceleration_abs_max_mps2', 4.89))*rear/max(.001, float(np.max(np.abs(np.sin(beta)))))),
+            float(mpc.get('steering_rate_abs_max_radps', .8))/max(.001, float(np.max(np.abs(rate)))))
+        return float(cap) if cap >= self.p['minimum_candidate_speed_mps'] else None
+
+    def _opposing(self, scene, route, ego_s, own, return_s):
+        span = spatial_samples(max(0., ego_s-5.), min(polyline_lengths(route)[-1], return_s+5.), 1.)
+        zone = LineString(sample_polyline(route, span)).buffer(11., cap_style=2)
+        candidates = []
+        for lane in scene.lanes:
+            poly = _polygon(lane)
+            if lane.id in scene.route_lane_ids or poly.distance(own) > .3 or not poly.intersects(zone):
+                continue
+            center = np.asarray(lane.center, float)
+            if len(center) < 3:
+                continue
+            native_line=LineString(center)
+            distances=np.linspace(0.,native_line.length,max(3,min(100,int(native_line.length)+1)))
+            points=np.asarray([native_line.interpolate(float(value)).coords[0] for value in distances])
+            ss, _, hh = project_polyline(points, route, previous_s=ego_s, window=self.p['lookahead_m']+30.)
+            feet = sample_polyline(route, ss)
+            tangent = np.gradient(points, axis=0)
+            lh = np.arctan2(tangent[:, 1], tangent[:, 0])
+            near = (ss >= ego_s-5.)&(ss <= return_s+5.)&(np.linalg.norm(points-feet, axis=1) < 10.)
+            if near.sum() >= 2 and np.mean(np.cos(lh[near]-hh[near])) < -.5:
+                candidates.append(lane.id)
+        return candidates
+
+    def _same_direction(self,scene,lanes,anchor):
+        from .local_reference import LocalReferenceManager
+        source=lanes[anchor];result=[]
+        for key in (source.left,source.right):
+            target=lanes.get(key)
+            if target is None or source.id not in (target.left,target.right):continue
+            try:
+                _,_,a=project_polyline(scene.ego.position,source.center)
+                _,_,b=project_polyline(scene.ego.position,target.center)
+                if math.cos(float(a-b))<=.5:continue
+                if not LocalReferenceManager._shared_crossable(source,target,scene.ego.position):continue
+            except (ValueError,IndexError):continue
+            result.append(key)
+        return result
+
+    def _narrow_registration(self,scene,registration,path,offset):
+        """Keep only native added faces actually needed on the chosen side."""
+        from .borrowing_contract import native_borrowing_corridor
+        lanes={lane.id:lane for lane in scene.lanes}
+        result=deepcopy(registration)
+        result.update(side='left' if offset>0. else 'right',
+            lateral_extent_m=min(12.,abs(float(offset))+scene.ego.width/2+.5))
+        source=unary_union([_polygon(lanes[key]) for key in registration['source_lane_ids']])
+        yaw,_,_=self._body_geometry(scene,path)
+        arc=polyline_lengths(path);begin=project_polyline(scene.ego.position,path)[0]
+        swept=unary_union([Polygon(rectangle_corners(path[i],yaw[i],scene.ego.length,scene.ego.width))
+            for i in np.flatnonzero(arc>=begin-1e-6)])
+        route=np.asarray(registration['source_route_points'],float)
+        vertices=np.vstack([rectangle_corners(path[i],yaw[i],scene.ego.length,scene.ego.width)
+            for i in np.flatnonzero(arc>=begin-1e-6)])
+        lateral=project_polyline(vertices,route,previous_s=registration['entry_s'],window=120.)[1]
+        result['lateral_extent_m']=min(12.,float(np.max(np.abs(lateral)))+.1)
+        # The existing 1mm body numerical tolerance is used only to identify
+        # required lane identities; returned permissions are exact map faces.
+        remaining=swept.difference(source.buffer(.001))
+        candidates=list(registration['borrowed_lane_ids'])+list(registration.get('additional_same_direction_lane_ids',[]))
+        selected=[]
+        while not remaining.is_empty and remaining.area>1e-8 and candidates:
+            identity=max(candidates,key=lambda key:remaining.intersection(_polygon(lanes[key]).buffer(.001)).area)
+            covered=remaining.intersection(_polygon(lanes[identity]).buffer(.001))
+            if covered.area<=1e-10:break
+            selected.append(identity);candidates.remove(identity)
+            remaining=remaining.difference(_polygon(lanes[identity]).buffer(.001))
+        result['borrowed_lane_ids']=[key for key in registration['borrowed_lane_ids'] if key in selected]
+        result['additional_same_direction_lane_ids']=[key for key in registration.get('additional_same_direction_lane_ids',[]) if key in selected]
+        corridor,borrow=native_borrowing_corridor(lanes,scene.drivable,result)
+        return result,corridor,borrow
+
+    def _observation(self, scene, proposal):
+        route = np.asarray(proposal['source_route_points'], float)
+        hazard_chart=self._hazard_reference(scene,proposal)
+        hazard_reference=hazard_chart[0] if hazard_chart is not None else None
+        if hazard_reference is not None:route=hazard_reference
+        ego_s = project_polyline(scene.ego.position, route)[0]
+        allowed_lanes = set(proposal['source_lane_ids']+proposal['borrowed_lane_ids']+
+            proposal.get('additional_same_direction_lane_ids',[])+proposal.get('candidate_borrowed_lane_ids',[])+
+            proposal.get('candidate_same_direction_lane_ids',[]))
+        # Native incoming chains identify oncoming actors before they enter
+        # the borrowing strip. Only currently supplied tracks are inspected.
+        lane_map = {lane.id: lane for lane in scene.lanes}
+        for _ in range(8):
+            incoming = {lane.id for lane in scene.lanes if any(key in allowed_lanes and key in lane_map
+                and np.linalg.norm(lane.center[-1]-lane_map[key].center[0])<=2. for key in lane.successors)}
+            if incoming <= allowed_lanes:
+                break
+            allowed_lanes.update(incoming)
+        hazard_ids=[]
+        hazard_lanes=set(proposal['source_lane_ids']+proposal['borrowed_lane_ids']+
+            proposal.get('additional_same_direction_lane_ids',[]))
+        if hazard_chart is not None:hazard_lanes.update(hazard_chart[1])
+        shapes=[_polygon(lane_map[key]) for key in allowed_lanes if key in lane_map]
+        bands=[LineString(lane_map[key].center).buffer(lane_map[key].width/2,cap_style=2)
+            for key in allowed_lanes if key in lane_map]
+        region=unary_union(shapes).intersection(unary_union(bands))
+        chart_line=LineString(route)
+        for actor in scene.actors:
+            if not actor.visible or actor.kind not in ('vehicle','bicycle','pedestrian','static_obstacle'):
+                continue
+            s, _, heading = project_polyline(actor.position, route)
+            foot=sample_polyline(route,s)
+            longitudinal=float((actor.position-foot)@np.array([math.cos(heading),math.sin(heading)]))
+            effective=s+longitudinal
+            if (abs(longitudinal)<=12.+1e-7
+                    and -self.p['rear_m']-1e-7<=effective-ego_s<=self.p['hazard_front_m']+1e-7
+                    and Point(actor.position).distance(chart_line)<=12.
+                    and actor_shape(actor).intersects(region)):
+                hazard_ids.append(actor.id)
+                if actor.lane_id in allowed_lanes:
+                    hazard_lanes.add(actor.lane_id)
+        result=dict(schema='interplan-borrowing-observation-1', frame_id=scene.frame_id, time=float(scene.time),
+            hazard_actor_ids=hazard_ids, hazard_lane_ids=sorted(hazard_lanes),
+            source_route_points=proposal['source_route_points'], source_lane_ids=proposal['source_lane_ids'],
+            borrowed_lane_ids=proposal.get('candidate_borrowed_lane_ids',proposal['borrowed_lane_ids']),
+            additional_same_direction_lane_ids=proposal.get('candidate_same_direction_lane_ids',proposal.get('additional_same_direction_lane_ids',[])),
+            max_front_m=float(self.p['hazard_front_m']),
+            max_rear_m=float(self.p['rear_m']))
+        if hazard_reference is not None:
+            result['hazard_reference_points']=hazard_reference.tolist()
+        return result
+
+    def _hazard_reference(self,scene,proposal):
+        """A coordinate chart following actual opposing native incoming edges.
+
+        Reversing samples defines ego-forward coordinates only. Native lanes
+        and all actors retain their physical direction and velocities.
+        """
+        lanes={lane.id:lane for lane in scene.lanes}
+        borrowed=[lanes[key] for key in proposal['borrowed_lane_ids'] if key in lanes]
+        if not borrowed:
+            return None
+        root=min(borrowed,key=lambda lane:Point(scene.ego.position).distance(LineString(lane.center)))
+        path=clean_polyline(np.asarray(root.center,float)[::-1].copy())
+        visited={root.id};current=root
+        for _ in range(12):
+            es=float(project_polyline(scene.ego.position,path)[0])
+            if polyline_lengths(path)[-1]-es>=self.p['hazard_front_m']+5.:
+                break
+            options=[lane for lane in scene.lanes if current.id in lane.successors and lane.id not in visited
+                and np.linalg.norm(np.asarray(lane.center)[-1]-np.asarray(current.center)[0])<=2.]
+            if not options:break
+            tangent=path[-1]-path[-2];heading=math.atan2(tangent[1],tangent[0])
+            def score(lane):
+                tangent=np.asarray(lane.center)[-2]-np.asarray(lane.center)[-1]
+                return abs(float(wrap_angle(math.atan2(tangent[1],tangent[0])-heading))),lane.id
+            current=min(options,key=score);visited.add(current.id)
+            path=clean_polyline(np.vstack((path,np.asarray(current.center,float)[::-1])))
+        return path,sorted(visited)
+
+    def prepare(self, scene):
+        if not self.enabled or scene.scenario != 'interplan':
+            return None
+        observed=scene.diagnostics.get('interplan_borrowing_observed_state')
+        same_source=(isinstance(observed,dict) and observed.get('frame_id')==scene.frame_id
+            and isinstance(observed.get('time'),(int,float)) and not isinstance(observed.get('time'),bool)
+            and math.isfinite(float(observed['time']))
+            and math.isclose(float(observed['time']),float(scene.time),rel_tol=0.,abs_tol=1e-8)
+            and isinstance(observed.get('state'),dict))
+        if not same_source:
+            raw=scene.diagnostics.get('interplan_borrowing',{})
+            observed=dict(frame_id=scene.frame_id,time=float(scene.time),state=deepcopy(raw) if isinstance(raw,dict) else {})
+            scene.diagnostics['interplan_borrowing_observed_state']=observed
+        # Main/reference planners share this source-bound physical observation.
+        # Numerical selection may overwrite the mutable candidate diagnostics,
+        # but it cannot become evidence of an already selected/executed plan.
+        native=deepcopy(observed['state'])
+        current_id=(self.state or {}).get('registration',{}).get('maneuver_id')
+        native_id=native.get('registration',{}).get('maneuver_id') if isinstance(native,dict) else None
+        if current_id is not None and native_id==current_id:
+            if native.get('observed_return_complete') is True:
+                self.state=self.pending=None
+                self._prepared_key=self._prepared=self._selected_key=self._selected=None
+                self._revision+=1
+                return None
+            if native.get('committed') is True:
+                previous=self.state.get('motion_witness')
+                witness=native.get('motion_witness')
+                if previous!=witness:
+                    if witness is None:self.state.pop('motion_witness',None)
+                    else:self.state['motion_witness']=deepcopy(witness)
+                    self._prepared_key=self._prepared=self._selected_key=self._selected=None
+                if 'minimum_traversal_speed_mps' in native:
+                    floor=native['minimum_traversal_speed_mps']
+                    if (isinstance(floor,(bool,np.bool_)) or not isinstance(floor,(int,float))
+                            or not math.isfinite(floor) or floor<0.):
+                        raise ValueError('Observed selected traversal speed floor is invalid')
+                    if self.state.get('minimum_traversal_speed_mps')!=float(floor):
+                        self.state['minimum_traversal_speed_mps']=float(floor)
+                        self._prepared_key=self._prepared=self._selected_key=self._selected=None
+        key = (scene.frame_id, float(scene.time), tuple(np.asarray(scene.ego.position, float)))
+        if key == self._prepared_key:
+            return deepcopy(self._prepared)
+        self.last_diagnostics = dict(enabled=True, available=False, rejection=None)
+        if self.state is None:
+            if native.get('active') and native.get('registration') and native.get('traversal_points'):
+                self.state = deepcopy(native)
+                reg=self.state['registration']
+                for name in ('source_route_points','source_lane_ids','source_anchor_lane_id','borrowed_lane_ids',
+                             'entry_s','pass_s','return_s','max_duration_s','maneuver_id'):
+                    self.state.setdefault(name,deepcopy(reg[name]))
+                self.state.setdefault('kind','temporary_oncoming_borrow' if reg['borrowed_lane_ids'] else 'inlane_nudge')
+                self.state.setdefault('speed_cap_mps',float(reg.get('speed_cap_mps',self.p['maximum_speed_mps'])))
+                self.state.setdefault('out_end_s',float(reg.get('out_end_s',(reg['entry_s']+reg['pass_s'])/2)))
+                self.state.setdefault('obstacle_ids',list(reg.get('obstacle_ids',[])))
+                self.state.setdefault('available',True)
+                self.state['committed'] = True
+        if self.state is not None:
+            proposal = deepcopy(self.state)
+            proposal['already_committed'] = True
+            proposal['observation'] = self._observation(scene, proposal)
+            proposal['hazard_actor_ids'] = proposal['observation']['hazard_actor_ids']
+            self._prepared_key, self._prepared = key, proposal
+            return deepcopy(proposal)
+        source = self._source(scene)
+        if source is None:
+            self.last_diagnostics['rejection'] = 'public_source_geometry_unavailable'
+            return None
+        lanes, anchor, source_ids, own = source
+        route = clean_polyline(scene.route).copy()
+        ego_s = float(project_polyline(scene.ego.position, route, heading=scene.ego.heading)[0])
+        obstacles = self._obstacles(scene, route, ego_s)
+        if not obstacles:
+            return None
+        geometry_signature=hashlib.sha256()
+        for values in (scene.ego.position,scene.ego.velocity,scene.ego.acceleration,route):
+            geometry_signature.update(np.asarray(values,dtype=float).tobytes())
+        geometry_signature.update(str((scene.ego.heading,scene.ego.length,scene.ego.width,
+            scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m,scene.rules.get('stop_s'),
+            scene.rules.get('speed_limit'),scene.rules.get('desired_speed'),self.config.get('mpc',{}))).encode())
+        geometry_signature.update(scene.drivable.wkb)
+        for lane in sorted(scene.lanes,key=lambda item:item.id):
+            geometry_signature.update(str((lane.id,lane.left,lane.right,lane.successors,lane.width,lane.speed_limit)).encode())
+            geometry_signature.update(np.asarray(lane.center,dtype=float).tobytes())
+            geometry_signature.update(np.asarray(lane.polygon,dtype=float).tobytes())
+            for boundary in lane.boundaries:
+                geometry_signature.update(str((boundary.get('id'),boundary.get('kind'),boundary.get('crossable'))).encode())
+                geometry_signature.update(np.asarray(boundary.get('points',[]),dtype=float).tobytes())
+        for row in obstacles:
+            actor=row['actor']
+            geometry_signature.update(str((actor.id,actor.position.tolist(),actor.heading,actor.length,actor.width)).encode())
+        signature=geometry_signature.hexdigest()
+        if signature==self._geometry_key and self._geometry_proposal is None:
+            self.last_diagnostics.update(rejection='no_full_body_native_out_pass_return_path',geometry_cache_hit=True)
+            self._prepared_key,self._prepared=key,None
+            return None
+        if signature==self._geometry_key and self._geometry_proposal is not None:
+            proposal=deepcopy(self._geometry_proposal)
+            # A static proposal is not an executed registration. The first
+            # actually admitted plan must still be bound to this new frame.
+            proposal['registration'].update(source_frame_id=scene.frame_id,source_time=float(scene.time))
+            identity='borrow_'+hashlib.sha256((signature+scene.frame_id).encode()).hexdigest()[:20]
+            proposal['maneuver_id']=identity;proposal['registration']['maneuver_id']=identity
+            proposal['observation']=self._observation(scene,proposal)
+            proposal['hazard_actor_ids']=proposal['observation']['hazard_actor_ids']
+            proposal['geometry_cache_hit']=True
+            self._prepared_key,self._prepared=key,proposal
+            self.last_diagnostics=deepcopy(proposal)
+            return deepcopy(proposal)
+        first = obstacles[0]
+        # Do not bypass an ordinary stopped queue while its controlling public
+        # red/yield stop request lies ahead of it. No parked/behavior label used.
+        stop_s = scene.rules.get('stop_s')
+        if stop_s is not None and float(stop_s) >= first['s']-first['along']:
+            self.last_diagnostics['rejection'] = 'controlled_stop_or_queue_has_priority'
+            return None
+        group = [first]
+        for row in obstacles[1:]:
+            previous_end = max(item['s']+item['along'] for item in group)
+            if row['s']-row['along']-previous_end <= scene.ego.length+2*self.p['return_blend_m']:
+                group.append(row)
+        before = min(row['s']-row['along'] for row in group)-scene.ego.length/2-self.p['body_clearance_m']
+        pass_s = max(row['s']+row['along'] for row in group)+scene.ego.length/2+self.p['body_clearance_m']
+        available = before-ego_s
+        if available < 4.:
+            self.last_diagnostics['rejection'] = 'insufficient_initial_outgoing_distance'
+            return None
+        return_s = pass_s+float(self.p['return_blend_m'])
+        if return_s+scene.ego.length/2 > polyline_lengths(route)[-1]:
+            self.last_diagnostics['rejection'] = 'public_route_has_no_return_space'
+            return None
+        opposing = self._opposing(scene, route, ego_s, own, return_s)
+        same_direction=self._same_direction(scene,lanes,anchor)
+        from .borrowing_contract import native_borrowing_corridor
+        offsets = sorted(np.r_[np.arange(-.5, -self.p['maximum_offset_m']-.01, -.25),
+                                np.arange(.5, self.p['maximum_offset_m']+.01, .25)], key=abs)
+        for mode in ('inlane_nudge','same_direction_bypass','temporary_oncoming_borrow'):
+            borrowing=mode=='temporary_oncoming_borrow'
+            if (borrowing and not opposing) or (mode=='same_direction_bypass' and not same_direction):
+                continue
+            registration = dict(schema=SCHEMA, maneuver_id='', source_frame_id=scene.frame_id,
+                source_time=float(scene.time), source_route_points=route.tolist(), source_lane_ids=source_ids,
+                source_anchor_lane_id=anchor, borrowed_lane_ids=opposing if borrowing else [],
+                additional_same_direction_lane_ids=same_direction if mode=='same_direction_bypass' else [],
+                entry_s=ego_s, pass_s=float(pass_s), return_s=float(return_s),
+                max_duration_s=float(self.p['maximum_duration_s']), phase='prepare',
+                body_margin_m=float(scene.ego.length/2+.5), max_lateral_m=10.)
+            try:
+                corridor, borrow = native_borrowing_corridor(lanes, scene.drivable, registration)
+            except ValueError:
+                if not borrowing:
+                    continue
+                valid=[]
+                for identity in opposing:
+                    try:
+                        native_borrowing_corridor(lanes,scene.drivable,dict(registration,borrowed_lane_ids=[identity]))
+                    except ValueError:
+                        continue
+                    valid.append(identity)
+                if not valid:
+                    continue
+                registration['borrowed_lane_ids']=valid
+                corridor,borrow=native_borrowing_corridor(lanes,scene.drivable,registration)
+            for offset in offsets:
+                out_end = ego_s+min(available, 30.)
+                try:
+                    path = self._path(scene, route, out_end, pass_s, return_s, float(offset))
+                    cap = self._speed_cap(scene, path)
+                except (ValueError, FloatingPointError):
+                    continue
+                if cap is None or not self._geometry_ok(scene, path, corridor, group):
+                    continue
+                # In-lane always wins. A borrowing path must actually occupy
+                # the named opposite lane, not merely a broader map union.
+                if mode!='inlane_nudge' and not any(not own.covers(Point(point)) for point in path):
+                    continue
+                try:
+                    narrowed,chosen_corridor,chosen_borrow=self._narrow_registration(scene,registration,path,float(offset))
+                    if not self._geometry_ok(scene,path,chosen_corridor,group):continue
+                except ValueError:continue
+                identity = hashlib.sha256(json.dumps(dict(frame=scene.frame_id, anchor=anchor,
+                    ids=[row['actor'].id for row in group], offset=float(offset)), sort_keys=True).encode()).hexdigest()[:20]
+                registration=narrowed
+                registration['maneuver_id'] = 'borrow_'+identity
+                registration.update(out_end_s=float(out_end),speed_cap_mps=float(cap),
+                    obstacle_ids=[row['actor'].id for row in group])
+                proposal = dict(schema=SCHEMA, available=True, active=False, gap_accepted=False,
+                    already_committed=False, request_phase='proposal', registration=registration,
+                    **{key: registration[key] for key in ('source_route_points','source_lane_ids',
+                        'source_anchor_lane_id','borrowed_lane_ids','additional_same_direction_lane_ids',
+                        'entry_s','pass_s','return_s','max_duration_s')},
+                    maneuver_id=registration['maneuver_id'], kind=mode,
+                    phase='prepare', side='left' if offset > 0. else 'right', offset_m=float(offset),
+                    out_end_s=float(out_end), obstacle_ids=[row['actor'].id for row in group],
+                    candidate_borrowed_lane_ids=list(opposing) if borrowing else [],
+                    candidate_same_direction_lane_ids=list(same_direction) if mode=='same_direction_bypass' else [],
+                    corridor_wkt=chosen_corridor.wkt, borrow_corridor_wkt=chosen_borrow.wkt,
+                    traversal_points=path.tolist(), world_path=path.tolist(), speed_cap_mps=float(cap),
+                    nominal_speed_cap_mps=float(cap),minimum_traversal_speed_mps=float(self.p['traversal_speed_fraction']*cap),
+                    traversal_acceleration_mps2=float(self.p['progress_acceleration']),
+                    traversal_jerk_mps3=float(self.p['progress_jerk']),
+                    settings=deepcopy(self.p), rejection=None)
+                proposal['observation'] = self._observation(scene, proposal)
+                proposal['hazard_actor_ids'] = proposal['observation']['hazard_actor_ids']
+                self.last_diagnostics = deepcopy(proposal)
+                self._prepared_key, self._prepared = key, proposal
+                self._geometry_key,self._geometry_proposal=signature,deepcopy(proposal)
+                self._revision += 1
+                return deepcopy(proposal)
+        self.last_diagnostics['rejection'] = 'no_full_body_native_out_pass_return_path'
+        self._prepared_key, self._prepared = key, None
+        self._geometry_key,self._geometry_proposal=signature,None
+        return None
+
+    def _timed_ego(self, scene, proposal, *, slow=False):
+        from .borrowing_timing import maneuver_timing
+        path=np.asarray(proposal['traversal_points'],float)
+        arc=polyline_lengths(path)
+        anchor=float(project_polyline(scene.ego.position,path,heading=scene.ego.heading)[0])
+        route=np.asarray(proposal['source_route_points'],float)
+        finish=np.asarray(proposal.get('gap_review_end_world',sample_polyline(route,proposal['return_s'])),float)
+        end=min(float(arc[-1]),float(project_polyline(finish,path)[0])+(0. if proposal.get('early_return') else scene.ego.length/2))
+        mpc=self.config.get('mpc',{});dt=float(mpc.get('step_s',.1))
+        remaining=float(proposal.get('remaining_duration_s',self.p['maximum_duration_s']))
+        steps=max(1,int(math.ceil(remaining/dt)))
+        profile=maneuver_timing(float(np.linalg.norm(scene.ego.velocity)),
+            float(scene.diagnostics.get('previous_control',[0.,0.])[0]),
+            float(proposal['speed_cap_mps']),float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
+            dt,float(mpc.get('acceleration_max_mps2',3.)),-float(mpc.get('acceleration_min_mps2',-6.)),
+            float(mpc.get('jerk_abs_max_mps3',8.)),steps=steps,
+            progress_acceleration=float(proposal.get('traversal_acceleration_mps2',1.5)),
+            progress_jerk=float(proposal.get('traversal_jerk_mps3',3.5)))
+        if not profile['feasible']:return None
+        lower=np.asarray(profile['lower_s'],float)
+        reached=np.flatnonzero(lower>=max(0.,end-anchor)-1e-7)
+        if not len(reached) or float(reached[0])*dt>remaining+1e-7:return None
+        final=int(reached[0]);stride=max(1,int(round(float(self.p['prediction_step_s'])/dt)))
+        indices=sorted(set([*range(0,final+1,stride),final]))
+        times=np.asarray(indices,float)*dt
+        offsets=np.asarray(profile['lower_s' if slow else 'upper_s'],float)[indices]
+        stations=np.minimum(arc[-1],anchor+offsets)
+        points=sample_polyline(path,stations)
+        body_heading,_,_=self._body_geometry(scene,path)
+        yaw=np.interp(stations,arc,np.unwrap(body_heading))
+        return times,points,yaw,stations
+
+    def _gap(self, scene, predictions, proposal):
+        ego = self._timed_ego(scene, proposal,slow=True)
+        fast = self._timed_ego(scene, proposal)
+        if ego is None or fast is None:
+            return False, dict(reason='full_return_exceeds_bounded_traversal_time')
+        times, positions, headings, slow_s = ego
+        margin = float(self.p['time_margin_s'])
+        extended = np.r_[times, times[-1]+margin]
+        positions = np.vstack((positions, positions[-1]))
+        headings = np.r_[headings, headings[-1]]
+        own = [Polygon(rectangle_corners(point, heading, scene.ego.length, scene.ego.width))
+               for point, heading in zip(positions, headings)]
+        # Review the whole timing interval between the admitted slow schedule
+        # and the faster cap schedule, along the curved path rather than its
+        # convex chord (which could cut through a static obstacle).
+        path=np.asarray(proposal['traversal_points'],float);path_arc=polyline_lengths(path)
+        body_yaw,_,_=self._body_geometry(scene,path)
+        lower_s=np.r_[slow_s,slow_s[-1]]
+        faster_s=np.interp(extended,fast[0],fast[3])
+        for index,(low,high) in enumerate(zip(lower_s,faster_s)):
+            stations=np.linspace(min(low,high),max(low,high),max(2,int(abs(high-low)/.5)+2))
+            swept_points=sample_polyline(path,stations)
+            swept_yaw=np.interp(stations,path_arc,np.unwrap(body_yaw))
+            own[index]=unary_union([Polygon(rectangle_corners(point,heading,scene.ego.length,scene.ego.width))
+                for point,heading in zip(swept_points,swept_yaw)])
+        conflicts = []
+        minima = math.inf
+        actors = {actor.id: actor for actor in scene.actors if actor.visible}
+        actors.update({key:actor for key,actor in predictions.actors.items() if actor.visible})
+        candidate_ids=sorted(set(proposal['hazard_actor_ids'])|set(predictions.actors))
+        checked_ids=[]
+        for identity in candidate_ids:
+            actor = actors.get(identity)
+            if actor is None:
+                continue
+            checked_ids.append(identity)
+            if identity in predictions.trajectories:
+                rows = np.asarray(predictions.trajectories[identity], float)
+                sample_times = np.asarray(predictions.times[:len(rows)], float)
+                predicted = np.column_stack([np.interp(extended, sample_times, rows[:,axis]) for axis in (0,1)])
+                yaw = np.interp(extended, sample_times, np.unwrap(rows[:,2]))
+                beyond = extended > sample_times[-1]
+                # Causal constant-velocity extension. The growing uncertainty
+                # interval below includes the configured acceleration bound.
+                predicted[beyond] = rows[-1,:2]+(extended[beyond]-sample_times[-1])[:,None]*actor.velocity
+                yaw[beyond] = rows[-1,2]
+                uncertain_time = np.maximum(extended-sample_times[-1], 0.)
+            else:
+                predicted = actor.position+extended[:,None]*actor.velocity
+                yaw = np.full(len(extended), actor.heading)
+                uncertain_time = extended
+            native_path=self._native_actor_path(scene,actor,proposal)
+            native_stations=None
+            if native_path is not None:
+                native_s=float(project_polyline(actor.position,native_path,heading=actor.heading)[0])
+                native_stations=native_s+extended*np.linalg.norm(actor.velocity)
+                use_native=(extended>float(predictions.times[-1]))
+                predicted[use_native]=sample_polyline(native_path,native_stations[use_native])
+                yaw[use_native]=project_polyline(predicted[use_native],native_path)[2] if np.any(use_native) else yaw[use_native]
+            # A static road obstacle cannot acquire vehicle acceleration just
+            # because it was outside the initial blocker cluster. Keep its
+            # native physical footprint fixed throughout this causal review.
+            stationary = actor.kind == 'static_obstacle' or (
+                identity in proposal['obstacle_ids'] and self._stationary(actor))
+            uncertainty = np.zeros(len(extended)) if stationary else .5*self.p['oncoming_acceleration_bound_mps2']*uncertain_time**2
+            direction = np.asarray(actor.velocity, float).copy()
+            norm = np.linalg.norm(direction)
+            if norm < .1:
+                direction = np.array([math.cos(actor.heading), math.sin(actor.heading)])
+            else:
+                direction /= norm
+            for index, (point, angle) in enumerate(zip(predicted, yaw)):
+                body = actor_shape(actor, point, angle)
+                if uncertainty[index] > 0.:
+                    # Swept longitudinal uncertainty, not a radial inflated
+                    # object or a fabricated known future trajectory.
+                    if native_path is not None and extended[index]>float(predictions.times[-1]):
+                        low=max(0.,float(native_stations[index]-uncertainty[index]))
+                        high=float(native_stations[index]+uncertainty[index])
+                        stations=np.linspace(low,high,max(2,int((high-low)/1.)+2))
+                        points=sample_polyline(native_path,stations)
+                        angles=project_polyline(points,native_path)[2]
+                        body=unary_union([actor_shape(actor,p,h) for p,h in zip(points,angles)])
+                    else:
+                        lo = actor_shape(actor, point-direction*uncertainty[index], angle)
+                        hi = actor_shape(actor, point+direction*uncertainty[index], angle)
+                        body = unary_union((lo, body, hi)).convex_hull
+                gap = float(own[index].distance(body))
+                minima = min(minima, gap)
+                if gap < self.p['body_clearance_m']:
+                    conflicts.append(dict(actor_id=identity, time_s=float(extended[index]), clearance_m=gap))
+                    break
+            # One witnessed conflict already rejects this candidate. Continue
+            # with another geometric candidate rather than redundantly
+            # enumerating further witnesses; admission still reviews all IDs.
+            if conflicts:
+                break
+        diagnostic = dict(accepted=not conflicts, clearance_min_m=None if not math.isfinite(minima) else minima,
+            conflicts=conflicts,actor_ids=checked_ids,candidate_actor_ids=candidate_ids,
+            review_complete=not conflicts,early_exit=bool(conflicts),
+            traversal_time_s=float(times[-1]), reviewed_horizon_s=float(extended[-1]),
+            prediction_horizon_s=float(predictions.times[-1]), extension='causal_prediction_then_native_inflow_chain_or_crossing_CV_with_bounded_longitudinal_acceleration',
+            acceleration_bound_mps2=float(self.p['oncoming_acceleration_bound_mps2']),
+            ego_schedule='full_path_footprint_union_between_causal_slow_floor_and_fast_cap',
+            minimum_traversal_speed_mps=float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
+            observed_actor_radius_m=scene.diagnostics.get('observed_actor_radius_m'),
+            unknown_arrival_gate=bool(self.p['unknown_arrival_gate']),
+            limitation='current official radius-filtered tracks; unseen arrivals and changing intentions are not a continuous-time safety proof')
+        if self.p['unknown_arrival_gate'] and proposal['borrowed_lane_ids'] and not proposal.get('already_committed'):
+            radius=scene.diagnostics.get('observed_actor_radius_m')
+            native={lane.id:lane for lane in scene.lanes}
+            bound=max(float(native[key].speed_limit) for key in proposal['borrowed_lane_ids'])
+            if radius is None or not math.isfinite(float(radius)):
+                diagnostic.update(accepted=False,reason='unknown_observation_coverage_for_optional_arrival_gate')
+                return False,diagnostic
+            distance=max(0.,float(radius)-float(np.max(np.linalg.norm(positions-scene.ego.position,axis=1))))
+            earliest=distance/max(bound,.1)
+            diagnostic['optional_unknown_arrival_assumed_time_s']=earliest
+            diagnostic['optional_unknown_arrival_speed_bound_mps']=bound
+            if extended[-1]>=earliest:
+                diagnostic.update(accepted=False,reason='optional_unknown_arrival_gate_cannot_cover_full_return')
+                return False,diagnostic
+        return not conflicts, diagnostic
+
+    def _native_actor_path(self,scene,actor,proposal):
+        """Conservative possible native continuation, never the hidden agent route."""
+        if actor.kind not in ('vehicle','bicycle') or np.linalg.norm(actor.velocity)<.3:
+            return None
+        lanes={lane.id:lane for lane in scene.lanes}
+        current=lanes.get(actor.lane_id)
+        if current is None:return None
+        _,_,heading=project_polyline(actor.position,current.center,heading=actor.heading)
+        velocity_heading=math.atan2(actor.velocity[1],actor.velocity[0])
+        if math.cos(float(velocity_heading-heading))<.5:return None
+        target=set(proposal['source_lane_ids']+proposal['borrowed_lane_ids']+
+            proposal.get('additional_same_direction_lane_ids',[]))
+        reaches=set(target)
+        for _ in range(12):
+            previous=len(reaches)
+            reaches.update(lane.id for lane in scene.lanes if any(key in reaches for key in lane.successors))
+            if len(reaches)==previous:break
+        path=clean_polyline(current.center).copy();seen={current.id}
+        distance=float(np.linalg.norm(actor.velocity))*float(self.p['maximum_duration_s'])+120.
+        for _ in range(20):
+            s=project_polyline(actor.position,path)[0]
+            if polyline_lengths(path)[-1]-s>=distance:break
+            options=[lanes[key] for key in current.successors if key in lanes and key not in seen
+                and np.linalg.norm(current.center[-1]-lanes[key].center[0])<=2.]
+            if not options:break
+            end=current.center[-1]-current.center[-2]
+            def priority(lane):
+                tangent=lane.center[1]-lane.center[0]
+                return (lane.id not in reaches,
+                    abs(float(wrap_angle(math.atan2(tangent[1],tangent[0])-math.atan2(end[1],end[0])))),lane.id)
+            current=min(options,key=priority);seen.add(current.id)
+            path=clean_polyline(np.vstack((path,current.center)))
+        return path
+
+    def _early_return(self,scene,predictions,proposal):
+        """Try a native-contained escape before falling back to braking."""
+        from .borrowing_contract import native_borrowing_corridor
+        route=np.asarray(proposal['source_route_points'],float)
+        es,d,heading=project_polyline(scene.ego.position,route,previous_s=proposal['entry_s'],window=120.)
+        if abs(d)<.3:
+            return None
+        lane_map={lane.id:lane for lane in scene.lanes}
+        corridor,_=native_borrowing_corridor(lane_map,scene.drivable,proposal['registration'])
+        obstacles=self._obstacles(scene,route,float(es))
+        closest=min((row['s']-row['along'] for row in obstacles),default=math.inf)
+        passed=float(es)>proposal['pass_s']
+        latest=proposal['return_s'] if passed else min(proposal['out_end_s'],closest-scene.ego.length/2-self.p['body_clearance_m'])
+        try:start=initial_lateral_state(scene,route,float(es),float(d),float(heading))
+        except ValueError:return None
+        for length in (5.,7.,9.,12.,15.):
+            finish=float(es)+length
+            if finish>latest+1e-7:continue
+            tail=min(polyline_lengths(route)[-1],proposal['return_s']+25.) if passed else finish
+            ss=spatial_samples(max(0.,float(es)-8.),tail,.35,anchors=(float(es),finish))
+            dd=quintic_offsets(ss-float(es),length,start,(0.,0.,0.));dd[ss>finish]=0.
+            # quintic_offsets clamps negative distances to the initial d.
+            # Preserve the measured tangent/curvature behind the actual source
+            # so numerical course differences do not invent a steering jump at
+            # the splice. The entire future return quintic is unchanged.
+            before=ss<float(es);past=ss[before]-float(es)
+            dd[before]=start[0]+start[1]*past+.5*start[2]*past**2
+            path=clean_polyline(_offset_world(route,ss,dd))
+            cap=self._speed_cap(scene,path)
+            if cap is None or not self._geometry_ok(scene,path,corridor,obstacles):continue
+            trial=deepcopy(proposal)
+            trial.update(early_return=True,phase='return',traversal_points=path.tolist(),world_path=path.tolist(),
+                speed_cap_mps=min(cap,float(self.p['maximum_speed_mps'])),
+                nominal_speed_cap_mps=min(cap,float(self.p['maximum_speed_mps'])),
+                gap_review_end_world=sample_polyline(route,finish).tolist(),early_return_end_s=finish,
+                aborted_before_obstacle=not passed)
+            if proposal.get('remaining_duration_s',self.p['maximum_duration_s'])<5.:
+                # This never renews the registration or expands its geometry:
+                # it is a bounded recovery lookahead for an already occupied
+                # opposite lane after the original maneuver deadline was lost.
+                trial.update(recovery_only=True,remaining_duration_s=5.)
+            trial['minimum_traversal_speed_mps']=self._traversal_floor(proposal,trial['speed_cap_mps'])
+            if not passed:
+                trial['stop_world']=sample_polyline(route,min(finish+scene.ego.length/2,closest-self.p['body_clearance_m'])).tolist()
+                trial['stop_reference']='world_xy_m;project_into_current_public_route_before_use'
+            accepted,gap=self._gap(scene,predictions,trial)
+            if accepted:
+                trial.update(gap_accepted=True,gap=gap,rejection=None,active=True,already_committed=True,
+                    request_phase='accepted',escape_policy='earliest_full_body_native_return',
+                    reference_reanchored=True,reference_anchor_frame_id=scene.frame_id,reference_anchor_time=float(scene.time))
+                if proposal.get('reference_gap_rejection') is not None:
+                    trial['reference_policy']='early_return_after_current_reference_gap_rejection'
+                trial['registration']['phase']='return'
+                return trial
+        return None
+
+    def _boundary_reference_options(self,route,es,start,proposal,finish,tail,*,modelled_added_hold=False):
+        """Pure C2 continuation; endpoint boundaries are not observations."""
+        d=float(start[0])
+        returning=bool(proposal.get('early_return')) or float(es)>=float(proposal['pass_s'])
+        options=[]
+        if not returning and not modelled_added_hold and float(es)<float(proposal['out_end_s'])-1e-5:
+            try:
+                options.append((self._path_from_boundary(route,float(es),start,proposal['out_end_s'],
+                    proposal['pass_s'],finish,proposal['offset_m']),proposal['offset_m'],0.))
+            except (ValueError,FloatingPointError):pass
+            # A long quintic can keep the observed outward curvature too long
+            # even though the actual steering can release it locally. These
+            # bounded C2 prefixes preserve the measured boundary and reconnect
+            # to exactly the original out/pass/return stations and offset.
+            for length in (1.,2.,3.,5.):
+                join=float(es)+length
+                if join>=float(proposal['out_end_s'])-1e-5:continue
+                end=(float(d)+.5*start[1]*length,0.,0.)
+                ss=spatial_samples(max(0.,float(es)-10.),tail,.35,
+                    anchors=(float(es),join,proposal['out_end_s'],proposal['pass_s'],finish))
+                dd=np.zeros(len(ss));before=ss<float(es);past=ss[before]-float(es)
+                dd[before]=start[0]+start[1]*past+.5*start[2]*past**2
+                prefix=(ss>=es)&(ss<=join)
+                dd[prefix]=quintic_offsets(ss[prefix]-float(es),length,start,end)
+                outgoing=(ss>join)&(ss<=proposal['out_end_s'])
+                dd[outgoing]=quintic_offsets(ss[outgoing]-join,proposal['out_end_s']-join,
+                    end,(proposal['offset_m'],0.,0.))
+                dd[(ss>proposal['out_end_s'])&(ss<proposal['pass_s'])]=proposal['offset_m']
+                returning_mask=(ss>=proposal['pass_s'])&(ss<=finish)
+                dd[returning_mask]=quintic_offsets(ss[returning_mask]-proposal['pass_s'],
+                    finish-proposal['pass_s'],(proposal['offset_m'],0.,0.),(0.,0.,0.))
+                options.append((clean_polyline(_offset_world(route,ss,dd)),proposal['offset_m'],length))
+        else:
+            remaining_pass=max(0.,float(proposal['pass_s'])-float(es))
+            blends=([None] if returning else list(dict.fromkeys(
+                min(remaining_pass,value) for value in (3.,5.,remaining_pass) if min(remaining_pass,value)>1e-5)))
+            for blend in blends:
+                hold_end=float(es) if blend is None else float(es)+blend
+                ss=spatial_samples(max(0.,float(es)-8.),tail,.35,
+                    anchors=(float(es),hold_end,proposal['pass_s'],finish))
+                dd=np.zeros(len(ss));before=ss<float(es);past=ss[before]-float(es)
+                dd[before]=start[0]+start[1]*past+.5*start[2]*past**2
+                if returning:
+                    future=(ss>=es)&(ss<=finish)
+                    dd[future]=quintic_offsets(ss[future]-float(es),finish-float(es),start,(0.,0.,0.))
+                else:
+                    joining=(ss>=es)&(ss<=hold_end)
+                    dd[joining]=quintic_offsets(ss[joining]-float(es),hold_end-float(es),start,(float(d),0.,0.))
+                    dd[(ss>hold_end)&(ss<proposal['pass_s'])]=float(d)
+                    returning_mask=(ss>=proposal['pass_s'])&(ss<=finish)
+                    dd[returning_mask]=quintic_offsets(ss[returning_mask]-proposal['pass_s'],
+                        finish-proposal['pass_s'],(float(d),0.,0.),(0.,0.,0.))
+                options.append((clean_polyline(_offset_world(route,ss,dd)),float(d),0.))
+        return options
+
+    def _motion_reference_options(self,scene,proposal,route,domains):
+        """Use only short causal support; the frozen maneuver remains intent."""
+        from .borrowing_motion import selected_motion_prefix
+        from .realtime_solver import bicycle_geometry
+        full=selected_motion_prefix(scene,proposal.get('motion_witness'),self.config)
+        if full is None:return []
+        dt=float(self.config.get('mpc',{}).get('step_s',.1))
+        substeps=int(self.config.get('mpc',{}).get('physics_substeps',5))
+        wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
+        options=[];seen=set()
+        for bound in (.3,.5,1.):
+            count=min(len(full['used_controls']),int(math.floor(bound/dt+1e-9)))
+            if count<1 or count in seen:continue
+            seen.add(count)
+            controls=np.asarray(full['used_controls'])[:count]
+            states=np.asarray(full['states_world'])[:count+1]
+            terminal=states[-1];delta=float(controls[-1,1])
+            beta=math.atan(rear/wheelbase*math.tan(delta))
+            velocity=terminal[3]*np.array([math.cos(terminal[2]+beta),math.sin(terminal[2]+beta)])
+            if count>1:
+                previous_beta=math.atan(rear/wheelbase*math.tan(float(controls[-2,1])))
+                previous_velocity=states[-2,3]*np.array([math.cos(states[-2,2]+previous_beta),math.sin(states[-2,2]+previous_beta)])
+            else:previous_velocity=np.asarray(scene.ego.velocity,float)
+            motion=dict(full,states_world=states,used_controls=controls,times=np.asarray(full['times'])[:count+1],
+                dense_states_world=np.asarray(full['dense_states_world'])[:count*substeps+1],
+                dense_times=np.asarray(full['dense_times'])[:count*substeps+1],
+                terminal_state_world=terminal,terminal_world_velocity=velocity,
+                terminal_world_acceleration=(velocity-previous_velocity)/dt,
+                terminal_speed_mps=float(terminal[3]),terminal_heading_rad=float(terminal[2]),
+                terminal_acceleration_mps2=float(controls[-1,0]),terminal_steering_rad=delta,
+                terminal_time_offset_s=count*dt,remaining_duration_s=count*dt,
+                selected_suffix_duration_s=float(full['remaining_duration_s']))
+            options.extend(self._motion_prefix_reference_options(scene,proposal,route,domains,motion))
+        return options
+
+    def _motion_prefix_reference_options(self,scene,proposal,route,domains,motion):
+        """Splice a short modelled boundary, never a future observed scene."""
+        from .realtime_solver import bicycle_geometry
+        if motion['terminal_time_offset_s']>=float(proposal['remaining_duration_s']):return []
+        terminal=np.asarray(motion['terminal_state_world'],float)
+        velocity=np.asarray(motion['terminal_world_velocity'],float)
+        es,d,heading=project_polyline(terminal[:2],route,previous_s=proposal['entry_s'],window=120.)
+        k,kp=frame_geometry(route,float(es));denominator=1.-k*float(d)
+        course=math.atan2(velocity[1],velocity[0]) if np.linalg.norm(velocity)>.3 else float(terminal[2])
+        difference=float(wrap_angle(course-heading))
+        if denominator<=.05 or abs(difference)>=1.2:return []
+        slope=denominator*math.tan(difference)
+        wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
+        dense=np.asarray(motion['dense_states_world'],float)
+        prefix_max_speed=float(np.max(dense[:,3]))
+        maximum_speed=min(float(self.p['maximum_speed_mps']),float(scene.rules.get('speed_limit',12.)),
+            float(self.config.get('mpc',{}).get('maximum_speed_mps',33.3333333)))
+        if prefix_max_speed>maximum_speed+1e-8:return []
+        substeps=int(self.config.get('mpc',{}).get('physics_substeps',5))
+        maximum_lateral=0.
+        for index,control in enumerate(np.asarray(motion['used_controls'])):
+            b=math.atan(rear/wheelbase*math.tan(float(control[1])))
+            speeds=dense[index*substeps:(index+1)*substeps+1,3]
+            maximum_lateral=max(maximum_lateral,float(np.max(speeds**2))*abs(math.sin(b))/rear)
+        if maximum_lateral>float(self.config.get('mpc',{}).get('lateral_acceleration_abs_max_mps2',4.89))+1e-8:return []
+        curvature=math.sin(math.atan(rear/wheelbase*math.tan(motion['terminal_steering_rad'])))/rear
+        second=(curvature*(denominator**2+slope**2)**1.5-k*denominator**2-kp*d*slope-2*k*slope**2)/denominator
+        start=(float(d),float(slope),float(second))
+        finish=float(proposal.get('early_return_end_s',proposal['return_s']))
+        if finish<=es+1e-5:
+            source=unary_union([_polygon(lane) for lane in scene.lanes if lane.id in proposal['source_lane_ids']])
+            endpoint_body=Polygon(rectangle_corners(terminal[:2],terminal[2],scene.ego.length,scene.ego.width))
+            if not source.buffer(.001).covers(endpoint_body):return []
+            finish=min(float(polyline_lengths(route)[-1]),float(es)+5.)
+        tail=(finish if proposal.get('aborted_before_obstacle') else min(float(polyline_lengths(route)[-1]),finish+25.))
+        tails=[(*item,False) for item in self._boundary_reference_options(route,float(es),start,proposal,finish,tail)]
+        endpoint_body=Polygon(rectangle_corners(terminal[:2],terminal[2],scene.ego.length,scene.ego.width))
+        if (not proposal.get('early_return') and float(es)<float(proposal['out_end_s'])-1e-5
+                and domains['borrow_corridor'].buffer(.001).covers(endpoint_body)):
+            tails.extend((*item,True) for item in self._boundary_reference_options(route,float(es),start,
+                proposal,finish,tail,modelled_added_hold=True))
+        actual_s,actual_d,actual_heading=project_polyline(scene.ego.position,route,
+            previous_s=proposal['entry_s'],window=120.)
+        actual_start=initial_lateral_state(scene,route,float(actual_s),float(actual_d),float(actual_heading))
+        past_s=spatial_samples(max(0.,float(actual_s)-8.),float(actual_s),.35)
+        z=past_s-float(actual_s)
+        past_d=actual_start[0]+actual_start[1]*z+.5*actual_start[2]*z*z
+        past=_offset_world(route,past_s,past_d)
+        prefix=np.asarray(motion['dense_states_world'],float)[:,:2]
+        evidence=dict(schema='interplan-selected-motion-handoff-1',
+            witness_source_frame_id=motion['witness_source_frame_id'],witness_source_time=motion['witness_source_time'],
+            age_s=motion['age_s'],start_segment_index=motion['start_segment_index'],
+            prefix_duration_s=motion['terminal_time_offset_s'],used_control_count=len(motion['used_controls']),
+            maximum_reference_prefix_s=1.,selected_suffix_duration_s=motion['selected_suffix_duration_s'],
+            prefix_control_limits_rechecked=True,prefix_max_speed_mps=prefix_max_speed,
+            prefix_max_lateral_acceleration_mps2=maximum_lateral,
+            source_anchor_world=np.asarray(motion['source_anchor_world']).tolist(),
+            modelled_endpoint_world=terminal.tolist(),endpoint_kind='modelled_not_observed',
+            prior_safety_reused=False,current_full_review_required=True)
+        options=[]
+        for path,offset,recovery,modelled_hold in tails:
+            tail_cap=self._speed_cap(scene,path,boundary_position=terminal[:2],boundary_heading=float(terminal[2]))
+            if tail_cap is None:continue
+            arc=polyline_lengths(path);anchor=float(project_polyline(terminal[:2],path)[0])
+            future=path[arc>=anchor-1e-7]
+            if not len(future) or np.linalg.norm(future[0]-terminal[:2])>1e-6:continue
+            combined=clean_polyline(np.vstack((past[:-1],prefix,future[1:])))
+            options.append((combined,offset,recovery,dict(evidence,tail_speed_cap_mps=float(tail_cap),
+                modelled_endpoint_hold_in_added_corridor=modelled_hold)))
+        return options
+
+    def _active_reference(self,scene,predictions,proposal):
+        """Keep the registered maneuver while its current gap remains valid."""
+        accepted,gap=self._gap(scene,predictions,proposal)
+        if accepted:
+            trial=deepcopy(proposal)
+            trial.pop('motion_handoff',None)
+            trial.pop('reference_gap_rejection',None)
+            trial.update(gap_accepted=True,gap=gap,reference_policy='persistent_registered_maneuver',
+                reference_reanchored=False,execution_admitted=False)
+            return trial
+        proposal['reference_gap_rejection']=deepcopy(gap)
+        proposal['execution_admitted']=False
+        proposal['reference_policy']='current_reference_gap_rejected'
+        recovered=self._reconnect_active_reference(scene,predictions,proposal)
+        if recovered is not None:
+            recovered['reference_policy']='repaired_after_current_reference_gap_rejection'
+        return recovered
+
+    def _reconnect_active_reference(self,scene,predictions,proposal):
+        """Reconnect the remaining bounded maneuver to the observed pose.
+
+        The registration remains frozen. A nominal reference is not a measured
+        ego state, so neither its projected position nor its tangent may stand
+        in for the current body during a renewed full-maneuver gap review.
+        """
+        from types import SimpleNamespace
+        from .borrowing_contract import borrowing_geometry
+        route=np.asarray(proposal['source_route_points'],float)
+        es,d,heading=project_polyline(scene.ego.position,route,
+            previous_s=proposal['entry_s'],window=120.)
+        try:
+            start=initial_lateral_state(scene,route,float(es),float(d),float(heading))
+            proxy=SimpleNamespace(scenario=scene.scenario,time=scene.time,lanes=scene.lanes,
+                drivable=scene.drivable,diagnostics={'interplan_borrowing':dict(proposal,
+                    active=True,already_committed=True,request_phase='accepted')})
+            domains=borrowing_geometry(proxy)
+        except (ValueError,IndexError):
+            return None
+        if domains is None:return None
+        finish=float(proposal.get('early_return_end_s',proposal['return_s']))
+        passed=float(es)>=float(proposal['pass_s'])
+        returning=bool(proposal.get('early_return')) or passed
+        total=float(polyline_lengths(route)[-1])
+        if finish<=es+1e-5:
+            body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
+            own=unary_union([_polygon(lane) for lane in scene.lanes if lane.id in proposal['source_lane_ids']])
+            if not own.buffer(.001).covers(body):return None
+            # The physical return has already happened; this is an ordinary
+            # continuation wholly within the source lanes during the hold.
+            finish=min(total,float(es)+5.);returning=True
+        tail=(finish if proposal.get('aborted_before_obstacle') else min(total,finish+25.))
+        options=self._motion_reference_options(scene,proposal,route,domains)
+        options.extend(self._boundary_reference_options(route,float(es),start,proposal,finish,tail))
+        obstacles=self._obstacles(scene,route,float(es))
+        for option in options:
+            path,pass_offset,recovery_length=option[:3]
+            if len(option)>3:
+                cap=max(float(option[3]['tail_speed_cap_mps']),float(option[3]['prefix_max_speed_mps']))
+                floor_cap=float(option[3]['tail_speed_cap_mps'])
+            else:
+                cap=self._speed_cap(scene,path);floor_cap=cap
+            if cap is None or not self._geometry_ok(scene,path,domains['corridor'],obstacles):continue
+            arc=polyline_lengths(path);anchor=float(project_polyline(scene.ego.position,path)[0])
+            future=path[arc>=anchor-1e-7]
+            if any(not domains['field_corridor'].covers(Point(point)) for point in future):continue
+            trial=deepcopy(proposal)
+            trial.pop('motion_handoff',None)
+            if len(option)>3:trial['motion_handoff']=deepcopy(option[3])
+            trial.update(traversal_points=path.tolist(),world_path=path.tolist(),
+                speed_cap_mps=float(cap),nominal_speed_cap_mps=float(cap),
+                minimum_traversal_speed_mps=self._traversal_floor(proposal,float(floor_cap)),
+                reference_reanchored=True,reference_anchor_frame_id=scene.frame_id,
+                reference_anchor_time=float(scene.time),active_pass_offset_m=float(pass_offset),
+                reference_curvature_recovery_m=float(recovery_length))
+            accepted,gap=self._gap(scene,predictions,trial)
+            if accepted:
+                trial.update(gap_accepted=True,gap=gap)
+                return trial
+        return None
+
+    def _alternative_admission(self,scene,predictions,proposal):
+        """Try both sides inside the same permission before waiting for traffic."""
+        from .borrowing_contract import native_borrowing_corridor
+        registration=proposal['registration']
+        candidate_registration=deepcopy(registration)
+        candidate_registration['borrowed_lane_ids']=proposal.get('candidate_borrowed_lane_ids',registration['borrowed_lane_ids'])
+        candidate_registration['additional_same_direction_lane_ids']=proposal.get('candidate_same_direction_lane_ids',registration.get('additional_same_direction_lane_ids',[]))
+        route=np.asarray(registration['source_route_points'],float)
+        key=hashlib.sha256(np.asarray(proposal['traversal_points'],float).tobytes()+
+            str((scene.ego.position.tolist(),scene.ego.velocity.tolist(),scene.ego.heading,registration['borrowed_lane_ids'],
+                 registration.get('additional_same_direction_lane_ids',[]))).encode()).hexdigest()
+        if key!=self._alternative_key:
+            corridor,_=native_borrowing_corridor(scene.lanes,scene.drivable,candidate_registration)
+            es=project_polyline(scene.ego.position,route)[0]
+            obstacles=self._obstacles(scene,route,float(es))
+            variants=[]
+            offsets=sorted(np.r_[np.arange(-.5,-self.p['maximum_offset_m']-.01,-.25),
+                np.arange(.5,self.p['maximum_offset_m']+.01,.25)],key=abs)
+            for offset in offsets:
+                if abs(offset-proposal['offset_m'])<1e-7:continue
+                try:
+                    path=self._path(scene,route,proposal['out_end_s'],proposal['pass_s'],proposal['return_s'],float(offset))
+                    cap=self._speed_cap(scene,path)
+                except (ValueError,FloatingPointError):continue
+                if cap is None or not self._geometry_ok(scene,path,corridor,obstacles):continue
+                variants.append(dict(offset_m=float(offset),traversal_points=path.tolist(),speed_cap_mps=float(cap)))
+                if len(variants)>=6:break
+            self._alternative_key,self._alternative_geometry=key,variants
+        for index,variant in enumerate(self._alternative_geometry):
+            trial=deepcopy(proposal);trial.update(deepcopy(variant))
+            trial['world_path']=trial['traversal_points']
+            trial['nominal_speed_cap_mps']=trial['speed_cap_mps']
+            trial['minimum_traversal_speed_mps']=self.p['traversal_speed_fraction']*trial['speed_cap_mps']
+            trial['side']='left' if trial['offset_m']>0. else 'right'
+            try:
+                original=deepcopy(proposal['registration'])
+                original['borrowed_lane_ids']=proposal.get('candidate_borrowed_lane_ids',original['borrowed_lane_ids'])
+                original['additional_same_direction_lane_ids']=proposal.get('candidate_same_direction_lane_ids',original.get('additional_same_direction_lane_ids',[]))
+                registration,corridor,borrow=self._narrow_registration(scene,original,np.asarray(trial['traversal_points']),trial['offset_m'])
+            except ValueError:continue
+            trial['registration']=registration
+            trial['borrowed_lane_ids']=registration['borrowed_lane_ids']
+            trial['additional_same_direction_lane_ids']=registration.get('additional_same_direction_lane_ids',[])
+            trial['kind']=('temporary_oncoming_borrow' if trial['borrowed_lane_ids'] else
+                'same_direction_bypass' if trial['additional_same_direction_lane_ids'] else 'inlane_nudge')
+            trial['corridor_wkt']=corridor.wkt;trial['borrow_corridor_wkt']=borrow.wkt
+            if not self._geometry_ok(scene,np.asarray(trial['traversal_points']),corridor,self._obstacles(scene,route,
+                    float(project_polyline(scene.ego.position,route)[0]))):continue
+            identity='borrow_'+hashlib.sha256((proposal['maneuver_id']+str(trial['offset_m'])).encode()).hexdigest()[:20]
+            trial['maneuver_id']=identity;trial['registration']['maneuver_id']=identity
+            trial['registration']['speed_cap_mps']=trial['speed_cap_mps']
+            accepted,gap=self._gap(scene,predictions,trial)
+            if accepted:
+                trial.update(gap_accepted=True,gap=gap,alternative_selected=True,alternative_index=index)
+                return trial
+        return None
+
+    def select(self, scene, predictions, proposal=None):
+        proposal = self.prepare(scene) if proposal is None else deepcopy(proposal)
+        if proposal is None:
+            return None
+        proposal['speed_cap_mps']=float(proposal.get('nominal_speed_cap_mps',proposal['registration'].get('speed_cap_mps',proposal['speed_cap_mps'])))
+        proposal['minimum_traversal_speed_mps']=self._traversal_floor(proposal,proposal['speed_cap_mps'])
+        fingerprint=hashlib.sha256()
+        fingerprint.update(str((scene.frame_id,scene.time,proposal['maneuver_id'],
+            np.asarray(scene.ego.position).tolist(),np.asarray(scene.ego.velocity).tolist(),scene.ego.heading)).encode())
+        fingerprint.update(np.asarray(proposal['traversal_points'],dtype=float).tobytes())
+        fingerprint.update(json.dumps(proposal.get('motion_witness'),sort_keys=True).encode())
+        for identity in sorted(proposal['hazard_actor_ids']):
+            actor=next((a for a in scene.actors if a.id==identity),None)
+            if actor is not None:
+                fingerprint.update(str((identity,actor.position.tolist(),actor.velocity.tolist(),actor.heading)).encode())
+            if identity in predictions.trajectories:
+                fingerprint.update(np.asarray(predictions.trajectories[identity],dtype=float).tobytes())
+        for identity in sorted(predictions.actors):
+            fingerprint.update(identity.encode())
+            if identity in predictions.trajectories:
+                fingerprint.update(np.asarray(predictions.trajectories[identity],dtype=float).tobytes())
+        cache_key=fingerprint.hexdigest()
+        if cache_key==self._selected_key:
+            return deepcopy(self._selected)
+        route = np.asarray(proposal['source_route_points'], float)
+        s, d, heading = project_polyline(scene.ego.position, route,
+            previous_s=proposal['entry_s'], window=120.)
+        phase = ('shift_out' if s < proposal['out_end_s'] else 'pass' if s < proposal['pass_s'] else 'return')
+        already = bool(self.state is not None or proposal.get('already_committed'))
+        elapsed=max(0.,float(scene.time)-float(proposal['registration']['source_time']))
+        proposal['remaining_duration_s']=max(0.,float(proposal['max_duration_s'])-elapsed)
+        proposal['deadline_missed']=bool(already and proposal['remaining_duration_s']<=1e-7)
+        if already:
+            connected=self._active_reference(scene,predictions,proposal)
+            if connected is not None:
+                proposal=connected;accepted=True;gap=proposal['gap']
+            else:
+                accepted=False;gap=dict(accepted=False,reason='no_valid_actual_pose_connection_within_frozen_maneuver',
+                    reference_gap_rejection=deepcopy(proposal.get('reference_gap_rejection')))
+        else:
+            accepted, gap = self._gap(scene, predictions, proposal)
+        if not accepted and not already:
+            alternative=self._alternative_admission(scene,predictions,proposal)
+            if alternative is not None:
+                proposal=alternative;accepted=True;gap=proposal['gap']
+        if not accepted and already:
+            escape=self._early_return(scene,predictions,proposal)
+            if escape is not None:
+                proposal=escape;accepted=True;gap=proposal['gap'];phase='return'
+        proposal.update(gap_accepted=bool(accepted), gap=gap, already_committed=already,
+            phase=phase if accepted else 'wait', active=bool(accepted or already),
+            request_phase='accepted' if accepted or already else 'proposal',
+            rejection=None if accepted else gap.get('reason','observed_traffic_blocks_full_return_window'))
+        proposal['registration']['phase'] = proposal['phase']
+        if not accepted:
+            proposal['speed_cap_mps'] = 0.
+            proposal['minimum_traversal_speed_mps']=0.
+            from .stop_control import jerk_limited_speed_transition
+            mpc=self.config.get('mpc',{})
+            initial_acceleration=float(scene.diagnostics.get('previous_control',[0.,0.])[0])
+            try:
+                braking=jerk_limited_speed_transition(float(np.linalg.norm(scene.ego.velocity)),0.,
+                    initial_acceleration,float(mpc.get('step_s',.1)),float(mpc.get('jerk_abs_max_mps3',8.)),
+                    -float(mpc.get('acceleration_min_mps2',-6.)))
+                stop_s=float(s)+braking['distance_upper_m']+scene.ego.length/2+.2
+            except ValueError:
+                stop_s=float(s)+scene.ego.length/2+.2
+            if already:
+                # Entry-only holding positions may now be behind the body.
+                # Existing borrowers brake from the current path station;
+                # all physical actor, rule and map checks remain in the MPC.
+                traversal=np.asarray(proposal['traversal_points'],float)
+                station=float(project_polyline(scene.ego.position,traversal,heading=scene.ego.heading)[0])
+                travel=max(0.,stop_s-float(s))
+                proposal['stop_world']=sample_polyline(traversal,min(
+                    float(polyline_lengths(traversal)[-1]),station+travel)).tolist()
+                proposal['stop_policy']='reachable_braking_on_existing_traversal'
+            else:
+                proposal['stop_world'] = sample_polyline(route,min(stop_s,proposal['pass_s']-scene.ego.length)).tolist()
+                proposal['stop_policy']='source_lane_wait_before_departure'
+            proposal['stop_reference'] = 'world_xy_m;project_into_current_public_route_before_use'
+        source = self._source(scene)
+        if source is not None:
+            body = Polygon(rectangle_corners(scene.ego.position, scene.ego.heading, scene.ego.length, scene.ego.width))
+            in_source=source[3].buffer(.001).covers(body)
+            if already:
+                entered=bool((self.state or {}).get('physical_borrow_started')) or not in_source
+                proposal['physical_borrow_started']=entered
+                if not accepted and in_source and not entered:
+                    proposal.update(phase='cancelled_before_borrow',cancelled=True,active=False,
+                        gap_accepted=False,already_committed=False,request_phase='proposal')
+                    proposal['registration']['phase']='cancelled_before_borrow'
+            completion_s=proposal.get('early_return_end_s',proposal['pass_s'])
+            back = (s > completion_s-1e-6 and abs(d) <= self.p['completion_lateral_m']
+                and abs(float(wrap_angle(scene.ego.heading-heading))) <= self.p['completion_heading_rad']
+                and in_source)
+            since = self.state.get('complete_since') if self.state is not None else None
+            if back:
+                since = float(scene.time) if since is None else since
+                proposal['complete_since'] = since
+                if scene.time-since >= self.p['completion_hold_s']-1e-8:
+                    proposal.update(phase='complete', active=False, gap_accepted=False, completed=True)
+                    proposal['registration']['phase'] = 'complete'
+            else:
+                proposal['complete_since'] = None
+        self.pending = deepcopy(proposal)
+        self.last_diagnostics = deepcopy(proposal)
+        selected_path = proposal['traversal_points'] if accepted or (already and not proposal.get('cancelled')) else proposal['source_route_points']
+        proposal['world_path'] = deepcopy(selected_path)
+        path_key=hashlib.sha256(np.asarray(selected_path,dtype=float).tobytes()).hexdigest()
+        if path_key!=self._last_selected_path_key:
+            self._revision+=1;self._last_selected_path_key=path_key
+        result=BorrowingResult(np.asarray(selected_path, float), proposal, self._revision)
+        self._selected_key,self._selected=cache_key,deepcopy(result)
+        return result
+
+    def commit(self, scene, plan):
+        """Persist selected safe geometry once; SDK independently verifies it."""
+        contract = plan.diagnostics.get('interplan_borrowing')
+        admitted=(plan.valid is True and plan.diagnostics.get('safety_feasible') is True
+            and isinstance(contract,dict) and contract.get('gap_accepted') is True
+            and contract.get('execution_admitted') is True
+            and not plan.diagnostics.get('emergency',False)
+            and plan.diagnostics.get('candidate_source') not in ('current_state_braking','safe_brake'))
+        if not admitted or (isinstance(contract,dict) and (contract.get('cancelled') or contract.get('completed'))):
+            if self.state is not None:self.state.pop('motion_witness',None)
+            if isinstance(contract,dict):contract.pop('motion_witness',None)
+        if not contract or contract.get('maneuver_id') != (self.pending or {}).get('maneuver_id'):
+            return None
+        if contract.get('completed'):
+            self.state = self.pending = None
+            self._prepared_key = self._prepared = None
+            self._revision += 1
+            return None
+        if contract.get('cancelled'):
+            registration=deepcopy(contract['registration'])
+            self.state=self.pending=None
+            self._prepared_key=self._prepared=None
+            self._selected_key=self._selected=None
+            self._revision+=1
+            return registration
+        if admitted:
+            controls=np.asarray(plan.controls,float)
+            if (plan.frame_id!=scene.frame_id or not math.isclose(float(plan.time),float(scene.time),rel_tol=0.,abs_tol=1e-8)
+                    or controls.ndim!=2 or controls.shape[1]!=2 or not len(controls) or not np.isfinite(controls).all()):
+                raise ValueError('Selected borrowing motion must bind finite controls to the current source frame')
+            contract['motion_witness']=dict(schema='interplan-selected-motion-1',source_frame_id=scene.frame_id,
+                source_time=float(scene.time),step_s=float(self.config.get('mpc',{}).get('step_s',.1)),
+                controls=controls.tolist())
+            self.state = deepcopy(contract)
+            self.state['committed'] = True
+        elif self.state is not None:
+            # Preserve an existing physical permission for braking/return; a
+            # newly rejected gap never starts a fresh borrowing maneuver.
+            self.state.update(phase=contract.get('phase','wait'), complete_since=contract.get('complete_since'))
+        return deepcopy(self.state.get('registration')) if self.state is not None else None

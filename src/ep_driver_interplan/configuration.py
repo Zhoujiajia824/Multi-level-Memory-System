@@ -40,11 +40,13 @@ def planning_parameters(parameters, profile=None, dino_model=None, dino_device="
     profile = load_profile() if profile is None else profile
     config = copy.deepcopy(parameters)
     config.update(platform="interplan", scenario="interplan",
-                  parameter_version="interplan-ep-plan-1.0")
+                  parameter_version="interplan-ep-plan-1.2")
     config.pop("navsim_execution", None)
     config.pop("navsim_execution_refinement", None)
     config["clock"].update(physics_hz=10, planner_hz=10, fast_hz=1, episode_seconds=30)
     config["mpc"].update(horizon_steps=30, step_s=0.1)
+    config["mpc"].update(tracking_corridor_policy="soft", tracking_corridor_soft_penalty=0.,
+                         warm_start_initial_recovery=True)
     config["prediction"].update(horizon_s=3.0, step_s=0.1, diagnostic_horizon_s=3.9)
     config["quality"]["minimum_score"] = 0.7
     config["quality"]["weights"] = dict(progress=5, ttc=5, comfort=2)
@@ -63,7 +65,8 @@ def planning_parameters(parameters, profile=None, dino_model=None, dino_device="
         evaluation_logs=profile["evaluation_logs"],
         evaluation_tokens=profile.get("evaluation_base_tokens", []),
         image_condition="current_simulated_bev_only_no_logged_rgb",
-        unimplemented_maneuvers=["temporary_oncoming_lane_borrowing"],
+        temporary_oncoming_borrowing=dict(enabled=True, allow_unknown_virtual_divider=True),
+        unimplemented_maneuvers=[],
         numerical_integration_substep_s=0.02)
     return config
 

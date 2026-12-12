@@ -206,6 +206,11 @@ def build_grid(scene: SceneSnapshot, reference=None, current_lane_id=None, refer
     front_m, rear_m = (70., 30.) if object_range is None else (float(object_range["front_m"]), float(object_range["rear_m"]))
     if not (math.isfinite(front_m) and math.isfinite(rear_m) and front_m > 0 and rear_m >= 0):
         raise ValueError("八向车道弧长范围无效")
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene)
+    if borrowing is not None:
+        reference=borrowing['source_route_points']
+        current_lane_id=None
     data = _reference_data(scene.route if reference is None else reference)
     anchor = scene.diagnostics.get("reference_anchor_s") if reference_anchor_s is None and reference is None else reference_anchor_s
     ego_f = _frenet(scene.ego, data, anchor)
@@ -218,10 +223,18 @@ def build_grid(scene: SceneSnapshot, reference=None, current_lane_id=None, refer
     # 连续坐标参考可以暂存，但当前车道未被地图确认时不得把旧角色当成当前观测。
     if scene.ego.lane_id not in lane_by_id:
         current = None
-    roads = {side: _adjacent_road_evidence(scene, current, lane_by_id, side, observation_config)
-             for side in ("left", "right")}
-    lane_ids = {"center": current.id if current else None, "left": current.left if current else None,
-                "right": current.right if current else None}
+    registered_traces=None
+    if borrowing is not None:
+        from .object_scope import lane_role_geometry
+        registered_traces,roads,_=lane_role_geometry(scene,current_lane_id=None,
+            front_m=front_m,rear_m=rear_m)
+        lane_ids={role:(trace['lane_ids'][0] if trace is not None else None)
+            for role,trace in registered_traces.items()}
+    else:
+        roads = {side: _adjacent_road_evidence(scene, current, lane_by_id, side, observation_config)
+                 for side in ("left", "right")}
+        lane_ids = {"center": current.id if current else None, "left": current.left if current else None,
+                    "right": current.right if current else None}
     lane_shapes, traces, trace_data, trace_ego_interval = {}, {}, {}, {}
     for role, lane_id in lane_ids.items():
         if role != "center" and (not roads[role]["known"] or not roads[role]["crossable"]):
@@ -231,7 +244,8 @@ def build_grid(scene: SceneSnapshot, reference=None, current_lane_id=None, refer
         if lane is None:
             lane_shapes[role] = None
             continue
-        trace = trace_lane(scene, lane_id, back_m=rear_m, front_m=front_m, center_role=role == 'center')
+        trace = (registered_traces[role] if registered_traces is not None else
+            trace_lane(scene, lane_id, back_m=rear_m, front_m=front_m, center_role=role == 'center'))
         traces[role] = trace
         lane_shapes[role] = trace['shape'] if trace is not None else None
         if trace is not None:
@@ -442,6 +456,7 @@ class NineGridBuilder:
         self.cached_grid = None
         self.last_time = None
         self.navigation_revision = None
+        self.borrowing_reference_id = None
 
     def _reference(self,scene,lane_id):
         # 坐标参考与角色走廊使用同一套公开后继/导航判定，避免二次选岔路。
@@ -466,9 +481,30 @@ class NineGridBuilder:
     def _advance(self,scene: SceneSnapshot):
         if self.last_time is not None and scene.time < self.last_time:
             raise ValueError("九宫格构建器不可跨轮复用，必须重置状态")
+        from .borrowing_contract import borrowing_geometry
+        borrowing=borrowing_geometry(scene)
+        if borrowing is not None:
+            # The physical native lane keeps its real oncoming direction;
+            # interaction coordinates keep the frozen public task direction.
+            registration=borrowing['registration']
+            identity=registration['maneuver_id']
+            points=borrowing['source_route_points']
+            if (self.borrowing_reference_id!=identity or self.reference is None
+                    or not np.array_equal(self.reference,points)):
+                self.reference=points.copy();self.anchor=None;self.reference_version+=1
+            self.lane_id=registration['source_anchor_lane_id']
+            self.borrowing_reference_id=identity
+            self.candidate,self.candidate_since=None,None
+            self.navigation_revision=scene.diagnostics.get('reference_revision')
+            self.anchor=_project(scene.ego.position,_reference_data(self.reference),self.anchor)[0,0]
+            self.advanced_frame,self.last_time=scene.frame_id,scene.time
+            self.cached_frame,self.cached_grid=None,None
+            return
+        was_borrowing=self.borrowing_reference_id is not None
+        self.borrowing_reference_id=None
         lanes = {lane.id:lane for lane in scene.lanes}
         observed = scene.ego.lane_id
-        switch = self.lane_id is None
+        switch = self.lane_id is None or was_borrowing
         if switch:
             self.lane_id = observed
         elif observed != self.lane_id and observed in lanes:

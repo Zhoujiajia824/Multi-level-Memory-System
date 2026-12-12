@@ -36,6 +36,14 @@ def build_goal_reference(scene, config=None, request_version=0):
         previous_s=scene.diagnostics.get('route_s'), heading=scene.ego.heading)
     source_lane = scene.diagnostics.get('stable_navigation_lane_id', scene.ego.lane_id)
     reported_lane=source_lane;confirmation='平台已确认车道'
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene)
+    if borrowing is not None:
+        reference=borrowing['source_route_points'].copy()
+        s,d,_=project_polyline(scene.ego.position,reference,heading=scene.ego.heading)
+        source_lane=borrowing['registration']['source_anchor_lane_id']
+        reported_lane=scene.ego.lane_id
+        confirmation='受限临时借道：坐标沿原公共车道，当前物理车道和原生方向独立保留'
     reference_valid=True;reference_rejection=None
     confirmed=next((lane for lane in scene.lanes if lane.id==source_lane),None)
     from .navigation_initialization import initialization_lane
@@ -44,7 +52,7 @@ def build_goal_reference(scene, config=None, request_version=0):
         confirmed = recovery_lane
         source_lane = confirmed.id
         confirmation = ('当前状态与公开导航的初始化参考；参考车辆可行性单列诊断，原生占道事实保留在观测中')
-    if confirmed is not None and source_lane not in scene.route_lane_ids:
+    if borrowing is None and confirmed is not None and source_lane not in scene.route_lane_ids:
         # 环道连接重叠区的原生lane_index可能短暂落入另一公开分支。
         # 仅在非平行邻道重叠时按自车已知导航确认；不能掩盖尚未更新的平行换道参考。
         parallel=any(lane.id in scene.route_lane_ids and
@@ -63,7 +71,7 @@ def build_goal_reference(scene, config=None, request_version=0):
             confirmed=min(choices,key=lambda value:value[:2])[2];source_lane=confirmed.id
             confirmation='连接重叠区按公开自车导航、实际位置及朝向确认；未读取周车路线'
     if confirmed is not None:
-        if source_lane not in scene.route_lane_ids and any(
+        if borrowing is None and source_lane not in scene.route_lane_ids and any(
                 lane.id in scene.route_lane_ids and
                 (lane.id in (confirmed.left, confirmed.right) or confirmed.id in (lane.left, lane.right))
                 for lane in scene.lanes):
@@ -131,6 +139,18 @@ def _candidate_lanes(scene, reference):
             reason = manager._legal(scene, source, lanes[key], lanes)
             reason = reason or manager._right_overtake_reason(scene, source, lanes[key], lanes)
             result.append((lanes[key], reason))
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene)
+    if borrowing is not None:
+        allowed=set(borrowing['allowed_added_lane_ids'])
+        accepted=borrowing['contract'].get('gap_accepted') is True
+        result=[(lane,None if lane.id in allowed and accepted else
+            '当前间隙不足，仅允许归回原公共车道' if lane.id in allowed else
+            reason if lane.id==source.id else '当前绕行仅允许原车道和登记车道') for lane,reason in result]
+        present={lane.id for lane,_ in result}
+        for key in borrowing['allowed_added_lane_ids'] if accepted else []:
+            if key not in present:
+                result.append((lanes[key],None))
     return result
 
 
@@ -174,6 +194,16 @@ def goal_reference_context(scene, reference):
             c, s = np.cos(scene.ego.heading), np.sin(scene.ego.heading)
             samples.append({'delta_s_m': distance,
                 'reference_bev_xy_m': [float(c*delta[0]+s*delta[1]), float(-s*delta[0]+c*delta[1])]})
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene)
+    temporary=None if borrowing is None else dict(
+        maneuver_id=borrowing['registration']['maneuver_id'],
+        phase=borrowing['contract']['phase'],gap_accepted=borrowing['contract'].get('gap_accepted') is True,
+        physical_lane_id=scene.ego.lane_id,source_lane_id=borrowing['registration']['source_anchor_lane_id'],
+        borrowed_native_lane_ids=borrowing['borrowed_lane_ids'],
+        additional_same_direction_lane_ids=borrowing['additional_same_direction_lane_ids'],
+        entry_s_m=borrowing['registration']['entry_s'],return_s_m=borrowing['registration']['return_s'],
+        rule='仅限已登记借道区；原生对向车道方向不变，必须在规定截面前归回原公共车道')
     return {'frame_id': reference['frame_id'], 'time_s': reference['time'],
         'semantic_reference_valid':reference.get('semantic_reference_valid',True),
         'reference_rejection':reference.get('reference_rejection'),
@@ -183,6 +213,7 @@ def goal_reference_context(scene, reference):
         'delta_s_range_m': [reference['limits']['minimum_delta_s_m'],
             min(reference['limits']['maximum_delta_s_m'], float(total-reference['s_ego_m']))],
         'candidate_lanes': candidates, 'reference_distance_labels': samples,
+        'temporary_borrowing':temporary,
         'navigation': {'known_ego_route_lane_ids': reference['route_lane_ids'],
             'other_actor_hidden_routes_available': False,
             **({'public_mission_goal_world': scene.diagnostics.get('official_mission_goal'),
@@ -272,6 +303,9 @@ def validate_local_goal(scene, reference, value):
     if abs(d-reference['d_ego_m']) > delta*limits['maximum_lateral_slope']:
         raise ValueError('目标横向位移与前向距离不满足几何可达性')
     candidates = _candidate_lanes(scene, reference)
+    from .borrowing_contract import borrowing_geometry
+    borrowing=borrowing_geometry(scene)
+    borrowed_ids=set() if borrowing is None else set(borrowing['allowed_added_lane_ids'])
     target = None;rejected_reasons=[]
     from .local_reference import LocalReferenceManager
     manager = LocalReferenceManager({'local_reference': reference['local_reference_parameters']})
@@ -281,6 +315,9 @@ def validate_local_goal(scene, reference, value):
         if reason is not None:
             if Polygon(lane.polygon).covers(Point(world)):
                 rejected_reasons.append(reason)
+            continue
+        if lane.id in borrowed_ids and not borrowing['borrow_corridor'].covers(Point(world)):
+            rejected_reasons.append('目标超出已登记临时借道区间')
             continue
         # 当前车道的已核查导航含连接段；邻道只能沿相容公开后继。
         path = line if lane.id == reference['source_lane_id'] else manager._continuation(scene, lane, lanes)
@@ -295,6 +332,9 @@ def validate_local_goal(scene, reference, value):
             continue
         corners = rectangle_corners(world, tangent, scene.ego.length, scene.ego.width)
         if not scene.drivable.covers(Polygon(corners)):
+            continue
+        if lane.id in borrowed_ids and not borrowing['corridor'].covers(Polygon(corners)):
+            rejected_reasons.append('目标完整车体超出已登记临时借道与归回走廊')
             continue
         if abs(lateral) < best:
             best = abs(lateral); target = lane

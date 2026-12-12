@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from copy import deepcopy
+from copy import copy, deepcopy
 from time import perf_counter
+from hashlib import blake2b
 import numpy as np
 from shapely import covers, intersects, polygons, unary_union
 from shapely.geometry import LineString, Point, Polygon
@@ -40,13 +41,27 @@ class LocalReferenceManager:
 
     def __init__(self, config):
         self.p = {**DEFAULTS, **config.get("local_reference", {})}
+        mpc, rules = config.get('mpc', {}), config.get('rules', {})
+        self.stop_margin_m = float(rules.get('stop_margin_m', 1.))
+        self._crossable_windows = {}
+        self._prepared_roads = {}
+        self.motion_limits = dict(steering=float(mpc.get('steering_abs_max_rad', .6)),
+            steering_rate=float(mpc.get('steering_rate_abs_max_radps', .8)),
+            jerk=float(mpc.get('jerk_abs_max_mps3', 8.)),
+            maximum_braking=-float(mpc.get('acceleration_min_mps2', -6.)),
+            maximum_acceleration=float(mpc.get('acceleration_max_mps2', 3.)),
+            braking=min(-float(mpc.get('acceleration_min_mps2', -6.)),
+                        float(rules.get('comfort_braking_mps2', 3.))),
+            lateral_acceleration=min(float(mpc.get('lateral_acceleration_abs_max_mps2', 4.89)),
+                float(rules.get('curve_reference_lateral_acceleration_mps2', 3.5))))
         self.state = {"phase": "keep", "revision": 0, "source_lane_id": None,
                       "target_lane_id": None, "path": None, "selected_source": "navigation",
                       "started_at": None, "complete_since": None,
                       "last_completed_at": None, "last_cancelled_at": None,
                       "last_candidate_time": None,
                       "candidate_diagnostics": [], "keep_path": None,
-                      "keep_lane_id": None}
+                      "keep_lane_id": None, "navigation_budget": None,
+                      "navigation_budget_time": None, "navigation_budget_signature": None}
 
     def export_state(self):
         """供原帧重放与求解失败回滚使用；不包含平台对象。"""
@@ -58,7 +73,11 @@ class LocalReferenceManager:
     def reset_intent(self):
         """语义目标切换/释放时移除旧参考、车道锁、滞回及初值偏好。"""
         revision = int(self.state["revision"])+1
+        limits = self.motion_limits
+        stop_margin = self.stop_margin_m
         self.__init__({"local_reference": self.p})
+        self.motion_limits = limits
+        self.stop_margin_m = stop_margin
         self.state["revision"] = revision
 
     @staticmethod
@@ -120,11 +139,22 @@ class LocalReferenceManager:
 
     def _continuation(self, scene, lane, lanes):
         """只沿导航声明的有序道路分支，不能从 successors 任挑一个出口。"""
+        if scene.scenario=='interplan':
+            from .borrowing_contract import borrowing_geometry
+            borrowing=borrowing_geometry(scene)
+            if borrowing is not None and lane.id in borrowing.get('allowed_added_lane_ids',borrowing['borrowed_lane_ids']):
+                # This traversal is explicitly temporary and includes its
+                # return. Native opposing centerlines and successors retain
+                # their original direction for all other traffic.
+                return clean_polyline(borrowing['traversal_points']).copy()
         if lane.id in scene.route_lane_ids:
             # 平台导航已处理路口/环岛入口出口的几何连接。重新拼原始车道中心
             # 会丢掉连接曲线，甚至因端点间隙提前截断，使车停在入口或出口前。
             # 邻道不在导航序列时仍使用下方拓扑核验，不能强行拉回旧车道。
             return clean_polyline(scene.route).copy()
+        chain = self._interplan_chain(scene, lane, lanes)
+        if chain is not None:
+            return clean_polyline(np.vstack([item.center for item in chain]))
         path = np.asarray(lane.center, float).copy()
         ordered = scene.route_lane_ids
         own_segment = self._group(scene, lane.id)
@@ -159,8 +189,139 @@ class LocalReferenceManager:
             current = chosen
         return clean_polyline(path)
 
+    def _interplan_chain(self, scene, lane, lanes):
+        """Verify an explicit native longitudinal chain supplied by the adapter.
+
+        A neighbouring lane can lead through a different connector from the
+        current source. It must use its own public-route continuation, never a
+        geometric jump onto the source reference or an arbitrary successor.
+        """
+        if scene.scenario != 'interplan':
+            return None
+        intent = scene.diagnostics.get('interplan_navigation', {})
+        table = intent.get('lane_continuations') if isinstance(intent, dict) else None
+        if not isinstance(table, dict):
+            return None
+        ids = table.get(lane.id)
+        if ids is None:
+            return [lane]
+        order = intent.get('ordered_roadblock_ids')
+        if (not isinstance(ids, list) or not ids or ids[0] != lane.id
+                or any(not isinstance(key, str) or key not in lanes for key in ids)
+                or not isinstance(order, list) or not order
+                or self._group(scene, lane.id) != str(order[0])):
+            raise ValueError('interPlan有序车道延伸证据无效')
+        chain = [lanes[key] for key in ids]
+        index = 0
+        for source, target in zip(chain, chain[1:]):
+            group = self._group(scene, target.id)
+            if group != str(order[index]):
+                index += 1
+                if index >= len(order) or group != str(order[index]):
+                    raise ValueError('interPlan车道延伸跳过有序道路分支')
+            if (target.id not in source.successors
+                    or np.linalg.norm(source.center[-1]-target.center[0]) > 2.):
+                raise ValueError('interPlan车道延伸不是连续的原生有向连接')
+        return chain
+
+    def _interplan_crossable_distance(self, scene, source, target, lanes, required):
+        """Distance over which both lanes retain a crossable shared boundary.
+
+        Native segment ends can split an otherwise continuous lane pair. A
+        junction or a diverging successor cannot contribute to the lateral
+        change window even when the target's longitudinal route continues.
+        This is a geometric prefilter; full-body/MPC checks still apply.
+        """
+        source_chain = self._interplan_chain(scene, source, lanes)
+        target_chain = self._interplan_chain(scene, target, lanes)
+        if source_chain is None or target_chain is None:
+            return None
+        import shapely
+        reference = clean_polyline(np.vstack([lane.center for lane in source_chain]))
+        other = clean_polyline(np.vstack([lane.center for lane in target_chain]))
+        ego_s = project_polyline(scene.ego.position, reference, heading=scene.ego.heading)[0]
+        other_s = project_polyline(scene.ego.position, other, heading=scene.ego.heading)[0]
+        available = max(0., min(float(required), float(self.p['lookahead_m']),
+            polyline_lengths(reference)[-1]-ego_s, polyline_lengths(other)[-1]-other_s))
+        if available <= 1e-8:
+            return 0.
+        # Cache only a verified static-map interval, never the old distance to
+        # it. Every observation reprojects its current position and subtracts
+        # current progress. Any changed geometry/topology/permission invalidates
+        # the key, and entering beyond the verified interval requires a rescan.
+        signature = blake2b(digest_size=16)
+        signature.update(str(([lane.id for lane in source_chain], [lane.id for lane in target_chain],
+                              self.p['sample_m'], self.p['lookahead_m'])).encode('utf-8'))
+        for lane in source_chain+target_chain:
+            signature.update(str((lane.id, self._group(scene, lane.id), lane.left,
+                                  lane.right, lane.successors)).encode('utf-8'))
+            for values in (lane.center, lane.polygon):
+                signature.update(np.asarray(values, dtype=np.float64).tobytes())
+            for edge in lane.boundaries:
+                signature.update(str(edge.get('crossable')).encode('ascii'))
+                signature.update(np.asarray(edge.get('points', []), dtype=np.float64).tobytes())
+        key = signature.digest()
+        cached = self._crossable_windows.get(key)
+        if (cached is not None and cached['begin']-1e-8 <= ego_s <= cached['end']+1e-8
+                and (cached['complete'] or ego_s+available <= cached['end']+1e-8)):
+            return float(max(0., min(available, cached['end']-ego_s)))
+        anchors = [ego_s, ego_s+available]
+        # Include segment boundaries so an uncovered connector/gap cannot hide
+        # entirely between regular sampling points.
+        for lane in source_chain+target_chain:
+            anchors.extend(project_polyline(np.asarray(lane.center)[[0, -1]], reference,
+                previous_s=ego_s, window=float(self.p['lookahead_m'])+20.)[0].tolist())
+        ss = spatial_samples(ego_s, ego_s+available, min(.5, float(self.p['sample_m'])), anchors=anchors)
+        base = sample_polyline(reference, ss)
+        target_s, _, target_heading = project_polyline(base, other,
+            previous_s=other_s, window=float(self.p['lookahead_m'])+20.)
+        remote = sample_polyline(other, target_s)
+        source_heading = project_polyline(base, reference, previous_s=ego_s,
+            window=float(self.p['lookahead_m'])+20.)[2]
+        middle = shapely.points((base+remote)/2.)
+        base_points, remote_points = shapely.points(base), shapely.points(remote)
+        verified = np.zeros(len(ss), dtype=bool)
+        for a in source_chain:
+            own = shapely.covers(Polygon(a.polygon).buffer(.01), base_points)
+            if not own.any():
+                continue
+            own_lines = [LineString(edge['points']) for edge in a.boundaries
+                         if edge.get('crossable') is True and len(edge.get('points', [])) >= 2]
+            if not own_lines:
+                continue
+            own &= shapely.distance(unary_union(own_lines), middle) <= .3
+            for b in target_chain:
+                if b.id not in (a.left, a.right) or self._group(scene, a.id) != self._group(scene, b.id):
+                    continue
+                lines = [LineString(edge['points']) for edge in b.boundaries
+                         if edge.get('crossable') is True and len(edge.get('points', [])) >= 2]
+                if not lines:
+                    continue
+                valid = own & shapely.covers(Polygon(b.polygon).buffer(.01), remote_points)
+                valid &= shapely.distance(unary_union(lines), middle) <= .3
+                valid &= np.cos(source_heading-target_heading) > 0.
+                verified |= valid
+        failed = np.flatnonzero(~verified)
+        if len(failed):
+            index = int(failed[0])
+            distance = 0. if index == 0 else float(ss[index-1]-ego_s)
+            complete = True
+        else:
+            distance = float(available)
+            complete = (ego_s+available >= polyline_lengths(reference)[-1]-1e-7
+                        or other_s+available >= polyline_lengths(other)[-1]-1e-7)
+        if len(self._crossable_windows) > 64:
+            self._crossable_windows.clear()
+        self._crossable_windows[key] = dict(begin=float(ego_s), end=float(ego_s+distance),
+                                            complete=bool(complete))
+        return distance
+
     def _navigation_compatible(self, scene, source, target, lanes):
         if self._group(scene, source.id) != self._group(scene, target.id):
+            return False
+        intent = scene.diagnostics.get('interplan_navigation', {})
+        continuations = intent.get('lane_continuations') if isinstance(intent, dict) else None
+        if scene.scenario == 'interplan' and isinstance(continuations, dict) and target.id not in continuations:
             return False
         ordered = scene.route_lane_ids
         index = next((i for i, key in enumerate(ordered)
@@ -202,9 +363,197 @@ class LocalReferenceManager:
             return "目标车道与有序导航分支不兼容"
         speed = np.linalg.norm(scene.ego.velocity)
         distance = polyline_lengths(target.center)[-1]-project_polyline(scene.ego.position, target.center)[0]
-        if distance < max(self.p["blend_min_m"], speed*self.p["blend_time_s"])+8.:
+        required = max(self.p["blend_min_m"], speed*self.p["blend_time_s"])+8.
+        budget = self._navigation_change_budget(scene, source, target, lanes)
+        if budget is not None:
+            if not budget['reachable']:
+                return '导航分流前无可达连续变道窗口，保持车道制动'
+            if budget['preparing']:
+                return '导航连续变道前先沿当前车道降速'
+            required = budget['blend_m']+budget['end_reserve_m']
+        shared = self._interplan_crossable_distance(scene, source, target, lanes, required)
+        if shared is not None:
+            distance = shared
+        if distance < required-1e-7:
             return "目标车道剩余长度不足"
         return None
+
+    def _braking_distance(self, scene, target_speed, braking_bound=None):
+        """Conservative jerk-limited preparation distance, not a control command."""
+        from .stop_control import jerk_limited_speed_transition
+        speed = float(np.linalg.norm(scene.ego.velocity))
+        previous = np.asarray(scene.diagnostics.get('previous_control', [0., 0.]), float)
+        tangent = np.array([np.cos(scene.ego.heading), np.sin(scene.ego.heading)])
+        acceleration = max(float(scene.ego.acceleration @ tangent), float(previous[0]))
+        bound = self.motion_limits['braking'] if braking_bound is None else float(braking_bound)
+        try:
+            profile = jerk_limited_speed_transition(speed, target_speed, acceleration, .1,
+                self.motion_limits['jerk'], bound, max_acceleration=self.motion_limits['maximum_acceleration'])
+        except ValueError:
+            self._braking_profile_s = None
+            return float('inf')
+        self._braking_profile_s = profile['duration_s']
+        return float(profile['distance_upper_m'])
+
+    def _maneuver_speed_cap(self, scene, path):
+        """Use the same center-reference bicycle geometry as the MPC."""
+        from .realtime_solver import bicycle_geometry
+        arc = polyline_lengths(path)
+        ss = spatial_samples(0., arc[-1], .2)
+        points = sample_polyline(path, ss)
+        heading = np.unwrap(np.arctan2(np.gradient(points[:, 1], ss),
+                                      np.gradient(points[:, 0], ss)))
+        curvature = np.gradient(heading, ss)
+        wheelbase, rear = bicycle_geometry(scene.ego.length, scene.ego.wheelbase_m,
+                                            scene.ego.rear_axle_to_center_m)
+        if np.max(np.abs(rear*curvature)) >= 1.:
+            return None
+        steering = np.arctan(wheelbase*curvature/np.sqrt(1.-(rear*curvature)**2))
+        if np.max(np.abs(steering)) > self.motion_limits['steering']*.95:
+            return None
+        rate_per_m = float(np.max(np.abs(np.gradient(steering, ss))))
+        return min(np.sqrt(self.motion_limits['lateral_acceleration']/
+                           max(float(np.max(np.abs(curvature))), 1e-6)),
+                   self.motion_limits['steering_rate']/max(rate_per_m, 1e-6))*.9
+
+    def _navigation_change_budget(self, scene, source, target, lanes):
+        """Allocate a finite pre-junction window among mandatory adjacent moves.
+
+        Only verified interPlan routing can request a shorter spatial blend.
+        The budget includes braking, each actual completion hold and a final
+        reserve; steering/curvature and observed traffic are not relaxed.
+        """
+        intent = self._interplan_navigation(scene, source)
+        if intent is None or target.id != intent.get('next_lane_id'):
+            return None
+        ids = intent.get('pre_branch_lane_ids')
+        counts = intent.get('current_roadblock_remaining_lane_changes')
+        if (not isinstance(ids, list) or len(ids) < 2 or ids[:2] != [source.id, target.id]
+                or len(ids) != len(set(ids)) or not isinstance(counts, dict)
+                or any(key not in lanes or type(counts.get(key)) is not int for key in ids)):
+            return None
+        count = len(ids)-1
+        if intent.get('pre_branch_remaining_lane_changes') != count:
+            raise ValueError('interPlan分流前连续变道数量与原生车道序列不符')
+        pairs = list(zip([lanes[key] for key in ids], [lanes[key] for key in ids[1:]]))
+        if any(b.id not in (a.left, a.right) or self._group(scene, a.id) != self._group(scene, b.id)
+               or counts[b.id] != counts[a.id]-1
+               or not self._shared_crossable(a, b, scene.ego.position) for a, b in pairs):
+            raise ValueError('interPlan连续变道缺少逐步同向可跨共边证据')
+        cached = self.state.get('navigation_budget')
+        if not np.isfinite(list(self.motion_limits.values())).all() or min(self.motion_limits.values()) <= 0.:
+            raise ValueError('连续导航变道需要有限正动力学限值')
+        windows = [self._interplan_crossable_distance(scene, a, b, lanes, self.p['lookahead_m'])
+                   for a, b in pairs]
+        if any(value is None for value in windows):
+            return None
+        window = min(windows)
+        evidence = blake2b(digest_size=16)
+        evidence.update(str((ids, intent['goal_lane_id'], window, scene.ego.heading,
+            scene.rules.get('desired_speed'), self.motion_limits, self.p)).encode('utf-8'))
+        for values in (scene.ego.position, scene.ego.velocity, scene.ego.acceleration,
+                       scene.diagnostics.get('previous_control', [0., 0.])):
+            evidence.update(np.asarray(values, dtype=np.float64).tobytes())
+        evidence.update(scene.drivable.wkb)
+        for identity in ids:
+            native = lanes[identity]
+            evidence.update(np.asarray(native.center, dtype=np.float64).tobytes())
+            evidence.update(np.asarray(native.polygon, dtype=np.float64).tobytes())
+            evidence.update(str((native.width, native.speed_limit, native.boundaries)).encode('utf-8'))
+        signature = evidence.hexdigest()
+        if cached is not None and signature == self.state.get('navigation_budget_signature'):
+            # Exact observed state/map reuse is safe even for a stopped car at
+            # a later timestamp. Moving an extra metre always changes the key.
+            self.state['navigation_budget_time'] = float(scene.time)
+            return cached
+        if not np.isfinite(self.stop_margin_m) or self.stop_margin_m < 0.:
+            raise ValueError('导航分流停车余量必须有限且非负')
+        reserve = scene.ego.length/2+self.stop_margin_m
+        speed = float(np.linalg.norm(scene.ego.velocity))
+        nominal = max(self.p['blend_min_m'], speed*self.p['blend_time_s'])
+        if count == 1 and window >= nominal+8.:
+            return None
+        budget = dict(source_lane_id=source.id, target_lane_id=target.id, goal_lane_id=intent['goal_lane_id'],
+            pre_branch_lane_ids=list(ids), remaining_changes=count, window_m=float(window),
+            window_at_allocation_m=float(window),
+            braking_distance_m=None, blend_m=None, speed_cap_mps=0., reachable=False,
+            braking_profile_seconds=None,
+            end_reserve_m=float(reserve), completion_hold_distance_m=None,
+            braking_bound_mps2=self.motion_limits['maximum_braking'],
+            preparing=False, rejection='insufficient_braking_hold_and_geometric_window')
+        ceiling = min(float(scene.rules.get('desired_speed', speed)), source.speed_limit, target.speed_limit)
+        if (cached is not None and cached['goal_lane_id'] == intent['goal_lane_id']
+                and cached['speed_cap_mps'] > 0.
+                and ids in (cached['pre_branch_lane_ids'], cached['pre_branch_lane_ids'][1:])):
+            # Continue a verified sequence at its previous cap instead of
+            # repeatedly accelerating and braking between neighbouring lanes.
+            ceiling = min(ceiling, cached['speed_cap_mps'])
+        for braking_bound in sorted({self.motion_limits['braking'], self.motion_limits['maximum_braking']}):
+            for candidate_speed in np.arange(np.floor(ceiling/.25)*.25, .24, -.25):
+                braking = self._braking_distance(scene, candidate_speed, braking_bound)
+                hold_distance = count*candidate_speed*self.p['complete_hold_s']
+                blend = min(nominal, (window-braking-hold_distance-reserve)/count)
+                if blend < 3.:
+                    continue
+                caps = []
+                for index, (a, b) in enumerate(pairs):
+                    future = copy(scene); future.ego = copy(scene.ego)
+                    reference = self._continuation(scene, a, lanes)
+                    arc = project_polyline(scene.ego.position, reference)[0]
+                    arc += braking+index*(blend+candidate_speed*self.p['complete_hold_s'])
+                    position = sample_polyline(reference, arc)
+                    heading = project_polyline(position, reference, previous_s=arc)[2]
+                    future.ego.position = position
+                    future.ego.heading = heading
+                    future.ego.velocity = candidate_speed*np.array([np.cos(heading), np.sin(heading)])
+                    future.ego.acceleration = np.zeros(2)
+                    future.ego.lane_id = a.id
+                    path = self._path(future, a, b, lanes, blend_m=blend, extent_m=blend+2.)
+                    ego_arc = project_polyline(future.ego.position, path)[0]
+                    ahead = sample_polyline(path, spatial_samples(ego_arc,
+                        min(polyline_lengths(path)[-1], ego_arc+blend+2.), .2))
+                    cap = self._maneuver_speed_cap(future, ahead)
+                    if cap is None or candidate_speed > cap or not self._road_ok(future, path):
+                        break
+                    caps.append(cap)
+                if len(caps) == count:
+                    budget.update(braking_distance_m=float(braking), blend_m=float(blend),
+                        braking_profile_seconds=self._braking_profile_s,
+                        completion_hold_distance_m=float(hold_distance),
+                        braking_bound_mps2=float(braking_bound), speed_cap_mps=float(candidate_speed),
+                        reachable=True, preparing=bool(speed > candidate_speed+.1), rejection=None)
+                    break
+            if budget['reachable']:
+                break
+        self.state['navigation_budget'] = budget
+        self.state['navigation_budget_time'] = float(scene.time)
+        self.state['navigation_budget_signature'] = signature
+        return budget
+
+    def _refresh_active_budget(self, scene, lanes):
+        budget = self.state.get('navigation_budget')
+        if budget is None:
+            return
+        ids = budget['pre_branch_lane_ids']
+        if (scene.scenario != 'interplan' or any(key not in lanes for key in ids)
+                or budget['goal_lane_id'] != scene.diagnostics.get('mission_goal_lane_id')):
+            self.state['navigation_budget'] = None
+            return
+        windows = [self._interplan_crossable_distance(scene, lanes[a], lanes[b], lanes, self.p['lookahead_m'])
+                   for a, b in zip(ids, ids[1:])]
+        if any(value is None for value in windows):
+            self.state['navigation_budget'] = None
+            return
+        budget['window_m'] = float(min(windows))
+        distance = self._braking_distance(scene, budget['speed_cap_mps'], budget['braking_bound_mps2'])
+        budget['braking_distance_m'] = float(distance) if np.isfinite(distance) else None
+        if not np.isfinite(distance):
+            budget.update(speed_cap_mps=0., reachable=False,
+                          rejection='observed_initial_acceleration_not_viable')
+        elif distance+budget['end_reserve_m'] > budget['window_m']:
+            budget.update(speed_cap_mps=0., reachable=False,
+                          rejection='observed_window_no_longer_stoppable')
+        self.state['navigation_budget_time'] = float(scene.time)
 
     def _navigation_change_needed(self, scene, source, target, lanes):
         """当前车道无法继续既定导航时，优先选择可接入的合法邻道。"""
@@ -326,7 +675,7 @@ class LocalReferenceManager:
                 "predicted_min_gap_m": None if not np.isfinite(predicted_gap) else predicted_gap,
                 "rejection": rejection}
 
-    def _path(self, scene, source, target, lanes):
+    def _path(self, scene, source, target, lanes, *, blend_m=None, extent_m=None):
         """五次分段横向插值，终端沿目标中心线延伸，不指定到达时刻。"""
         reference = self._continuation(scene, source, lanes)
         if target is source:
@@ -339,8 +688,13 @@ class LocalReferenceManager:
                                                   heading=scene.ego.heading)
         total = polyline_lengths(reference)[-1]
         speed = float(np.linalg.norm(scene.ego.velocity))
-        blend = max(self.p["blend_min_m"], speed*self.p["blend_time_s"])
-        end = min(total, ego_s+self.p["lookahead_m"])
+        if blend_m is None:
+            budget = self._navigation_change_budget(scene, source, target, lanes)
+            blend = (budget['blend_m'] if budget is not None and budget['reachable'] else
+                     max(self.p["blend_min_m"], speed*self.p["blend_time_s"]))
+        else:
+            blend = float(blend_m)
+        end = min(total, ego_s+(self.p["lookahead_m"] if extent_m is None else extent_m))
         ss = spatial_samples(max(0.,ego_s-15.),end,self.p['sample_m'],
                              anchors=(ego_s,ego_s+blend))
         base = sample_polyline(reference, ss)
@@ -371,7 +725,23 @@ class LocalReferenceManager:
         # 车道宽度或弯道半径变化时，终端继续精确目标车道，而非固定横向偏移。
         after = relative >= terminal
         offsets[after] = target_d[after]
-        return clean_polyline(base+normals*offsets[:, None])
+        path = clean_polyline(base+normals*offsets[:, None])
+        if (scene.scenario == 'interplan' and target is not source
+                and extent_m is None
+                and self._interplan_chain(scene, target, lanes) is not None
+                and relative[-1] >= terminal-1e-7):
+            # The lateral transition has finished. Follow the target's native
+            # route through its connector instead of ending at the source's
+            # junction boundary. This tail never extends the crossing window.
+            tail_s, _, _ = project_polyline(path[-1], target_reference,
+                previous_s=target_ego_s, window=float(self.p['lookahead_m'])+20.)
+            residual = float(np.linalg.norm(path[-1]-sample_polyline(target_reference, tail_s)))
+            tail_end = min(polyline_lengths(target_reference)[-1], target_ego_s+self.p['lookahead_m'])
+            if residual <= .5 and tail_end > tail_s+1e-7:
+                tail = sample_polyline(target_reference,
+                    spatial_samples(tail_s, tail_end, self.p['sample_m']))
+                path = clean_polyline(np.vstack((path, tail[1:])))
+        return path
 
     def _road_ok(self, scene, path):
         if len(path)<2:
@@ -388,7 +758,19 @@ class LocalReferenceManager:
         corners = np.stack((positions[:, 0, None]+c*local[:, 0]-s*local[:, 1],
                             positions[:, 1, None]+s*local[:, 0]+c*local[:, 1]), axis=-1)
         bodies = polygons(corners)
-        if not np.all(covers(scene.drivable.buffer(self.p["geometry_margin_m"]), bodies)):
+        road = None
+        if scene.scenario == 'interplan':
+            key = (blake2b(scene.drivable.wkb, digest_size=16).digest(), self.p['geometry_margin_m'])
+            road = self._prepared_roads.get(key)
+        if road is None:
+            road = scene.drivable.buffer(self.p['geometry_margin_m'])
+            if scene.scenario == 'interplan':
+                import shapely
+                shapely.prepare(road)
+                if len(self._prepared_roads) > 4:
+                    self._prepared_roads.clear()
+                self._prepared_roads[key] = road
+        if not np.all(covers(road, bodies)):
             return False
         lo = np.min(corners, axis=(0, 1)); hi = np.max(corners, axis=(0, 1))
         lines = []
@@ -418,6 +800,17 @@ class LocalReferenceManager:
                 "candidates": [],
                 "selection_wall_s": perf_counter()-started})
         phase = self.state["phase"]
+        if phase in ('initiate', 'hold'):
+            self._refresh_active_budget(scene, lanes)
+        if phase not in ('initiate', 'hold'):
+            intent = self._interplan_navigation(scene, current)
+            next_lane = lanes.get(intent.get('next_lane_id')) if intent is not None else None
+            if next_lane is not None:
+                budget = self._navigation_change_budget(scene, current, next_lane, lanes)
+                if budget is None:
+                    self.state['navigation_budget'] = None
+            else:
+                self.state['navigation_budget'] = None
         if phase in ("initiate", "hold"):
             target = lanes.get(self.state["target_lane_id"])
             source = lanes.get(self.state["source_lane_id"])
@@ -486,8 +879,15 @@ class LocalReferenceManager:
         selected = current
         chosen_source = ("navigation_initialization_recovery" if
             scene.diagnostics.get('navigation_initialization',{}).get('status') in ('active','reference_only_unverified') else "navigation")
+        budget = self.state.get('navigation_budget')
+        if budget is not None and (budget['preparing'] or not budget['reachable']):
+            chosen_source = 'navigation_speed_preparation'
+        intent = self._interplan_navigation(scene, current)
+        navigation_sequence = (intent is not None and intent.get('next_lane_id') in lanes
+            and intent['remaining_lane_changes'] > 0)
         can_change = (self.state["last_completed_at"] is None
-                      or scene.time-self.state["last_completed_at"]>=self.p["dwell_s"])
+                      or scene.time-self.state["last_completed_at"]>=self.p["dwell_s"]
+                      or navigation_sequence)
         can_change = can_change and (self.state.get("last_cancelled_at") is None
                                     or scene.time-self.state["last_cancelled_at"]>=self.p["dwell_s"])
         candidate_due = (self.state.get("last_candidate_time") is None
@@ -566,5 +966,6 @@ class LocalReferenceManager:
             "reference_geometry": ("quintic_lane_change" if self.state["phase"] in ("initiate", "hold")
                                    else "connected_lane_center_with_mpc_offset_recovery"),
             "candidates": candidates,
+            "navigation_lane_change_budget": deepcopy(self.state.get('navigation_budget')),
             "candidate_evaluated_at": self.state.get("last_candidate_time"),
             "event": event, "selection_wall_s": perf_counter()-started})

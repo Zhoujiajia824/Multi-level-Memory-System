@@ -77,9 +77,43 @@ def _selected_signature(scene, actors):
     return hashlib.sha256(raw).hexdigest()
 
 
-def select_perception_objects(scene, config=None):
+def _borrowing_scope_authority(scene):
+    """Role/domain metadata is separate from reusable actor prediction state."""
+    contract=scene.diagnostics.get('interplan_borrowing',{}) if scene.scenario=='interplan' else {}
+    if (not isinstance(contract,dict) or contract.get('active') is not True
+            or not (contract.get('gap_accepted') is True or contract.get('already_committed') is True)
+            or contract.get('request_phase')=='proposal'):
+        return None
+    registration=contract.get('registration',{})
+    keys=('maneuver_id','source_route_points','source_lane_ids','source_anchor_lane_id',
+          'borrowed_lane_ids','additional_same_direction_lane_ids','entry_s','pass_s','return_s',
+          'max_lateral_m','body_margin_m','side','lateral_extent_m')
+    data={key:registration.get(key) for key in keys}
+    def numeric(value):
+        if isinstance(value,np.ndarray):return value.tolist()
+        if isinstance(value,np.generic):return value.item()
+        raise TypeError('Borrowing role identity contains unsupported geometry')
+    return hashlib.sha256(json.dumps(data,sort_keys=True,allow_nan=False,
+        separators=(',',':'),default=numeric).encode('utf-8')).hexdigest()
+
+
+def select_perception_objects(scene, config=None, *, for_planning=False):
     """选择全部当前候选，既不预测未来，也不恢复已被上游删除的真值。"""
     previous = scene.diagnostics.get('perception_scope')
+    if isinstance(previous,dict) and previous.get('borrowing_scope_authority')!=_borrowing_scope_authority(scene):
+        raise ValueError('借道角色授权发生变化，须从完整冻结帧重新构建感知范围')
+    if (isinstance(previous,dict) and previous.get('purpose')=='planning_with_borrowing_hazards'
+            and not for_planning):
+        # Planning-only oncoming observations are never silently promoted to
+        # the model's fixed lane/BEV input. Reconstruct its standard subset.
+        standard=set(previous['standard_selected_ids'])
+        actors=[actor for actor in scene.actors if actor.id in standard]
+        if {actor.id for actor in actors}!=standard:
+            raise ValueError('借道内部规划场景缺少原帧模型候选')
+        diagnostic=dict(scene.diagnostics)
+        for key in ('perception_scope','planning_hazard_scope','road_rule_observations'):
+            diagnostic.pop(key,None)
+        return select_perception_objects(replace(scene,actors=actors,diagnostics=diagnostic),config)
     attention_options=(config or {}).get('planning_objects')
     if attention_options is None:
         attention_options=previous.get('attention_policy',{}) if isinstance(previous,dict) else {}
@@ -148,14 +182,42 @@ def select_perception_objects(scene, config=None):
         selection_rule='all_lane_scope_objects_union_current_visible_bev_dynamic_body_intersection',
         limitation='本帧已观测候选；BEV内不判断遮挡，不代表自车可驶入其车道；不读取隐藏未来')
     diagnostic['selected_input_signature'] = _selected_signature(scene, selected)
+    authority=_borrowing_scope_authority(scene)
+    if authority is not None:diagnostic['borrowing_scope_authority']=authority
     return selected, diagnostic
 
 
-def perception_scene(scene, config=None):
+def perception_scene(scene, config=None, *, for_planning=False):
     """返回独立候选列表，完整审计快照和对象状态不被原地改写。"""
-    selected, diagnostic = select_perception_objects(scene, config)
+    hazard_ids,evidence=set(),{}
+    if for_planning:
+        from .borrowing_contract import borrowing_hazard_ids
+        hazard_ids,evidence=borrowing_hazard_ids(scene,config)
+    selected, diagnostic = select_perception_objects(scene, config, for_planning=bool(hazard_ids))
+    if for_planning:
+        if hazard_ids:
+            available={actor.id:actor for actor in scene.actors}
+            missing=set(hazard_ids)-set(available)
+            if missing:
+                raise ValueError('借道危险例外只能使用当前已观察对象：'+','.join(sorted(missing)))
+            standard=diagnostic.get('standard_selected_ids',diagnostic['selected_ids'])
+            selected=sorted({actor.id:actor for actor in [*selected,*[available[key] for key in hazard_ids]]}.values(),
+                            key=lambda actor:actor.id)
+            diagnostic=deepcopy(diagnostic)
+            diagnostic.update(purpose='planning_with_borrowing_hazards',standard_selected_ids=list(standard),
+                planning_only_ids=sorted(set(hazard_ids)-set(standard)),
+                borrowing_hazard_ids=sorted(hazard_ids),borrowing_hazard_scope=evidence,
+                selected_ids=[actor.id for actor in selected],selected_count=len(selected))
+            for actor in selected:
+                row=diagnostic['objects'].setdefault(actor.id,dict(roles=[],memberships={},sources=[]))
+                if actor.id in hazard_ids and 'borrowing_hazard' not in row['sources']:
+                    row['sources'].append('borrowing_hazard')
+            diagnostic['excluded']=[row for row in diagnostic['excluded'] if row['id'] not in hazard_ids]
+            diagnostic['selected_input_signature']=_selected_signature(scene,selected)
     diagnostics = {**scene.diagnostics, 'object_scope': deepcopy(diagnostic['lane_scope']),
                    'perception_scope': deepcopy(diagnostic)}
     # 新的候选比常规车道范围更宽，必须重新冻结同一帧路权输入；不能沿用旧窄集合。
     diagnostics.pop('road_rule_observations', None)
+    if diagnostic.get('purpose')=='planning_with_borrowing_hazards':
+        diagnostics['planning_hazard_scope']=deepcopy(diagnostic['borrowing_hazard_scope'])
     return replace(scene, actors=selected, diagnostics=diagnostics), diagnostic

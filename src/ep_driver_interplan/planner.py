@@ -79,7 +79,18 @@ class EPPlanInterplanPlanner(AbstractPlanner):
             raise
 
     def _compute(self, current_input):
-        scene = self.adapter.snapshot(current_input)
+        try:
+            scene = self.adapter.snapshot(current_input)
+        except Exception as exc:
+            try:
+                diagnostic = getattr(self.adapter, 'failure_diagnostics', lambda: {})()
+                diagnostic.update(error_type=type(exc).__name__, error=str(exc),
+                                  exposed_to_model=False, official_score_modified=False)
+                with (self.run_dir / 'input_adapter_failure.json').open('x', encoding='utf-8') as stream:
+                    json.dump(diagnostic, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            except Exception:
+                pass  # Preserve the original failure, including if archiving fails.
+            raise
         plan = self.pipeline.step(scene)
         if plan.frame_id != scene.frame_id or abs(plan.time - scene.time) > 1e-8:
             raise ValueError("Numerical result belongs to a different simulation source frame")
@@ -96,7 +107,10 @@ class EPPlanInterplanPlanner(AbstractPlanner):
                 time_point=TimePoint(row["time_us"]), vehicle_parameters=vehicle,
                 angular_vel=row["angular_velocity"], angular_accel=row["angular_acceleration"],
                 tire_steering_rate=row["tire_steering_rate"]))
-        return InterpolatedTrajectory(states)
+        trajectory = InterpolatedTrajectory(states)
+        if hasattr(self.adapter, 'register_borrowing_plan'):
+            self.adapter.register_borrowing_plan(scene, plan)
+        return trajectory
 
     def close(self):
         pipeline = getattr(self, "pipeline", None)

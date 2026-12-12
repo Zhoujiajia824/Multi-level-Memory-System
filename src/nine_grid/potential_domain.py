@@ -95,7 +95,8 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
     parts = []
     selected = set()
     connections = set()
-    for trace in traces.values():
+    chain_overlays = {}
+    for role, trace in traces.items():
         if trace is None:
             continue
         if trace.get('validated_corridor') is not None:
@@ -108,15 +109,24 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
             connections.update((link['from_lane_id'],link['to_lane_id'])
                                for link in trace.get('navigation_connections', []))
             continue
-        for identity in trace['lane_ids']:
-            if identity in selected or identity not in cache:
+        native_polygons, native_bands = [], []
+        for identity in dict.fromkeys(trace['lane_ids']):
+            if identity not in cache:
                 continue
             lane, polygon, center = cache[identity]
-            # 宽大的交叉口地图面不能授权横向支路。保留真实多边形与车道宽带的交集。
-            part = polygon.intersection(center.buffer(float(lane.width)/2, cap_style=2))
-            if not part.is_empty:
-                parts.append(part)
-                selected.add(identity)
+            native_polygons.append(polygon)
+            native_bands.append(center.buffer(float(lane.width)/2, cap_style=2))
+            selected.add(identity)
+        if native_polygons:
+            # 原生地图段的面边界和baseline端点不一定在同一断面：合法
+            # 连接处可以仍位于前段面内、却已进入后段baseline的纵向范围，
+            # 也可能相反。逐段先相交会在这种过渡处人为切出缺口。
+            # 只在同一已验证拓扑链内先合并面和宽带，再求交；既不扩张
+            # 原地图，也不把其他路口支路或不可跨越邻道纳入势场。
+            part, _, overlay = _clip_lane_domain(native_bands, shapely.union_all(native_polygons))
+            parts.append(part)
+            if overlay['applied']:
+                chain_overlays[role] = overlay
         # 仅加入该角色链实际经过的、已独立复核的导航曲线窄带。
         # 不能并入全部导航支路，不能用整个路口面替代车道域。
         for connection in trace.get('navigation_connections', []):
@@ -128,7 +138,7 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
         raise ValueError('势场缺少已确认的当前车道几何，不能使用整个可行驶地图代替')
     domain, intersection_type, repair = _clip_lane_domain(parts, scene.drivable)
     return domain, {
-        'version': 'lane-potential-domain-1.2',
+        'version': 'lane-potential-domain-1.3',
         'lane_ids': sorted(selected),
         'chains': {side: None if trace is None else trace['lane_ids'] for side, trace in traces.items()},
         'current_lane_association': (traces['center'].get('current_lane_association')
@@ -141,9 +151,10 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
         'domain_registration_is_vehicle_safety_certificate': False,
         'adjacent_permissions': permissions,
         'navigation_connections': [{'from_lane_id': pair[0], 'to_lane_id': pair[1]} for pair in sorted(connections)],
-        'geometry': 'union(actual_lane_polygon intersect centerline_half_width_band;confirmed_traversed_navigation_connection_band) intersect drivable',
+        'geometry': 'union(per_role_chain(union(actual_lane_polygons) intersect union(native_centerline_half_width_bands));confirmed_traversed_navigation_connection_band) intersect drivable',
         'intersection_type': intersection_type, 'domain_type': domain.geom_type,
         'numeric_overlay': repair,
+        'chain_numeric_overlays': chain_overlays,
         'area_policy': 'exact_polygonal_components;zero_area_lines_and_points_excluded;no_buffer_or_expansion',
         'outside': 'undefined; rejected_by_domain_constraint',
         'map_extension_front_m': float(front_m), 'map_extension_rear_m': float(rear_m),
