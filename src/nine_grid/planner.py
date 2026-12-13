@@ -808,6 +808,20 @@ class Planner:
         lead_rear=np.full(n+1,np.inf);lead_speed=np.zeros(n+1);lead_ids=[None]*(n+1)
         lead_classification=[];following_candidates=[]
         candidate_following=self.config.get('platform')=='interplan'
+        following_context=None;hard_follow_reference=None
+        hard_follow_chart_evidence={'policy':'original_tracking_chart','native_source_verified':False}
+        if candidate_following:
+            from .interplan_execution_constraints import (verified_native_source_following_chart,
+                native_candidate_following_candidates)
+            following_context=dict(frame_id=scene.frame_id,time=float(scene.time),source_lane_id=scene.ego.lane_id,
+                keeping_source_lane=bool(borrowing_selection is None and not required_navigation
+                    and not selection.diagnostics.get('maneuver_active',False)),
+                active_goal_present=active_goal is not None,
+                goal_target_lane_id=None if active_goal is None else active_goal.get('target_lane_id'))
+            hard_follow_world,hard_follow_chart_evidence=verified_native_source_following_chart(
+                scene,reference,origin,angle,following_context)
+            if hard_follow_world is not None:
+                hard_follow_reference=world_to_ego(hard_follow_world,origin,angle)
         stationary_speed=float(self.config.get('prediction',{}).get('low_speed_mps',.3))
         follow_initial_d=0.
         follow_recovery_length=float(p.get('tracking_recovery_distance_m',15.))
@@ -856,6 +870,30 @@ class Planner:
             lead_rear[mask]=rear_s[mask]
             lead_speed[mask]=np.maximum(0.,sample[mask,3]*np.cos(phi[mask]))
             for index in np.flatnonzero(mask):lead_ids[index]=actor.id
+        # The goal-derived channel above keeps all existing soft speed and
+        # headway costs. Only verified ordinary source-lane hard following
+        # uses the same native physical ruler as the execution forecast.
+        hard_following_candidates=following_candidates
+        if hard_follow_reference is not None:
+            hard_following_candidates=[]
+            hard_s0=float(_path_projection(initial[None,:2],hard_follow_reference)[0][0])
+            hard_chart_length=float(polyline_lengths(hard_follow_reference)[-1])
+            for actor,sample,_ in targets:
+                actor_s,offset,actor_tangent,_=_path_projection(sample[:,:2],hard_follow_reference)
+                if actor_s[0]<=hard_s0:continue
+                phi=sample[:,2]-np.arctan2(actor_tangent[:,1],actor_tangent[:,0])
+                along=(actor.radius or actor.width/2) if actor.kind=='pedestrian' else actor.length/2*np.abs(np.cos(phi))+actor.width/2*np.abs(np.sin(phi))
+                across=(actor.radius or actor.width/2) if actor.kind=='pedestrian' else actor.length/2*np.abs(np.sin(phi))+actor.width/2*np.abs(np.cos(phi))
+                longitudinal_speed=sample[:,3]*np.cos(phi);lateral_speed=sample[:,3]*np.sin(phi)
+                stationary=(sample[:,3]<=stationary_speed)|(actor.kind=='static_obstacle')
+                spatial=(np.linalg.norm(offset,axis=1)<=across+scene.ego.width/2+clearance)&(actor_s>hard_s0)
+                chart_covered=~((actor_s>=hard_chart_length-1e-7)&(np.einsum('ni,ni->n',offset,actor_tangent)>1e-7))
+                actor_d=np.einsum('ni,ni->n',offset,np.c_[-actor_tangent[:,1],actor_tangent[:,0]])
+                hard_following_candidates.append(dict(id=actor.id,actor_s=actor_s,actor_d=actor_d,
+                    along=along,across=across,eligible=spatial&(stationary|(longitudinal_speed>np.abs(lateral_speed)))&chart_covered,
+                    stationary=stationary,speed=np.maximum(0.,longitudinal_speed),
+                    motion_eligible=stationary|(longitudinal_speed>np.abs(lateral_speed)),
+                    current_front=True,chart_covered=chart_covered))
         def following_speed(ss, indices, candidate_rear=lead_rear, candidate_speed=lead_speed):
             net_gap=candidate_rear[indices]-np.asarray(ss)-scene.ego.length/2
             return _following_speed_with_slope(net_gap,candidate_speed[indices],follow_gap,headway,terminal_braking)
@@ -1052,9 +1090,10 @@ class Planner:
             execution_engine=ExecutionResponseConstraints(scene=scene,config=self.config,origin=origin,angle=angle,
                 step_s=dt,substeps=self.substeps,road=road,boundary=boundary,potential_geometry=potential_geometry,
                 reference=reference,global_reference=global_reference,guide_world=seed_world,
-                following_candidates=following_candidates,predictions=predictions,physical_lines=physical_lines,
+                following_candidates=hard_following_candidates,predictions=predictions,physical_lines=physical_lines,
                 body_vertices=body_vertices,clearance=actor_clearance,follow_gap=follow_gap,
-                stop_local=stop_local,max_speed=max_speed,borrowing=execution_borrowing)
+                stop_local=stop_local,max_speed=max_speed,borrowing=execution_borrowing,
+                following_context=following_context)
 
         def dense_check(controls,dense):
             """按物理子步重积分；周车仅在原预测样本之间插值，不读取真实未来。"""
@@ -1118,6 +1157,20 @@ class Planner:
                 trajectory_leads=candidate_following_leads(states,follow_s,follow_d,follow_tangent,
                     scene.ego.length,scene.ego.width,following_candidates,clearance_m=actor_clearance)
                 current_lead_rear,current_lead_speed=trajectory_leads['lead_rear'],trajectory_leads['lead_speed']
+            hard_trajectory_leads=trajectory_leads
+            hard_current_s=s;hard_current_lead_rear=current_lead_rear;hard_current_lead_speed=current_lead_speed
+            hard_follow_jac=lambda c:c['sj']
+            if hard_follow_reference is not None:
+                hard_s,hard_residual,hard_tangent,hard_interior=_path_projection(states[:,:2],hard_follow_reference)
+                hard_d=np.einsum('ni,ni->n',hard_residual,np.c_[-hard_tangent[:,1],hard_tangent[:,0]])
+                hard_candidates=native_candidate_following_candidates(states,hard_s,hard_d,hard_tangent,
+                    scene.ego.length,scene.ego.width,hard_following_candidates,
+                    source_s=hard_s0,clearance_m=actor_clearance)
+                hard_trajectory_leads=candidate_following_leads(states,hard_s,hard_d,hard_tangent,
+                    scene.ego.length,scene.ego.width,hard_candidates,clearance_m=actor_clearance)
+                hard_current_lead_rear=hard_trajectory_leads['lead_rear']
+                hard_current_lead_speed=hard_trajectory_leads['lead_speed'];hard_current_s=hard_s[1:]
+                hard_follow_jac=lambda c:np.einsum('ni,nij->nj',hard_tangent[1:],c['sens'][:,:2])*hard_interior[1:,None]
             navigation_s,_,navigation_tangent,navigation_interior=_path_projection(current[:,:2],global_reference)
             vertices=body_vertices(current,scene.ego.length,scene.ego.width);polygons=shapely.polygons(vertices)
             fullbody_road_gap=(signed_body_road_clearance(polygons,road,boundary)
@@ -1166,14 +1219,14 @@ class Planner:
                 factor=np.sqrt(float(weight)/n)/scale
                 residuals.append(np.asarray(value)*factor);jacobians.append((jac,factor))
                 components[name]=components.get(name,0.)+float(weight)*float(np.sum(np.asarray(value)**2))/n/scale**2
-            def penalty(name,margin,jac,scale=1.,constraint_margin=None):
+            def penalty(name,margin,jac,scale=1.,constraint_margin=None,constraint_jac=None):
                 # 正部平方在零点一阶连续；穿透时保留几何导数，不使用截断APF的零梯度。
                 margin=np.asarray(margin);active=margin<0.
                 derivative=lambda c:(jac(c) if callable(jac) else np.asarray(jac))*active[:,None]
                 residual('penalty_'+name,np.minimum(margin,0.),derivative,penalties.get(name,100.),scale)
                 hard_margin=margin if constraint_margin is None else np.asarray(constraint_margin)
                 hard_row_minima[name]=min(hard_row_minima.get(name,float('inf')),float(np.min(hard_margin)))
-                rows.append(jac);lower.append(-hard_margin);upper.append(np.full(len(margin),np.inf))
+                rows.append(jac if constraint_jac is None else constraint_jac);lower.append(-hard_margin);upper.append(np.full(len(margin),np.inf))
                 if merit_units is not None:
                     unit=(scales['position_m']**2 if name=='tracking_corridor' else
                           scales['position_m'] if name in ('road_clearance','potential_domain','actor_clearance',
@@ -1407,14 +1460,25 @@ class Planner:
                 minima.append(float(gap.min()))
             # 时域末端仍保留停车空间。车体前缘而非中心到障碍物的距离。
             terminal_margins=[]
-            if np.isfinite(current_lead_rear[-1]):
-                gap_end=current_lead_rear[-1]-s[-1]-scene.ego.length/2-follow_gap
-                stopping_difference=max(0.,(current[-1,3]**2-current_lead_speed[-1]**2)/(2*terminal_braking))
-                terminal_gap=gap_end-stopping_difference
+            soft_follow_terminal=bool(np.isfinite(current_lead_rear[-1]))
+            hard_follow_terminal=bool(np.isfinite(hard_current_lead_rear[-1]))
+            if soft_follow_terminal or hard_follow_terminal:
+                # Keep the original goal-derived penalty and its derivative.
+                # Only the hard row/acceptance margin uses the verified ruler.
+                soft_terminal_gap=(current_lead_rear[-1]-s[-1]-scene.ego.length/2-follow_gap
+                    -max(0.,(current[-1,3]**2-current_lead_speed[-1]**2)/(2*terminal_braking))) if soft_follow_terminal else 0.
+                terminal_gap=(hard_current_lead_rear[-1]-hard_current_s[-1]-scene.ego.length/2-follow_gap
+                    -max(0.,(current[-1,3]**2-hard_current_lead_speed[-1]**2)/(2*terminal_braking))) if hard_follow_terminal else 1e6
                 def terminal_follow_jac(c):
+                    if not soft_follow_terminal:return np.zeros((1,2*n))
                     dv=current[-1,3]/terminal_braking if current[-1,3]>current_lead_speed[-1] else 0.
                     return (-c['sj'][-1]-dv*c['sens'][-1,3])[None,:]
-                penalty('terminal_stopping',np.array([terminal_gap]),terminal_follow_jac)
+                def hard_terminal_follow_jac(c):
+                    if not hard_follow_terminal:return np.zeros((1,2*n))
+                    dv=current[-1,3]/terminal_braking if current[-1,3]>hard_current_lead_speed[-1] else 0.
+                    return (-hard_follow_jac(c)[-1]-dv*c['sens'][-1,3])[None,:]
+                penalty('terminal_stopping',np.array([soft_terminal_gap]),terminal_follow_jac,
+                    constraint_margin=np.array([terminal_gap]),constraint_jac=hard_terminal_follow_jac)
                 terminal_margins.append(terminal_gap)
             if stop_local is not None:
                 terminal_gap=float(gap[-1]-current[-1,3]**2/(2*terminal_braking))
@@ -1493,6 +1557,9 @@ class Planner:
                 following_channel=(None if trajectory_leads is None else dict(
                     policy='candidate_body_stationary_release',lead_ids=trajectory_leads['lead_ids'],
                     released_stationary_ids_per_step=trajectory_leads['released_stationary_ids_per_step'])),
+                hard_following_channel=(None if hard_trajectory_leads is None else dict(
+                    policy=hard_follow_chart_evidence['policy'],lead_ids=hard_trajectory_leads['lead_ids'],
+                    released_stationary_ids_per_step=hard_trajectory_leads['released_stationary_ids_per_step'])),
                 safety_feasible=bool(safety_feasible),maneuver_feasible=maneuver_feasible,
                 dense_validation=dense,is_brake=bool(is_brake),
                 execution_constraints=execution_constraints,
@@ -1989,6 +2056,8 @@ class Planner:
                 reference='reviewed_out_pass_return_path_not_lane_center',
                 base_error_m=float(p.get('tracking_max_error_m',.25)),braking_excluded=True),
             'following_channel':accepted.get('following_channel'),
+            'hard_following_channel':accepted.get('hard_following_channel'),
+            'hard_following_chart':hard_follow_chart_evidence,
             'interplan_borrowing_approach':(None if approach is None else dict(deepcopy(approach),
                 physical_lane_ids=sorted(approach_lane_ids),
                 physical_domain='confirmed_normal_native_lane_faces_and_navigation_connections',

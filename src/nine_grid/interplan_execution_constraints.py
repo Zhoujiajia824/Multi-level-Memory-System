@@ -20,6 +20,42 @@ from .realtime_solver import circle_gap,rectangle_gap
 from .tracking_reserve import signed_body_road_clearance
 
 
+def native_candidate_following_candidates(states,ego_s,ego_d,reference_tangent,
+        ego_length,ego_width,candidates,*,source_s,clearance_m=0.):
+    """Admit candidate-body overlap without mutating source/cache evidence.
+
+    This only supplements a verified native hard-following table. The source
+    front and motion qualifications stay mandatory. Original eligible moving
+    leads remain eligible when a candidate moves away; stationary release is
+    still performed by candidate_following_leads using its source evidence.
+    Endpoint-uncovered actors cannot acquire a fabricated lead position: they
+    enter only the separate conservative coverage obligation.
+    """
+    states=np.asarray(states,float);offset=np.asarray(ego_d,float)
+    tangent=np.asarray(reference_tangent,float)
+    own_axis=np.c_[np.cos(states[:,2]),np.sin(states[:,2])]
+    cosine=np.einsum('ni,ni->n',own_axis,tangent)
+    sine=own_axis[:,1]*tangent[:,0]-own_axis[:,0]*tangent[:,1]
+    own_across=.5*(float(ego_length)*np.abs(sine)+float(ego_width)*np.abs(cosine))
+    count=len(states);result=[]
+    for candidate in candidates:
+        def flags(name,default=False):
+            value=np.asarray(candidate.get(name,np.full(count,default)))
+            if value.shape!=(count,) or value.dtype.kind!='b':
+                raise ValueError('Native following '+name+' must be explicit flags on the candidate grid')
+            return value
+        eligible=flags('eligible');motion=flags('motion_eligible');covered=flags('chart_covered')
+        current_front=candidate.get('current_front',False)
+        if not isinstance(current_front,(bool,np.bool_)):
+            raise ValueError('Native following current_front must be source-bound boolean evidence')
+        lateral_overlap=np.abs(np.asarray(candidate['actor_d'])-offset)<=np.asarray(candidate['across'])+own_across+float(clearance_m)
+        extra=bool(current_front)&(np.asarray(candidate['actor_s'])>float(source_s))&motion&lateral_overlap
+        row=dict(candidate,eligible=eligible|(extra&covered))
+        if 'coverage_eligible' in candidate:row['coverage_eligible']=flags('coverage_eligible')|extra
+        result.append(row)
+    return result
+
+
 def verified_return_following_chart(scene):
     """Use only an observed, frozen native source chart for an early return.
 
@@ -64,6 +100,64 @@ def verified_return_following_chart(scene):
     return route,dict(evidence,verified=True,source_lane_ids=list(ids),
         maneuver_id=registration['maneuver_id'],source_route_unchanged=True,
         actual_source_station_m=float(station),tracking_or_permission_changed=False)
+
+
+def verified_native_source_following_chart(scene,reference,origin,angle,context=None):
+    """A source-bound hard-following ruler for explicit ordinary lane keeping.
+
+    Only the named public native chain is used. In particular an uncovered
+    public-route tail is not extrapolated, and an actual lane-change reference
+    cannot be replaced by a source-lane ruler. This never changes a soft cost,
+    tracking reference, map domain, target or permission.
+    """
+    evidence=dict(policy='original_tracking_chart',native_source_verified=False)
+    if scene.scenario!='interplan' or not isinstance(context,dict) or context.get('keeping_source_lane') is not True:
+        return None,dict(evidence,reason='not_explicit_source_lane_keeping')
+    if (context.get('frame_id')!=scene.frame_id or context.get('time')!=scene.time
+            or context.get('source_lane_id')!=scene.ego.lane_id):
+        return None,dict(evidence,reason='source_lane_follow_context_not_current')
+    if type(context.get('active_goal_present')) is not bool:
+        return None,dict(evidence,reason='source_lane_follow_goal_identity_missing')
+    for key in ('interplan_borrowing','interplan_borrowing_proposal'):
+        borrowing=scene.diagnostics.get(key)
+        if isinstance(borrowing,dict) and (borrowing.get('registration') or borrowing.get('available') or borrowing.get('active')):
+            return None,dict(evidence,reason='reviewed_borrowing_chart_kept')
+    ids=scene.route_lane_ids;lanes={lane.id:lane for lane in scene.lanes}
+    if (not isinstance(ids,list) or not ids or len(set(ids))!=len(ids)
+            or scene.ego.lane_id not in ids or any(key not in lanes for key in ids)):
+        return None,dict(evidence,reason='public_native_source_chain_unavailable')
+    target=(context.get('goal_target_lane_id') if context['active_goal_present'] else scene.ego.lane_id)
+    if not isinstance(target,str) or target not in ids[ids.index(scene.ego.lane_id):]:
+        return None,dict(evidence,reason='goal_not_on_current_native_forward_chain')
+    for first,second in zip(ids,ids[1:]):
+        if (second not in lanes[first].successors
+                or np.linalg.norm(lanes[first].center[-1]-lanes[second].center[0])>2.):
+            return None,dict(evidence,reason='public_native_source_chain_not_connected')
+    faces=[Polygon(lanes[key].polygon) for key in ids]
+    if (scene.drivable is None or not scene.drivable.is_valid or scene.drivable.is_empty
+            or any(not face.is_valid or face.is_empty for face in faces)):
+        return None,dict(evidence,reason='public_native_source_geometry_invalid')
+    try:source=shapely.union_all(faces).intersection(scene.drivable)
+    except shapely.errors.GEOSException:
+        return None,dict(evidence,reason='public_native_source_overlay_unverified')
+    route=clean_polyline(np.vstack([lanes[key].center for key in ids]))
+    native_line=LineString(route)
+    if native_line.is_ring or not native_line.is_simple:
+        return None,dict(evidence,reason='native_source_chart_repeats_or_intersects')
+    if not covers_at_coordinate_precision(source,native_line):
+        return None,dict(evidence,reason='native_source_chart_not_covered')
+    if not covers_at_coordinate_precision(source,LineString(ego_to_world(reference,origin,angle))):
+        return None,dict(evidence,reason='tracking_leaves_native_source_faces')
+    body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
+    if not covers_at_coordinate_precision(source,body):
+        return None,dict(evidence,reason='actual_body_not_in_native_source_faces')
+    _,_,heading=project_polyline(scene.ego.position,route,heading=scene.ego.heading)
+    if math.cos(float(heading-scene.ego.heading))<=0.:
+        return None,dict(evidence,reason='actual_heading_not_native_source_direction')
+    return route,dict(policy='verified_current_native_source_lane_chart',native_source_verified=True,
+        source_frame_id=scene.frame_id,source_time=float(scene.time),source_lane_id=scene.ego.lane_id,
+        source_lane_ids=list(ids),goal_target_lane_id=target,source='named_public_native_centrelines_only',
+        tracking_soft_cost_or_permission_changed=False,public_route_tail_not_extrapolated=True)
 
 
 def braking_reference(terminal_rear,guide_world,vehicle,mpc,step_s,braking,*,
@@ -200,7 +294,7 @@ class ExecutionResponseConstraints:
     def __init__(self,*,scene,config,origin,angle,step_s,substeps,road,boundary,
                  potential_geometry,reference,global_reference,guide_world,
                  following_candidates,predictions,physical_lines,body_vertices,
-                 clearance,follow_gap,stop_local,max_speed,borrowing=None):
+                 clearance,follow_gap,stop_local,max_speed,borrowing=None,following_context=None):
         self.scene=scene;self.config=config;self.origin=origin;self.angle=angle
         self.dt=step_s;self.substeps=substeps;self.road=road;self.boundary=boundary
         self.potential=potential_geometry;self.reference=reference;self.navigation=global_reference
@@ -233,6 +327,9 @@ class ExecutionResponseConstraints:
         initial=np.r_[scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)]
         self.forecast(scene,np.repeat(initial[None,:],4,axis=0),config,step_s)
         following_chart,self.following_chart_evidence=verified_return_following_chart(self.scene)
+        if following_chart is None and self.following_chart_evidence.get('policy')=='original_tracking_chart':
+            following_chart,self.following_chart_evidence=verified_native_source_following_chart(
+                self.scene,reference,origin,angle,following_context)
         if following_chart is not None:self.reference=world_to_ego(following_chart,origin,angle)
         self.status=dict(enabled=True,status='source_bound',official_execution_validated=False,
             source_frame_id=scene.frame_id,source_time=float(scene.time),
@@ -336,15 +433,27 @@ class ExecutionResponseConstraints:
                 # obtained by extrapolating the modelled lead.
                 stationary[0]=bool(np.asarray(previous['stationary'])[0])
                 eligible=(sample_offset<=across+width/2+self.clearance)
-                eligible&=(station>source_s)&(stationary|(longitudinal>np.abs(lateral)))
+                motion_eligible=stationary|(longitudinal>np.abs(lateral))
+                eligible&=(station>source_s)&motion_eligible
+                if self.following_chart_evidence.get('native_source_verified') is True:
+                    eligible&=~forward_uncovered
                 coverage_eligible=(np.abs(actor_d)<=across+width/2+self.clearance)
-                coverage_eligible&=(station>source_s)&(stationary|(longitudinal>np.abs(lateral)))
+                coverage_eligible&=(station>source_s)&motion_eligible
+                current_front=previous.get('current_front')
+                if current_front is None:
+                    observed_position=world_to_ego(np.asarray(actor.position)[None,:],self.origin,self.angle)[0]
+                    current_front=bool(project_polyline(observed_position,self.reference)[0]>source_s)
                 candidates.append(dict(id=actor.id,actor_s=station,actor_d=actor_d,along=along,across=across,
                     eligible=eligible,stationary=stationary,speed=np.maximum(0.,longitudinal),
+                    current_front=bool(current_front),motion_eligible=motion_eligible,chart_covered=~forward_uncovered,
                     forward_uncovered=forward_uncovered,coverage_eligible=coverage_eligible,
                     coverage_rear_lower_bound=np.minimum(station-along,chart_end)))
             if len(self.follow_cache)>=8:self.follow_cache.pop(next(iter(self.follow_cache)))
             self.follow_cache[key]=candidates
+        if self.following_chart_evidence.get('native_source_verified') is True:
+            source_s=float(project_polyline(np.zeros(2),self.reference)[0])
+            candidates=native_candidate_following_candidates(states,s,d,tangents,length,width,candidates,
+                source_s=source_s,clearance_m=self.clearance)
         leads=candidate_following_leads(states,s,d,tangents,length,width,candidates,clearance_m=self.clearance)
         vertices=self.vertices(states,length,width)
         corners=vertices.reshape(-1,2)
