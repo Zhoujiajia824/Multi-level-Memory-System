@@ -220,6 +220,7 @@ def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_fac
             if not line:
                 return 0
             request = {}
+            step_bound = False
             try:
                 if len(line.encode("utf-8")) > MAX_LINE_BYTES or not line.endswith("\n"):
                     raise ValueError("RPC request exceeded the packet limit")
@@ -265,6 +266,7 @@ def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_fac
                     raise ValueError("Scene frame is not bound to the active episode")
                 if request.get("frame_id") != scene.frame_id or request.get("time") != scene.time:
                     raise ValueError("Envelope is not bound to the serialized scene")
+                step_bound = True
                 with redirect_stdout(sys.stderr):
                     if pipeline is None:
                         _shared_episode_directory(settings, episode_id, str(episode_dir))
@@ -289,6 +291,18 @@ def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_fac
                     last_evidence=getattr(pipeline, "last_evidence", None), memory_loads=memory_loads))
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
+                if step_bound:
+                    # Planning can fail before low-frequency capture. Retain
+                    # the original packet, not the subsequently mutated scene.
+                    try:
+                        with (episode_dir / "planning_failure_input.json").open(
+                                "x", encoding="utf-8") as failure:
+                            json.dump(dict(schema="interplan-planning-failure-input-1",
+                                request=json.loads(line), error_type=type(exc).__name__,
+                                error=str(exc)), failure, ensure_ascii=False, allow_nan=False)
+                    except Exception:
+                        print("Failed to archive the original planning input", file=sys.stderr)
+                        traceback.print_exc(file=sys.stderr)
                 reply(dict(protocol=PROTOCOL, operation="step_result", request_id=request.get("request_id"),
                     episode_id=request.get("episode_id"), frame_id=request.get("frame_id"),
                     time=request.get("time"), ok=False, memory_loads=memory_loads,

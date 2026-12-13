@@ -295,6 +295,7 @@ def _reflection_diagnostics(value,allowed_actor_ids=None,forbidden_actor_ids=Non
               'goal_state','goal_state_before','goal_events',
               'interplan_borrowing','interplan_borrowing_observation','interplan_borrowing_proposal',
               'interplan_borrowing_observed_state',
+              'interplan_borrowing_approach',
               'planning_hazard_scope','borrowing_hazard_scope','borrowing_hazard_ids','planning_only_ids',
               'hazard_actor_ids','hazard_lane_ids','registration','source_route_points',
               'corridor_wkt','borrow_corridor_wkt','traversal_points','world_path'}

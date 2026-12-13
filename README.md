@@ -34,6 +34,8 @@ python scripts/run_interplan.py evaluate --config config/interplan.local.json
 
 只有已接纳且间隙通过的完整清障参考，使用既有25厘米基准和初始偏差恢复包络约束MPC偏离；该参考已经包含绕行，不是车道中心线，也不意味着跨帧偏差始终小于25厘米。普通导航、等待、完成取消及制动保持原软跟踪。该滚动约束仅减少执行与已审参考的失配，不替代实际车体、道路、交通规则、控制率和逐帧重新规划，也不构成连续时间鲁棒安全证明。常规MPC/APF代价和官方评分保持原值。
 
+备用清障路径仅使用原生校验通过的车道候选；可选车道的分隔、方向或边界拒绝逐项记录，不使整个数值进程退出，也不恢复已拒绝的粗筛车道。尚未获准的远端清障若仅因完整动作距离无法在既有时限内完成，保持正常源车道接近和跟驰，每帧重查；该接近不授予对向通行权限，不增加借道时限或速度。真正的原帧规划异常仍明确失败，并在对应场景的`planning_failure_input.json`保存已绑定的原始请求，补足异常发生于常规归档之前的诊断证据。
+
 ## 继承的NAVSIM与Highway入口
 
 本分支从 `EP-Driver@f91af2d` 创建，共享算法与模型提示同步至 `EP-Driver@6b4853d`，包含 `development-1.3.0-bev-perception-lane-all-planning` 对象范围与统一候选对象输入更新，复用五次参考、Frenet APF、MPC、BEV/OCC、八向张量、DINO、参照规划与质量诊断。下面的 Highway 指令保留用于原算法回归；NAVSIM 使用 `scripts/run_navsim.py`。

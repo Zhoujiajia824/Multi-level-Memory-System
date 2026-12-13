@@ -336,6 +336,49 @@ class BorrowingManager:
         corridor,borrow=native_borrowing_corridor(lanes,scene.drivable,result)
         return result,corridor,borrow
 
+    @staticmethod
+    def _candidate_corridor(scene,registration):
+        """Reject optional native faces without weakening the source contract."""
+        from .borrowing_contract import native_borrowing_corridor
+        fields=('borrowed_lane_ids','additional_same_direction_lane_ids')
+        result=deepcopy(registration)
+        # The source and registration bounds are mandatory. Their errors are
+        # not optional-lane rejections and must remain visible to the caller.
+        source=deepcopy(registration)
+        for field in fields:source[field]=[]
+        native_borrowing_corridor(scene.lanes,scene.drivable,source)
+        rejected=[]
+        for field in fields:
+            identities=registration.get(field,[])
+            if (not isinstance(identities,list) or any(not isinstance(key,str) or not key for key in identities)
+                    or len(identities)!=len(set(identities))):
+                raise ValueError('Borrowing candidate '+field+' must contain unique native identities')
+            valid=[]
+            for identity in identities:
+                candidate=deepcopy(source);candidate[field]=[identity]
+                try:
+                    native_borrowing_corridor(scene.lanes,scene.drivable,candidate)
+                except ValueError as exc:
+                    rejected.append(dict(lane_id=identity,role=field,reason=str(exc)))
+                else:
+                    valid.append(identity)
+            result[field]=valid
+        corridor,borrow=native_borrowing_corridor(scene.lanes,scene.drivable,result)
+        return result,corridor,borrow,rejected
+
+    @staticmethod
+    def _native_geometry_fingerprint(scene):
+        digest=hashlib.sha256(scene.drivable.wkb)
+        for lane in sorted(scene.lanes,key=lambda item:item.id):
+            digest.update(str((lane.id,lane.left,lane.right,lane.successors,lane.width,lane.speed_limit)).encode())
+            digest.update(np.asarray(lane.center,dtype=float).tobytes())
+            digest.update(np.asarray(lane.polygon,dtype=float).tobytes())
+            for boundary in lane.boundaries:
+                digest.update(str((boundary.get('id'),boundary.get('kind'),boundary.get('crossable'),
+                    boundary.get('marking'))).encode())
+                digest.update(np.asarray(boundary.get('points',[]),dtype=float).tobytes())
+        return digest.digest()
+
     def _observation(self, scene, proposal):
         route = np.asarray(proposal['source_route_points'], float)
         hazard_chart=self._hazard_reference(scene,proposal)
@@ -563,22 +606,23 @@ class BorrowingManager:
                 entry_s=ego_s, pass_s=float(pass_s), return_s=float(return_s),
                 max_duration_s=float(self.p['maximum_duration_s']), phase='prepare',
                 body_margin_m=float(scene.ego.length/2+.5), max_lateral_m=10.)
+            candidate_rejections=[]
             try:
                 corridor, borrow = native_borrowing_corridor(lanes, scene.drivable, registration)
             except ValueError:
-                if not borrowing:
+                if mode=='inlane_nudge':
                     continue
-                valid=[]
-                for identity in opposing:
-                    try:
-                        native_borrowing_corridor(lanes,scene.drivable,dict(registration,borrowed_lane_ids=[identity]))
-                    except ValueError:
-                        continue
-                    valid.append(identity)
-                if not valid:
+                try:
+                    registration,corridor,borrow,candidate_rejections=self._candidate_corridor(scene,registration)
+                except ValueError:
                     continue
-                registration['borrowed_lane_ids']=valid
-                corridor,borrow=native_borrowing_corridor(lanes,scene.drivable,registration)
+                if not registration['borrowed_lane_ids'] and not registration['additional_same_direction_lane_ids']:
+                    continue
+            # Narrowing below selects only the faces needed by one path.
+            # Alternative paths may use the validated pool, never the original
+            # coarse opposing/same-direction search that contained rejections.
+            candidate_borrowed=list(registration['borrowed_lane_ids'])
+            candidate_same_direction=list(registration['additional_same_direction_lane_ids'])
             for offset in offsets:
                 out_end = ego_s+min(available, 30.)
                 try:
@@ -610,8 +654,9 @@ class BorrowingManager:
                     maneuver_id=registration['maneuver_id'], kind=mode,
                     phase='prepare', side='left' if offset > 0. else 'right', offset_m=float(offset),
                     out_end_s=float(out_end), obstacle_ids=[row['actor'].id for row in group],
-                    candidate_borrowed_lane_ids=list(opposing) if borrowing else [],
-                    candidate_same_direction_lane_ids=list(same_direction) if mode=='same_direction_bypass' else [],
+                    candidate_borrowed_lane_ids=candidate_borrowed,
+                    candidate_same_direction_lane_ids=candidate_same_direction,
+                    candidate_lane_rejections=candidate_rejections,
                     corridor_wkt=chosen_corridor.wkt, borrow_corridor_wkt=chosen_borrow.wkt,
                     traversal_points=path.tolist(), world_path=path.tolist(), speed_cap_mps=float(cap),
                     nominal_speed_cap_mps=float(cap),minimum_traversal_speed_mps=float(self.p['traversal_speed_fraction']*cap),
@@ -640,6 +685,12 @@ class BorrowingManager:
         end=min(float(arc[-1]),float(project_polyline(finish,path)[0])+(0. if proposal.get('early_return') else scene.ego.length/2))
         mpc=self.config.get('mpc',{});dt=float(mpc.get('step_s',.1))
         remaining=float(proposal.get('remaining_duration_s',self.p['maximum_duration_s']))
+        review=dict(frame_id=scene.frame_id,time=float(scene.time),bound='slow' if slow else 'fast',
+            remaining_s=remaining,required_distance_m=max(0.,float(end-anchor)),
+            speed_cap_mps=float(proposal['speed_cap_mps']),
+            minimum_speed_mps=float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
+            profile_feasible=False,failure=None)
+        self._last_timed_ego_review=review
         steps=max(1,int(math.ceil(remaining/dt)))
         profile=maneuver_timing(float(np.linalg.norm(scene.ego.velocity)),
             float(scene.diagnostics.get('previous_control',[0.,0.])[0]),
@@ -648,11 +699,19 @@ class BorrowingManager:
             float(mpc.get('jerk_abs_max_mps3',8.)),steps=steps,
             progress_acceleration=float(proposal.get('traversal_acceleration_mps2',1.5)),
             progress_jerk=float(proposal.get('traversal_jerk_mps3',3.5)))
-        if not profile['feasible']:return None
+        if not profile['feasible']:
+            review.update(failure='actuator_profile_infeasible',profile_reason=profile.get('reason'),
+                failed_step=profile.get('failed_step'),failed_bound=profile.get('failed_bound'))
+            return None
+        review.update(profile_feasible=True,lower_distance_m=float(profile['lower_s'][-1]),
+            upper_distance_m=float(profile['upper_s'][-1]))
         lower=np.asarray(profile['lower_s'],float)
         reached=np.flatnonzero(lower>=max(0.,end-anchor)-1e-7)
-        if not len(reached) or float(reached[0])*dt>remaining+1e-7:return None
+        if not len(reached) or float(reached[0])*dt>remaining+1e-7:
+            review['failure']='distance_not_reached_within_window'
+            return None
         final=int(reached[0]);stride=max(1,int(round(float(self.p['prediction_step_s'])/dt)))
+        review['traversal_time_s']=float(final*dt)
         indices=sorted(set([*range(0,final+1,stride),final]))
         times=np.asarray(indices,float)*dt
         offsets=np.asarray(profile['lower_s' if slow else 'upper_s'],float)[indices]
@@ -663,10 +722,20 @@ class BorrowingManager:
         return times,points,yaw,stations
 
     def _gap(self, scene, predictions, proposal):
+        self._last_timed_ego_review=None
         ego = self._timed_ego(scene, proposal,slow=True)
+        slow_review=deepcopy(self._last_timed_ego_review)
+        self._last_timed_ego_review=None
         fast = self._timed_ego(scene, proposal)
+        fast_review=deepcopy(self._last_timed_ego_review)
         if ego is None or fast is None:
-            return False, dict(reason='full_return_exceeds_bounded_traversal_time')
+            reviews=[slow_review,fast_review]
+            distance_only=all(isinstance(row,dict) and row.get('profile_feasible') is True
+                and row.get('failure') in (None,'distance_not_reached_within_window') for row in reviews)
+            failure=('distance_not_reached_within_window' if distance_only else 'actuator_profile_infeasible')
+            if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append(failure)
+            return False, dict(reason='full_return_exceeds_bounded_traversal_time',
+                timing_failure=failure,timing_review=dict(slow=slow_review,fast=fast_review))
         times, positions, headings, slow_s = ego
         margin = float(self.p['time_margin_s'])
         extended = np.r_[times, times[-1]+margin]
@@ -776,6 +845,7 @@ class BorrowingManager:
             bound=max(float(native[key].speed_limit) for key in proposal['borrowed_lane_ids'])
             if radius is None or not math.isfinite(float(radius)):
                 diagnostic.update(accepted=False,reason='unknown_observation_coverage_for_optional_arrival_gate')
+                if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
                 return False,diagnostic
             distance=max(0.,float(radius)-float(np.max(np.linalg.norm(positions-scene.ego.position,axis=1))))
             earliest=distance/max(bound,.1)
@@ -783,7 +853,10 @@ class BorrowingManager:
             diagnostic['optional_unknown_arrival_speed_bound_mps']=bound
             if extended[-1]>=earliest:
                 diagnostic.update(accepted=False,reason='optional_unknown_arrival_gate_cannot_cover_full_return')
+                if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
                 return False,diagnostic
+        if conflicts and hasattr(self,'_gap_rejection_kinds'):
+            self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
         return not conflicts, diagnostic
 
     def _native_actor_path(self,scene,actor,proposal):
@@ -1121,17 +1194,31 @@ class BorrowingManager:
         """Try both sides inside the same permission before waiting for traffic."""
         from .borrowing_contract import native_borrowing_corridor
         registration=proposal['registration']
+        # The actual proposal remains strict. Only optional alternative faces
+        # may be discarded; a corrupt selected/source contract is not hidden.
+        native_borrowing_corridor(scene.lanes,scene.drivable,registration)
         candidate_registration=deepcopy(registration)
         candidate_registration['borrowed_lane_ids']=proposal.get('candidate_borrowed_lane_ids',registration['borrowed_lane_ids'])
         candidate_registration['additional_same_direction_lane_ids']=proposal.get('candidate_same_direction_lane_ids',registration.get('additional_same_direction_lane_ids',[]))
+        candidate_registration,corridor,_,rejected=self._candidate_corridor(scene,candidate_registration)
+        diagnostic=dict(status='searching',rejected_lanes=rejected,
+            validated_borrowed_lane_ids=list(candidate_registration['borrowed_lane_ids']),
+            validated_same_direction_lane_ids=list(candidate_registration['additional_same_direction_lane_ids']))
+        proposal['alternative_admission']=diagnostic
         route=np.asarray(registration['source_route_points'],float)
+        es=project_polyline(scene.ego.position,route)[0]
+        obstacles=self._obstacles(scene,route,float(es))
+        geometry_registration={key:value for key,value in candidate_registration.items()
+            if key not in ('maneuver_id','source_frame_id','source_time','phase')}
         key=hashlib.sha256(np.asarray(proposal['traversal_points'],float).tobytes()+
-            str((scene.ego.position.tolist(),scene.ego.velocity.tolist(),scene.ego.heading,registration['borrowed_lane_ids'],
-                 registration.get('additional_same_direction_lane_ids',[]))).encode()).hexdigest()
+            str((scene.ego.position.tolist(),scene.ego.velocity.tolist(),scene.ego.acceleration.tolist(),scene.ego.heading,
+                 scene.ego.length,scene.ego.width,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m,
+                 scene.diagnostics.get('previous_control'),scene.rules.get('speed_limit'),
+                 [(row['actor'].id,row['actor'].position.tolist(),row['actor'].heading,
+                   row['actor'].length,row['actor'].width) for row in obstacles])).encode()+
+            json.dumps(geometry_registration,sort_keys=True).encode()+
+            self._native_geometry_fingerprint(scene)).hexdigest()
         if key!=self._alternative_key:
-            corridor,_=native_borrowing_corridor(scene.lanes,scene.drivable,candidate_registration)
-            es=project_polyline(scene.ego.position,route)[0]
-            obstacles=self._obstacles(scene,route,float(es))
             variants=[]
             offsets=sorted(np.r_[np.arange(-.5,-self.p['maximum_offset_m']-.01,-.25),
                 np.arange(.5,self.p['maximum_offset_m']+.01,.25)],key=abs)
@@ -1145,6 +1232,7 @@ class BorrowingManager:
                 variants.append(dict(offset_m=float(offset),traversal_points=path.tolist(),speed_cap_mps=float(cap)))
                 if len(variants)>=6:break
             self._alternative_key,self._alternative_geometry=key,variants
+        diagnostic['geometry_variants']=len(self._alternative_geometry)
         for index,variant in enumerate(self._alternative_geometry):
             trial=deepcopy(proposal);trial.update(deepcopy(variant))
             trial['world_path']=trial['traversal_points']
@@ -1152,9 +1240,7 @@ class BorrowingManager:
             trial['minimum_traversal_speed_mps']=self.p['traversal_speed_fraction']*trial['speed_cap_mps']
             trial['side']='left' if trial['offset_m']>0. else 'right'
             try:
-                original=deepcopy(proposal['registration'])
-                original['borrowed_lane_ids']=proposal.get('candidate_borrowed_lane_ids',original['borrowed_lane_ids'])
-                original['additional_same_direction_lane_ids']=proposal.get('candidate_same_direction_lane_ids',original.get('additional_same_direction_lane_ids',[]))
+                original=deepcopy(candidate_registration)
                 registration,corridor,borrow=self._narrow_registration(scene,original,np.asarray(trial['traversal_points']),trial['offset_m'])
             except ValueError:continue
             trial['registration']=registration
@@ -1171,10 +1257,24 @@ class BorrowingManager:
             accepted,gap=self._gap(scene,predictions,trial)
             if accepted:
                 trial.update(gap_accepted=True,gap=gap,alternative_selected=True,alternative_index=index)
+                trial['alternative_admission'].update(status='selected',selected_index=index)
                 return trial
+        diagnostic['status']=('no_traffic_admissible_alternative' if self._alternative_geometry
+            else 'no_valid_alternative_geometry')
         return None
 
     def select(self, scene, predictions, proposal=None):
+        def ordinary_approach(summary):
+            # No temporary domain, waiting line, or zero-speed request is
+            # inherited by the ordinary source-lane planner. Keep the source
+            # observation and hazard IDs for its current collision prediction.
+            for key in ('interplan_borrowing','interplan_borrowing_proposal','planning_scope',
+                    'object_scope','perception_scope','planning_hazard_scope','road_rule_observations'):
+                scene.diagnostics.pop(key,None)
+            scene.diagnostics['interplan_borrowing_approach']=deepcopy(summary)
+            self.pending=None
+            self.last_diagnostics=deepcopy(summary)
+            return None
         proposal = self.prepare(scene) if proposal is None else deepcopy(proposal)
         if proposal is None:
             return None
@@ -1184,6 +1284,11 @@ class BorrowingManager:
         fingerprint.update(str((scene.frame_id,scene.time,proposal['maneuver_id'],
             np.asarray(scene.ego.position).tolist(),np.asarray(scene.ego.velocity).tolist(),scene.ego.heading)).encode())
         fingerprint.update(np.asarray(proposal['traversal_points'],dtype=float).tobytes())
+        fingerprint.update(json.dumps(dict(registration=proposal['registration'],
+            candidate_borrowed_lane_ids=proposal.get('candidate_borrowed_lane_ids'),
+            candidate_same_direction_lane_ids=proposal.get('candidate_same_direction_lane_ids')),
+            sort_keys=True).encode())
+        fingerprint.update(self._native_geometry_fingerprint(scene))
         fingerprint.update(json.dumps(proposal.get('motion_witness'),sort_keys=True).encode())
         for identity in sorted(proposal['hazard_actor_ids']):
             actor=next((a for a in scene.actors if a.id==identity),None)
@@ -1197,7 +1302,10 @@ class BorrowingManager:
                 fingerprint.update(np.asarray(predictions.trajectories[identity],dtype=float).tobytes())
         cache_key=fingerprint.hexdigest()
         if cache_key==self._selected_key:
+            if self._selected is None and self.last_diagnostics.get('phase')=='approach':
+                return ordinary_approach(self.last_diagnostics)
             return deepcopy(self._selected)
+        scene.diagnostics.pop('interplan_borrowing_approach',None)
         route = np.asarray(proposal['source_route_points'], float)
         s, d, heading = project_polyline(scene.ego.position, route,
             previous_s=proposal['entry_s'], window=120.)
@@ -1206,6 +1314,7 @@ class BorrowingManager:
         elapsed=max(0.,float(scene.time)-float(proposal['registration']['source_time']))
         proposal['remaining_duration_s']=max(0.,float(proposal['max_duration_s'])-elapsed)
         proposal['deadline_missed']=bool(already and proposal['remaining_duration_s']<=1e-7)
+        self._gap_rejection_kinds=[]
         if already:
             connected=self._active_reference(scene,predictions,proposal)
             if connected is not None:
@@ -1219,6 +1328,22 @@ class BorrowingManager:
             alternative=self._alternative_admission(scene,predictions,proposal)
             if alternative is not None:
                 proposal=alternative;accepted=True;gap=proposal['gap']
+        if (not accepted and not already
+                and gap.get('timing_failure')=='distance_not_reached_within_window'
+                and self._gap_rejection_kinds
+                and all(reason=='distance_not_reached_within_window' for reason in self._gap_rejection_kinds)):
+            source=self._source(scene)
+            body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
+            if source is not None and source[3].intersection(scene.drivable).buffer(.001).covers(body):
+                summary=dict(schema='interplan-source-approach-1',frame_id=scene.frame_id,time=float(scene.time),
+                    phase='approach',available=False,active=False,gap_accepted=False,execution_admitted=False,
+                    permission='none',source_anchor_lane_id=source[1],source_lane_ids=list(source[2]),
+                    obstacle_ids=list(proposal['obstacle_ids']),rejection=gap['reason'],
+                    timing_failure=gap['timing_failure'],timing_review=deepcopy(gap['timing_review']),
+                    policy='ordinary_source_progress_rules_following_and_current_collision_constraints',
+                    alternative_admission=deepcopy(proposal.get('alternative_admission')))
+                self._selected_key,self._selected=cache_key,None
+                return ordinary_approach(summary)
         if not accepted and already:
             escape=self._early_return(scene,predictions,proposal)
             if escape is not None:

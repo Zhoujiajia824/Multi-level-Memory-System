@@ -447,6 +447,26 @@ class Planner:
                     return result
         # 完整输入必须先验明；局部MPC视图不污染模型、检索、反思和独立审计。
         scene,predictions,object_selection=planning_view(scene,predictions,self.config,answer)
+        approach=scene.diagnostics.get('interplan_borrowing_approach')
+        approach_road=None;approach_lane_ids=set()
+        if (self.config.get('platform')=='interplan' and isinstance(approach,dict)
+                and approach.get('schema')=='interplan-source-approach-1'
+                and approach.get('frame_id')==scene.frame_id and approach.get('time')==scene.time
+                and approach.get('phase')=='approach' and approach.get('permission')=='none'):
+            from .object_scope import lane_role_geometry
+            from .potential_domain import _clip_lane_domain
+            traces,_,_=lane_role_geometry(scene,front_m=120.,rear_m=20.)
+            parts=[]
+            for trace in traces.values():
+                if trace is not None:
+                    parts.append(trace['shape']);approach_lane_ids.update(trace['lane_ids'])
+            if not parts:raise ValueError('接近阻挡阶段缺少正常合法车道物理域')
+            # Whole bodies remain on confirmed native source/same-direction
+            # chains and their confirmed connectors. A centre-only APF domain
+            # or the entire drivable map cannot authorize an opposing lane.
+            approach_road,_,_=_clip_lane_domain(parts,scene.drivable)
+        else:
+            approach=None
         wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
         axle_ratio=rear/wheelbase
         cold_start=not getattr(self,'_has_solved',False);self._has_solved=True
@@ -472,6 +492,9 @@ class Planner:
         reference_state_before=self.export_reference_state()
         goal_revision_before=self.goals.revision
         active_goal=self.goals.update(scene,answer)
+        if approach is not None and active_goal is not None and active_goal.get('target_lane_id') not in approach_lane_ids:
+            self.goals._end(active_goal,'invalid','尚未取得借道许可，局部目标不在当前合法正常车道内',scene)
+            active_goal=None
         goal_changed=self.goals.revision!=goal_revision_before
         new_goal_active=goal_changed and active_goal is not None
         public_intent=scene.diagnostics.get('interplan_navigation',{})
@@ -630,6 +653,8 @@ class Planner:
         authorized_borrowing=borrowing_geometry(scene)
         execution_road=(scene.drivable if authorized_borrowing is None
             else scene.drivable.intersection(authorized_borrowing['corridor']))
+        if approach_road is not None:
+            execution_road=execution_road.intersection(approach_road)
         if _brake_only:
             pending=scene.diagnostics.get('interplan_borrowing')
             if isinstance(pending,dict) and not pending.get('already_committed',False):
@@ -1892,6 +1917,10 @@ class Planner:
                 reference='reviewed_out_pass_return_path_not_lane_center',
                 base_error_m=float(p.get('tracking_max_error_m',.25)),braking_excluded=True),
             'following_channel':accepted.get('following_channel'),
+            'interplan_borrowing_approach':(None if approach is None else dict(deepcopy(approach),
+                physical_lane_ids=sorted(approach_lane_ids),
+                physical_domain='confirmed_normal_native_lane_faces_and_navigation_connections',
+                temporary_borrowing_permission=False)),
             'borrowing_timing':borrowing_timing,
             'navigation_preparation':(None if preparation_profile is None else dict(
                 policy='same_jerk_limited_profile_for_budget_seed_and_hard_speed_envelope',
