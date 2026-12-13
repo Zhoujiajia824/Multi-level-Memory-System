@@ -7,6 +7,8 @@ It intentionally uses NumPy/Shapely APIs available in the official SDK runtime.
 from __future__ import annotations
 
 import heapq
+import hashlib
+import json
 import math
 from collections import deque
 from copy import copy, deepcopy
@@ -85,7 +87,8 @@ def ego_actor(state, time_s):
 class InterplanInputAdapter:
     """Persistent directed-map adapter; observations always come from simulation."""
 
-    def __init__(self, initialization, config, scenario_id="interplan", map_radius_m=160.):
+    def __init__(self, initialization, config, scenario_id="interplan", map_radius_m=160.,
+                 execution_profile=None,require_execution_model=False):
         self.map_api = initialization.map_api
         self.public_order = []
         for key in map(str, initialization.route_roadblock_ids):
@@ -95,6 +98,15 @@ class InterplanInputAdapter:
             raise ValueError("interPlan planner requires the public roadblock route")
         self.goal = initialization.mission_goal
         self.config = config
+        if type(require_execution_model) is not bool:
+            raise ValueError("require_execution_model must be boolean")
+        self.require_execution_model=(require_execution_model or
+            config.get('interplan',{}).get('require_execution_model') is True)
+        self.execution_profile=deepcopy(execution_profile)
+        if self.require_execution_model and self.execution_profile is None:
+            raise ValueError("Official execution profile is required by this interPlan run")
+        if self.execution_profile is not None and not isinstance(self.execution_profile,dict):
+            raise ValueError("Official execution profile must be a resolved component mapping")
         self.desired_speed = float(config.get("environment", {}).get(
             "desired_speed_mps", config.get("desired_speed_mps", 10.)))
         if not math.isfinite(self.desired_speed) or self.desired_speed <= 0:
@@ -123,6 +135,51 @@ class InterplanInputAdapter:
         self._borrowing = None
         self._completed_borrowing_ids = set()
         self._last_completed_borrowing = None
+
+    def _execution_observation(self,state,history,frame_id,time_s,observed_dt_s):
+        if self.execution_profile is None:
+            return None
+        sample_interval=getattr(history,'sample_interval',None)
+        if isinstance(sample_interval,bool):
+            raise ValueError("Official history sample interval must be finite positive seconds")
+        try:
+            interval=float(sample_interval)
+        except (TypeError,ValueError):
+            raise ValueError("Official history sample interval is required for execution forecasting") from None
+        nominal=float(self.config.get('mpc',{}).get('step_s',float('nan')))
+        if (not math.isfinite(interval) or interval<=0 or not math.isfinite(nominal)
+                or not math.isclose(interval,nominal,rel_tol=0.,abs_tol=1e-8)):
+            raise ValueError("Official history sample interval differs from the planner control step")
+        profile=deepcopy(self.execution_profile);profile['control_step_s']=interval
+        from nine_grid.interplan_execution import validate_execution_profile
+        validate_execution_profile(profile)
+        vehicle=state.car_footprint.vehicle_parameters
+        dimensions=dict(wheelbase_m=float(vehicle.wheel_base),
+            rear_axle_to_center_m=float(vehicle.rear_axle_to_center),
+            length_m=float(vehicle.length),width_m=float(vehicle.width))
+        if any(not math.isfinite(value) or value<=0 for value in dimensions.values()):
+            raise ValueError("Official observed execution vehicle geometry must be finite positive metres")
+        motion_wheelbase=profile['motion_model'].get('vehicle_wheelbase_m')
+        if motion_wheelbase is None or not math.isclose(float(motion_wheelbase),dimensions['wheelbase_m'],rel_tol=0.,abs_tol=1e-8):
+            raise ValueError("Official motion model vehicle differs from the observed execution vehicle")
+        dynamic=state.dynamic_car_state
+        actual=dict(source_frame_id=frame_id,source_time=float(time_s),time_us=int(state.time_point.time_us),
+            rear_axle_pose=[float(state.rear_axle.x),float(state.rear_axle.y),float(state.rear_axle.heading)],
+            rear_axle_velocity=_xy(dynamic.rear_axle_velocity_2d).tolist(),
+            rear_axle_acceleration=_xy(dynamic.rear_axle_acceleration_2d).tolist(),
+            tire_steering_angle=float(state.tire_steering_angle),tire_steering_rate=float(dynamic.tire_steering_rate),
+            angular_velocity=float(dynamic.angular_velocity),angular_acceleration=float(dynamic.angular_acceleration),
+            vehicle=dimensions)
+        numeric=[*actual['rear_axle_pose'],*actual['rear_axle_velocity'],*actual['rear_axle_acceleration'],
+            actual['tire_steering_angle'],actual['tire_steering_rate'],actual['angular_velocity'],actual['angular_acceleration']]
+        if not all(math.isfinite(value) for value in numeric):
+            raise ValueError("Official current execution state contains nonfinite values")
+        return dict(schema='interplan-official-controller-model-1',profile=profile,current_state=actual,
+            profile_sha256=hashlib.sha256(json.dumps(profile,sort_keys=True,allow_nan=False).encode('utf-8')).hexdigest(),
+            history_sample_interval_s=interval,observed_dt_s=observed_dt_s,next_dt_known=False,
+            forecast_time_source='history_sample_interval_not_future_timestamp',
+            source='actual_current_EgoState_and_effective_official_controller_parameters',
+            controller_modified=False)
 
     def _borrowing_enabled(self):
         return self.config.get('interplan', {}).get('temporary_oncoming_borrowing', {}).get('enabled') is True
@@ -1326,6 +1383,11 @@ class InterplanInputAdapter:
         if self.t0_us is None:
             self.t0_us = timestamp_us
         time_s = (timestamp_us - self.t0_us) / 1e6
+        execution=self._execution_observation(state,current_input.history,
+            self._failure_context['frame_id'],time_s,
+            None if self.previous_time_us is None else (timestamp_us-self.previous_time_us)/1e6)
+        if execution is not None:
+            self._failure_context['interplan_execution_model']=deepcopy(execution)
         ego = ego_actor(state, time_s)
         self._failure_context.update(time=time_s, ego=dict(id=ego.id,
             position=ego.position.tolist(), velocity=ego.velocity.tolist(), acceleration=ego.acceleration.tolist(),
@@ -1384,6 +1446,8 @@ class InterplanInputAdapter:
                 full_global_or_continuous_coverage_claim=False),
             oncoming_corridor_support=('bounded_registered_temporary_borrowing;native_direction_unchanged'
                 if self._borrowing_enabled() else 'no_direction_or_permission_fabrication'))
+        if execution is not None:
+            diagnostics['interplan_execution_model']=execution
         if borrowing_status is not None:
             diagnostics['interplan_borrowing'] = borrowing_status
         elif self._last_completed_borrowing is not None:

@@ -1,0 +1,644 @@
+"""Current-source controller response constraints and terminal backup policy.
+
+The published nominal trajectory is never replaced by its predicted response.
+A terminal braking reference is a modelled contingency, not observed future.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import replace
+import math
+import numpy as np
+import shapely
+from shapely.geometry import Point,Polygon
+
+from .geometry import (clean_polyline,polyline_lengths,project_polyline,wrap_angle,
+                       world_to_ego,ego_to_world)
+from .stop_control import brake_acceleration_limit
+from .following_channel import candidate_following_leads
+from .realtime_solver import circle_gap,rectangle_gap
+from .tracking_reserve import signed_body_road_clearance
+
+
+def braking_reference(terminal_rear,guide_world,vehicle,mpc,step_s,braking,*,
+                      follow_lane=True,hold_steps=30,horizon_steps=None,anchor_s=None):
+    """Build a jerk/rate bounded physical reference from a predicted rear state.
+
+    This is the same service/max-braking policy family as the core fallback,
+    starting at the controller's modelled terminal state. Stopping is reached
+    with the existing nonnegative-speed/jerk release envelope, not a velocity
+    jump to zero. Map/actor legality belongs to the caller's hard constraints.
+    """
+    state=np.asarray(terminal_rear,float).copy()
+    if state.shape!=(6,) or not np.isfinite(state).all():
+        raise ValueError('Terminal controller state must be finite rear [x,y,yaw,u,a,delta]')
+    dt=float(step_s);wb=float(vehicle['wheelbase_m']);rear=float(vehicle['rear_axle_to_center_m'])
+    if dt<=0. or wb<=0. or rear<=0. or braking<=0.:
+        raise ValueError('Braking reference requires positive physical parameters')
+    guide=clean_polyline(guide_world);arc=polyline_lengths(guide)
+    tangent=np.unwrap(np.arctan2(np.gradient(guide[:,1]),np.gradient(guide[:,0])))
+    curvature=np.gradient(tangent,np.maximum.accumulate(arc+np.arange(len(arc))*1e-9))
+    min_a=float(mpc.get('acceleration_min_mps2',-6.));max_a=float(mpc.get('acceleration_max_mps2',3.))
+    max_delta=float(mpc.get('steering_abs_max_rad',.6));jerk=float(mpc.get('jerk_abs_max_mps3',8.))
+    rate=float(mpc.get('steering_rate_abs_max_radps',.8));substeps=int(mpc.get('physics_substeps',5))
+    # A finite construction bound comes from the physical speed/deceleration
+    # and actuator ramp, with a full controller/reference horizon held at stop.
+    max_steps=(int(horizon_steps) if horizon_steps is not None else
+        int(math.ceil((max(0.,state[3])/min(braking,-min_a)
+             +(abs(state[4])+min(braking,-min_a))/jerk+2.*dt)/dt))+int(hold_steps)+2)
+    if max_steps<1 or substeps<1 or hold_steps<1:
+        raise ValueError('Braking reference time grid must be positive')
+    rows=[state.copy()];violations=[];stopped_at=None
+    previous_s=anchor_s
+    for index in range(max_steps):
+        x,y,yaw,u,last_a,last_delta=state
+        if u< -1e-8:
+            violations.append('negative_rear_speed')
+        if u<=1e-10 and abs(last_a)<=jerk*dt+1e-9:
+            acceleration=0.;desired_delta=last_delta
+            if stopped_at is None:stopped_at=index
+        else:
+            release=brake_acceleration_limit(max(0.,u),dt,jerk)
+            lower=max(min_a,last_a-jerk*dt,-release)
+            upper=min(max_a,last_a+jerk*dt)
+            if lower>upper+1e-9:
+                violations.append('infeasible_observed_braking_release')
+                acceleration=float(np.clip(upper,max(min_a,-release),max_a))
+            else:
+                acceleration=float(np.clip(-min(braking,-min_a),lower,upper))
+            desired_delta=0.
+            if follow_lane:
+                center=np.array([x+rear*math.cos(yaw),y+rear*math.sin(yaw)])
+                station,offset,_=project_polyline(center,guide,previous_s=previous_s,heading=yaw,
+                    window=max(10.,3.*max(0.,u)*dt+5.))
+                previous_s=station
+                kappa=float(np.interp(station,arc,curvature))
+                feed=math.atan(wb*kappa/math.sqrt(max(.01,1.-(rear*kappa)**2)))
+                desired_heading=float(np.interp(station,arc,tangent))-math.atan(rear/wb*math.tan(feed))
+                desired_delta=feed+1.2*float(wrap_angle(desired_heading-yaw))-.3*math.atan(offset/max(u,2.))
+        delta=float(np.clip(desired_delta,max(-max_delta,last_delta-rate*dt),min(max_delta,last_delta+rate*dt)))
+        if (abs(acceleration-last_a)>jerk*dt+1e-8 or abs(delta-last_delta)>rate*dt+1e-8
+                or acceleration<min_a-1e-8 or acceleration>max_a+1e-8):
+            violations.append('reference_actuator_transition')
+        # Rear-axle kinematics with the same explicit physical substep policy.
+        step=dt/substeps
+        for _ in range(substeps):
+            x+=u*math.cos(yaw)*step;y+=u*math.sin(yaw)*step
+            yaw+=u*math.tan(delta)/wb*step;u+=acceleration*step
+        if abs(u)<=1e-10:u=0.
+        state=np.array([x,y,yaw,u,acceleration,delta]);rows.append(state)
+        if horizon_steps is None and stopped_at is not None and index+1-stopped_at>=hold_steps:
+            break
+    rows=np.asarray(rows)
+    if stopped_at is None:violations.append('reference_did_not_reach_stop')
+    return dict(rear_states=rows,rear_poses=rows[:,:3],times=np.arange(len(rows))*dt,
+        reference_feasible=not violations,reasons=list(dict.fromkeys(violations)),
+        stop_step=stopped_at,policy='lane_braking' if follow_lane else 'heading_braking',
+        braking_mps2=float(braking),hold_steps=int(hold_steps),
+        state_origin='modelled_controlled_terminal_not_observed_future')
+
+
+def zero_reference_stop_reserve(rear_state,vehicle,profile,step_s,*,reference_zero_verified):
+    """Exact remaining rear travel for a proven stable zero-reference P stop.
+
+    No capped v/gain approximation: acceleration lag is part of the state.
+    A positive fitted reference, LQR branch, reversal or nonmonotone speed is
+    unsupported here and must first be previewed by the complete controller.
+    """
+    if reference_zero_verified is not True:
+        return dict(supported=False,reason='zero_fitted_reference_not_proven')
+    state=np.asarray(rear_state,float)
+    if state.shape!=(6,) or not np.isfinite(state).all():
+        raise ValueError('Remaining stop state must be finite rear [x,y,yaw,u,a,delta]')
+    tracker=profile['tracker'];motion=profile['motion_model']
+    gain=float(tracker['stopping_proportional_gain']);threshold=float(tracker['stopping_velocity'])
+    tau=float(motion['accel_time_constant']);dt=float(step_s)
+    u,a,delta=map(float,state[3:])
+    if gain<=0. or tau<0. or dt<=0. or u<0. or u>threshold:
+        return dict(supported=False,reason='not_inside_nonnegative_P_stop_branch')
+    alpha=dt/(dt+tau);r=1.-alpha
+    matrix=np.array([[1.-dt*alpha*gain,dt*r],[-alpha*gain,r]])
+    roots=np.linalg.eigvals(matrix)
+    if np.max(np.abs(roots.imag))>1e-12:
+        return dict(supported=False,reason='oscillating_stop_response')
+    slow,fast=sorted(map(float,roots.real),reverse=True)
+    if not 0.<=fast<slow<1.:
+        return dict(supported=False,reason='nonpositive_or_unstable_stop_response')
+    next_u=float((matrix@np.array([u,a]))[0])
+    slow_coefficient=(next_u-fast*u)/(slow-fast)
+    if slow_coefficient<0. or next_u<0. or next_u>u:
+        return dict(supported=False,reason='stop_speed_not_proven_nonnegative_monotone')
+    travel=(u+tau*a)/gain
+    if travel<0. or not math.isfinite(travel):
+        return dict(supported=False,reason='invalid_filtered_remaining_travel')
+    curvature=math.tan(delta)/float(vehicle['wheelbase_m'])
+    radius=math.hypot(float(vehicle['rear_axle_to_center_m'])+float(vehicle['length_m'])/2.,
+                      float(vehicle['width_m'])/2.)
+    displacement=travel+2.*radius*math.sin(min(math.pi,abs(curvature)*travel)/2.)
+    acceleration_bound=max(abs(a),gain*u)
+    return dict(supported=True,reason=None,rear_distance_bound_m=float(travel),
+        body_point_displacement_bound_m=float(displacement),held_steering_rad=delta,
+        yaw_change_bound_rad=float(abs(curvature)*travel),acceleration_abs_bound_mps2=acceleration_bound,
+        jerk_abs_bound_mps3=2.*alpha*acceleration_bound/dt,
+        proof='positive_stable_two_state_P_filter;nonnegative_monotone_speed;Euler_x+(u+tau*a)/gain_invariant',
+        fixed_reference='explicit_new_constant_stop_pose_reference;not_original_reference_extension')
+
+
+class ExecutionResponseConstraints:
+    """Extra hard rows for the unchanged officially tracked reference.
+
+    Constraint minima aggregate all sampled states, not a reduced trajectory.
+    The active minimum supplies a piecewise derivative; every line-search
+    candidate is recomputed against every sample before it can be accepted.
+    """
+    def __init__(self,*,scene,config,origin,angle,step_s,substeps,road,boundary,
+                 potential_geometry,reference,global_reference,guide_world,
+                 following_candidates,predictions,physical_lines,body_vertices,
+                 clearance,follow_gap,stop_local,max_speed,borrowing=None):
+        self.scene=scene;self.config=config;self.origin=origin;self.angle=angle
+        self.dt=step_s;self.substeps=substeps;self.road=road;self.boundary=boundary
+        self.potential=potential_geometry;self.reference=reference;self.navigation=global_reference
+        self.guide=guide_world;self.following=following_candidates;self.predictions=predictions
+        self.lines=physical_lines;self.vertices=body_vertices;self.clearance=clearance
+        self.follow_gap=follow_gap;self.stop_local=stop_local;self.max_speed=max_speed
+        self.borrowing=borrowing
+        self.mpc=config.get('mpc',{});self.sample_cache={};self.follow_cache={}
+        required=config.get('interplan',{}).get('require_execution_model',False)
+        if type(required) is not bool:raise ValueError('require_execution_model must be boolean')
+        model=scene.diagnostics.get('interplan_execution_model')
+        self.enabled=model is not None
+        if not self.enabled:
+            if required:raise ValueError('Official interPlan execution model is required for this source')
+            self.status=dict(enabled=False,status='not_bound',official_execution_validated=False,
+                reason='independent_core_input_not_bound_to_official_controller')
+            return
+        from .interplan_execution import forecast_from_reference,forecast_rear_reference,validate_execution_profile
+        self.forecast=forecast_from_reference;self.preview=forecast_rear_reference
+        if not isinstance(model,dict):raise ValueError('Official execution binding must be a mapping')
+        self.profile=validate_execution_profile(model.get('profile'))
+        self.actual=deepcopy(model.get('current_state'))
+        if not isinstance(self.actual,dict) or not isinstance(self.actual.get('vehicle'),dict):
+            raise ValueError('Official execution current rear state/vehicle are missing')
+        self.vehicle=self.actual['vehicle']
+        self.scene=replace(scene,diagnostics={**scene.diagnostics,
+            'interplan_execution_model':deepcopy(model)})
+        # Validate identity/parameters before treating later candidate failures
+        # as ordinary infeasibility. This probe is a reference signal only.
+        initial=np.r_[scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)]
+        self.forecast(scene,np.repeat(initial[None,:],4,axis=0),config,step_s)
+        self.status=dict(enabled=True,status='source_bound',official_execution_validated=False,
+            source_frame_id=scene.frame_id,source_time=float(scene.time),
+            scope='conditional_controller_forecast_and_terminal_braking_contingency;not_observed_future')
+
+    @staticmethod
+    def _known_stationary(actor):
+        if actor.kind=='static_obstacle':return True
+        rows=[value for value in actor.history if 'time' in value and 'velocity' in value]
+        return bool(actor.kind in ('vehicle','bicycle') and np.linalg.norm(actor.velocity)<=.3
+            and len(rows)>=3 and rows[-1]['time']-rows[0]['time']>=.8
+            and all(np.linalg.norm(value['velocity'])<=.3 for value in rows))
+
+    def _local(self,world):
+        result=np.asarray(world,float).copy();result[:,:2]=world_to_ego(result[:,:2],self.origin,self.angle)
+        result[:,2]-=self.angle
+        return result
+
+    def _dense(self,forecast,offset=0.):
+        rear=np.asarray(forecast['rear_states'],float);nodes=np.asarray(forecast['times'],float)
+        times=np.arange((len(rear)-1)*self.substeps+1)*self.dt/self.substeps
+        pose=np.column_stack([np.interp(times,nodes,rear[:,axis] if axis!=2 else np.unwrap(rear[:,2])) for axis in range(3)])
+        center=pose.copy();radius=float(self.vehicle['rear_axle_to_center_m'])
+        center[:,:2]+=radius*np.c_[np.cos(center[:,2]),np.sin(center[:,2])]
+        speed=np.interp(times,nodes,np.asarray(forecast['states_world'])[:,3])
+        return self._local(np.c_[center,speed]),times+offset
+
+    def _samples(self,times):
+        key=np.asarray(times,float).tobytes()
+        if key in self.sample_cache:return self.sample_cache[key]
+        result={};horizon=float(self.predictions.times[-1])
+        for identity,trajectory in self.predictions.trajectories.items():
+            values=np.asarray(trajectory,float);heading=np.unwrap(values[:,2])
+            sample=np.column_stack([np.interp(times,self.predictions.times,
+                heading if axis==2 else values[:,axis]) for axis in range(4)])
+            beyond=times>horizon
+            sample[beyond,:2]=values[-1,:2]+(times[beyond]-horizon)[:,None]*values[-1,3]*np.array(
+                [math.cos(heading[-1]),math.sin(heading[-1])])
+            sample[:,:2]=world_to_ego(sample[:,:2],self.origin,self.angle);sample[:,2]-=self.angle
+            result[identity]=sample
+        if len(self.sample_cache)>=8:self.sample_cache.pop(next(iter(self.sample_cache)))
+        self.sample_cache[key]=result
+        return result
+
+    def _follow(self,states,samples,length,width,times):
+        s,d,tangent=project_polyline(states[:,:2],self.reference)
+        tangents=np.c_[np.cos(tangent),np.sin(tangent)]
+        from .geometry import sample_polyline
+        key=(np.asarray(times).tobytes(),float(width),self.nominal_horizon)
+        candidates=self.follow_cache.get(key)
+        if candidates is None:
+            candidates=[]
+            source_s=float(project_polyline(np.zeros(2),self.reference)[0])
+            low_speed=float(self.config.get('prediction',{}).get('low_speed_mps',.3))
+            for previous in self.following:
+                actor=self.predictions.actors[previous['id']];sample=samples[actor.id]
+                station,actor_d,heading=project_polyline(sample[:,:2],self.reference)
+                actor_foot=sample_polyline(self.reference,station)
+                sample_offset=np.linalg.norm(sample[:,:2]-actor_foot,axis=1)
+                phi=sample[:,2]-heading
+                along=actor.length/2*np.abs(np.cos(phi))+actor.width/2*np.abs(np.sin(phi))
+                across=actor.length/2*np.abs(np.sin(phi))+actor.width/2*np.abs(np.cos(phi))
+                longitudinal=sample[:,3]*np.cos(phi);lateral=sample[:,3]*np.sin(phi)
+                stationary=(sample[:,3]<=low_speed)|(actor.kind=='static_obstacle')
+                stationary=stationary.copy();stationary[0]=bool(np.asarray(previous['stationary'])[0])
+                # Terminal stopping retains the ORIGINAL lead-braking
+                # assumption. It does not invent indefinite CV safety for a
+                # moving front/rear/crossing entity beyond the P horizon.
+                beyond=times>self.nominal_horizon+1e-8
+                if np.any(beyond):
+                    anchor_sample=self._samples(np.array([self.nominal_horizon]))[actor.id][0]
+                    anchor_s,anchor_d,anchor_heading=project_polyline(anchor_sample[:2],self.reference)
+                    phi0=anchor_sample[2]-anchor_heading
+                    initial_speed=max(0.,float(anchor_sample[3]*math.cos(phi0)))
+                    brake=float(self.mpc.get('terminal_braking_mps2',4.))
+                    elapsed=np.minimum(times[beyond]-self.nominal_horizon,initial_speed/brake)
+                    station=station.copy();actor_d=actor_d.copy();along=along.copy();across=across.copy()
+                    longitudinal=longitudinal.copy();lateral=lateral.copy()
+                    station[beyond]=anchor_s+initial_speed*elapsed-.5*brake*elapsed**2
+                    actor_d[beyond]=anchor_d
+                    along[beyond]=actor.length/2*abs(math.cos(phi0))+actor.width/2*abs(math.sin(phi0))
+                    across[beyond]=actor.length/2*abs(math.sin(phi0))+actor.width/2*abs(math.cos(phi0))
+                    longitudinal[beyond]=np.maximum(0.,initial_speed-brake*(times[beyond]-self.nominal_horizon))
+                    lateral[beyond]=0.
+                    stationary[beyond]=longitudinal[beyond]<=low_speed
+                    sample_offset[beyond]=np.abs(actor_d[beyond])
+                # This flag is source evidence, never a newly observed stop
+                # obtained by extrapolating the modelled lead.
+                stationary[0]=bool(np.asarray(previous['stationary'])[0])
+                eligible=(sample_offset<=across+width/2+self.clearance)
+                eligible&=(station>source_s)&(stationary|(longitudinal>np.abs(lateral)))
+                candidates.append(dict(id=actor.id,actor_s=station,actor_d=actor_d,along=along,across=across,
+                    eligible=eligible,stationary=stationary,speed=np.maximum(0.,longitudinal)))
+            if len(self.follow_cache)>=8:self.follow_cache.pop(next(iter(self.follow_cache)))
+            self.follow_cache[key]=candidates
+        leads=candidate_following_leads(states,s,d,tangents,length,width,candidates,clearance_m=self.clearance)
+        vertices=self.vertices(states,length,width)
+        front=project_polyline(vertices.reshape(-1,2),self.reference)[0].reshape(len(states),4).max(axis=1)
+        gap=leads['lead_rear']-front-self.follow_gap
+        return np.where(np.isfinite(gap),gap,1e6),leads
+
+    def _geometry(self,states,times,*,follow_terminal_only=False,body_extra=0.,static_only=False,diagnostic=None):
+        length=float(self.vehicle['length_m'])+2*body_extra;width=float(self.vehicle['width_m'])+2*body_extra
+        polygons=shapely.polygons(self.vertices(states,length,width));samples=self._samples(times)
+        groups=dict(road=signed_body_road_clearance(polygons,self.road,self.boundary),
+            domain=self.potential.domain_clearance(states[:,:2])[0]-body_extra)
+        for identity,sample in samples.items():
+            actor=self.predictions.actors[identity]
+            stationary=self._known_stationary(actor)
+            if static_only and not stationary:continue
+            gap=(circle_gap(states,sample[:,:2],actor.radius or actor.width/2,length,width)[0] if actor.kind=='pedestrian'
+                else rectangle_gap(states,sample,length,width,actor.length,actor.width)[0])
+            unsupported=(times>float(self.predictions.times[-1])+1e-8)&(not stationary)
+            if diagnostic is not None and np.any(unsupported):
+                diagnostic.setdefault('not_evaluated_beyond_prediction_horizon',[]).append(identity)
+                hits=np.flatnonzero(unsupported&(gap<0.))
+                if len(hits):diagnostic.setdefault('diagnostic_terminal_CV_contacts',[]).append(
+                    dict(actor_id=identity,time_s=float(times[int(hits[0])]),
+                         assumption='terminal_CV_diagnostic_only_not_a_new_hard_safety_standard'))
+            groups['actor:'+identity]=np.where(unsupported,1e6,gap-self.clearance)
+        for number,item in enumerate(self.lines.values()):
+            distance=np.asarray(shapely.distance(polygons,item['geometry']),float)
+            contact=distance<=1e-8;signed=distance.copy()
+            if np.any(contact):
+                nearest=shapely.get_coordinates(shapely.get_point(shapely.shortest_line(
+                    item['geometry'],shapely.points(states[:,:2])),0))
+                offset=states[:,:2]-nearest;depth=np.linalg.norm(offset,axis=1)
+                normal=offset/np.maximum(depth[:,None],1e-10)
+                c,s=np.cos(states[:,2]),np.sin(states[:,2])
+                along=normal[:,0]*c+normal[:,1]*s;across=-normal[:,0]*s+normal[:,1]*c
+                support=length/2*np.abs(along)+width/2*np.abs(across)
+                signed[contact]=np.minimum(depth[contact]-support[contact],0.)
+            # The same signed body support used by nominal constraints gives
+            # a correction direction while a line passes through the body.
+            groups['line:'+str(number)]=signed-self.clearance
+        if self.stop_local is not None:
+            corners=self.vertices(states,length,width)
+            front=project_polyline(corners.reshape(-1,2),self.navigation)[0].reshape(len(states),4).max(axis=1)
+            groups['stop_line']=self.stop_local-front
+        if self.following:
+            gap,leads=self._follow(states,samples,length,width,times)
+            if follow_terminal_only:gap[:-1]=1e6
+            groups['following_stop']=gap
+        return groups
+
+    def _actuators(self,forecast):
+        rear=np.asarray(forecast['rear_states']);center=np.asarray(forecast['states_world'])
+        acceleration=rear[1:,4];delta=rear[1:,5]
+        max_a=float(self.mpc.get('acceleration_max_mps2',3.));min_a=float(self.mpc.get('acceleration_min_mps2',-6.))
+        max_delta=float(self.mpc.get('steering_abs_max_rad',.6));jerk=float(self.mpc.get('jerk_abs_max_mps3',8.))
+        rate=float(self.mpc.get('steering_rate_abs_max_radps',.8));lat=float(self.mpc.get('lateral_acceleration_abs_max_mps2',4.89))
+        ratio=float(self.vehicle['rear_axle_to_center_m'])/float(self.vehicle['wheelbase_m'])
+        beta=np.arctan(ratio*np.tan(delta))
+        return dict(nonnegative=rear[1:,3],speed_limit=self.max_speed-center[1:,3],
+            acceleration_min=acceleration-min_a,acceleration_max=max_a-acceleration,
+            steering=max_delta-np.abs(delta),jerk=jerk*self.dt-np.abs(np.diff(rear[:,4])),
+            steering_rate=rate*self.dt-np.abs(np.diff(rear[:,5])),
+            lateral_acceleration=lat-np.abs(center[1:,3]**2/float(self.vehicle['rear_axle_to_center_m'])*np.sin(beta)))
+
+    def _borrowing_timing(self,states):
+        """Use the SAME already selected traversal envelope, never a new permit."""
+        from .planner import _path_projection
+        contract=self.borrowing;timing=contract['timing']
+        station,_,tangent,interior=_path_projection(states[:,:2],contract['points'])
+        lower_v=np.asarray(timing['lower_v'],float)[1:].copy()
+        lower_s=np.asarray(timing['lower_s'],float)[1:].copy()
+        completion=contract.get('completion_s')
+        if completion is not None:
+            bodies=shapely.polygons(self.vertices(states,self.vehicle['length_m'],self.vehicle['width_m']))
+            returned=shapely.covers(contract['source_corridor'],bodies)&(station>=completion-.1)
+            lower_v[returned]=0.
+            lower_s=np.minimum(lower_s,max(0.,completion-contract['anchor_s']))
+        groups=dict(borrowing_speed_lower=states[:,3]-lower_v,
+            borrowing_speed_upper=np.asarray(timing['upper_v'],float)[1:]-states[:,3],
+            borrowing_progress_lower=station-contract['anchor_s']-lower_s,
+            borrowing_progress_upper=contract['anchor_s']+np.asarray(timing['upper_s'],float)[1:]-station)
+        return groups,tangent,interior
+
+    def _modelled_state(self,rear,omega=None,alpha=0.):
+        current=deepcopy(self.actual);current.update(rear_axle_pose=np.asarray(rear[:3]).tolist(),
+            rear_axle_velocity=[float(rear[3]),0.],rear_axle_acceleration=[float(rear[4]),0.],
+            tire_steering_angle=float(rear[5]),tire_steering_rate=0.,
+            angular_velocity=float(rear[3]*math.tan(rear[5])/float(self.vehicle['wheelbase_m']) if omega is None else omega),
+            angular_acceleration=float(alpha),state_origin='modelled_contingency_not_observed_future')
+        return current
+
+    def _tail(self,terminal,policy,offset,*,horizon_steps=None,omega=None,alpha=0.):
+        tracker=self.profile['tracker'];hold=int(round((self.dt*max(3,int(self.config['mpc'].get('horizon_s',3.)/self.dt))
+            +tracker['tracking_horizon']*tracker['discretization_time'])/self.dt))
+        braking=min(float(self.config.get('rules',{}).get('comfort_braking_mps2',3.)),
+            -float(self.mpc.get('acceleration_min_mps2',-6.))) if policy==0 else -float(self.mpc.get('acceleration_min_mps2',-6.))
+        reference=braking_reference(terminal,self.guide,self.vehicle,self.mpc,self.dt,braking,
+            follow_lane=policy!=2,hold_steps=hold,horizon_steps=horizon_steps)
+        forecast=self.preview(self._modelled_state(terminal,omega,alpha),reference['rear_poses'],self.profile)
+        states,times=self._dense(forecast,offset)
+        diagnostic={}
+        groups=self._geometry(states[1:],times[1:],diagnostic=diagnostic);groups.update(self._actuators(forecast))
+        minima={key:float(np.min(value)) for key,value in groups.items()}
+        minima['reference_feasibility']=0. if reference['reference_feasible'] else -1.
+        reserve=zero_reference_stop_reserve(forecast['rear_states'][-1],self.vehicle,self.profile,self.dt,
+            reference_zero_verified=True)
+        # The new constant-pose reference has zero fitted velocity exactly.
+        # Its P applicability and lag invariant are proven separately above.
+        minima['stop_tail_certification']=0. if reserve['supported'] else -1.
+        if reserve['supported']:
+            last=np.repeat(states[-1:],2,axis=0);extra=float(reserve['body_point_displacement_bound_m'])
+            remaining=self._geometry(last,np.repeat(times[-1:],2),body_extra=extra,static_only=True)
+            for key,value in remaining.items():minima[key]=min(minima.get(key,1e6),float(np.min(value)))
+            bound=float(reserve['acceleration_abs_bound_mps2'])
+            minima['acceleration_min']=min(minima['acceleration_min'],-float(self.mpc.get('acceleration_min_mps2',-6.))-bound)
+            minima['acceleration_max']=min(minima['acceleration_max'],float(self.mpc.get('acceleration_max_mps2',3.))-bound)
+            minima['jerk']=min(minima['jerk'],self.dt*(float(self.mpc.get('jerk_abs_max_mps3',8.))-reserve['jerk_abs_bound_mps3']))
+        return dict(minima=minima,forecast=forecast,reference=reference,reserve=reserve,policy=policy,
+            horizon_steps=len(reference['rear_states'])-1,offset_s=offset,future_collision_evidence=diagnostic)
+
+    def evaluate(self,nominal_local,*,is_brake=False):
+        if not self.enabled:return None
+        world=np.asarray(nominal_local).copy();world[:,:2]=ego_to_world(world[:,:2],self.origin,self.angle);world[:,2]+=self.angle
+        self.nominal_horizon=float((len(world)-1)*self.dt)
+        from .interplan_execution import ExecutionCandidateError
+        try:forecast=self.forecast(self.scene,world,self.config,self.dt)
+        except ExecutionCandidateError as error:
+            return _UnavailableExecutionCandidate(self,type(error).__name__+':'+str(error),len(world))
+        states,times=self._dense(forecast)
+        geometry=self._geometry(states[1:],times[1:],follow_terminal_only=True)
+        actuators=self._actuators(forecast)
+        timing=(self._borrowing_timing(self._local(forecast['states_world'])[1:])[0]
+            if self.borrowing is not None and not is_brake else {})
+        minima={key:float(np.min(value)) for key,value in {**geometry,**actuators,**timing}.items()}
+        terminal_follow=minima.get('following_stop',1e6)<1e5
+        need_tail=self.stop_local is not None or terminal_follow
+        tail=None
+        if need_tail:
+            candidates=[]
+            for policy in range(3):
+                try:candidates.append(self._tail(forecast['rear_states'][-1],policy,float(times[-1]),
+                    omega=float(forecast['angular_velocity'][-1]),alpha=float(forecast['angular_acceleration'][-1])))
+                except (FloatingPointError,np.linalg.LinAlgError) as exc:
+                    candidates.append(dict(minima={'stop_tail_certification':-1.},forecast=None,reference=None,
+                        reserve={'supported':False,'reason':'candidate_stop_reference_not_supported:'+type(exc).__name__},
+                        policy=policy,horizon_steps=None,offset_s=float(times[-1]),future_collision_evidence={}))
+            tail=min(candidates,key=lambda value:(min(value['minima'].values())< -float(self.mpc.get('body_constraint_tolerance_m',.001)),
+                max(0.,-min(value['minima'].values())),value['policy']))
+            for key,value in tail['minima'].items():minima[key]=min(minima.get(key,1e6),value)
+        return _ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing)
+
+
+class _ExecutionCandidate:
+    def __init__(self,engine,world,forecast,states,times,geometry,actuators,minima,tail,timing):
+        self.engine=engine;self.world=world;self.forecast=forecast;self.states=states;self.times=times
+        self.geometry=geometry;self.actuators=actuators;self.minima=minima;self.tail=tail;self._matrix=None
+        self.timing=timing
+        self.names=sorted(minima)
+        self.values=np.asarray([minima[key] for key in self.names])
+        self.valid=bool(np.isfinite(self.values).all() and np.min(forecast['rear_states'][:,3])>=-1e-8
+            and (tail is None or tail['forecast'] is None or np.min(tail['forecast']['rear_states'][:,3])>=-1e-8))
+        tolerances=np.asarray([self.constraint_tolerance(name) for name in self.names])
+        self.feasible=bool(self.valid and np.all(self.values>=-tolerances)
+            and np.all(engine.potential.domain_contains(states[1:,:2])))
+
+    def constraint_tolerance(self,name):
+        key=('speed_numerical_tolerance_mps' if name in ('speed_limit','borrowing_speed_lower','borrowing_speed_upper')
+             else 'body_constraint_tolerance_m')
+        return float(self.engine.mpc.get(key,.0001 if key=='speed_numerical_tolerance_mps' else .001))
+
+    def diagnostics(self):
+        tail=self.tail
+        return dict(self.engine.status,status='feasible' if self.feasible else 'candidate_infeasible',
+            official_execution_validated=self.feasible,
+            reference_is_original_nominal=True,prefix_horizon_s=float(self.times[-1]),
+            prefix_states_world=np.asarray(self.forecast['states_world']).tolist(),
+            prefix_rear_states=np.asarray(self.forecast['rear_states']).tolist(),
+            prefix_branch_names=self.forecast['branch_names'],
+            controller_evidence=self.forecast['evidence'],
+            minimum_by_group={key:float(value) for key,value in self.minima.items()},
+            contingency=(None if tail is None else dict(policy_index=tail['policy'],
+                reference_policy='separate_jerk_and_rate_bounded_braking_reference_then_verified_zero_reference_stop',
+                reference_feasible=False if tail['reference'] is None else tail['reference']['reference_feasible'],
+                horizon_s=None if tail['forecast'] is None else float(tail['forecast']['times'][-1]),
+                minimum_by_group=tail['minima'],reserve=tail['reserve'],
+                future_collision_scope=tail['future_collision_evidence'],
+                states_world=None if tail['forecast'] is None else np.asarray(tail['forecast']['states_world']).tolist(),
+                rear_reference=None if tail['reference'] is None else tail['reference']['rear_poses'].tolist())),
+            actor_ids=sorted(self.engine.predictions.actors),
+            forecast_actor_policy='original_current_planning_targets;prediction_then_terminal_constant_velocity',
+            extrapolation_start_s=float(self.engine.predictions.times[-1]),
+            dynamic_collision_scope='original_P_horizon_only;terminal_CV_beyond_is_diagnostic_not_certified',
+            borrowing_timing=(None if not self.timing else dict(
+                policy='same_registered_nominal_traversal_envelope_on_controlled_prefix',
+                permit_changed=False,deadline_extended=False,
+                minimum_by_group={key:float(np.min(value)) for key,value in self.timing.items()})),
+            residual_scope='road_line_static_entities_and_front_stop_spatial_envelope_only',
+            physical_sample_s=self.engine.dt/self.engine.substeps,
+            interpolation='official_interval_rear_pose_interpolation;centre_from_rear_pose',
+            actual_future_claim=False,official_controller_modified=False)
+
+    def validation(self):
+        contacts={};engine=self.engine
+        forecasts=[(self.forecast,0.)]
+        if self.tail is not None and self.tail['forecast'] is not None:
+            forecasts.append((self.tail['forecast'],self.tail['offset_s']))
+        for forecast,offset in forecasts:
+            states,times=engine._dense(forecast,offset);samples=engine._samples(times)
+            velocities=np.column_stack([np.interp(times-offset,forecast['times'],
+                forecast['center_velocity_world'][:,axis]) for axis in range(2)])
+            c,s=math.cos(engine.angle),math.sin(engine.angle)
+            own_velocity=velocities@np.array([[c,-s],[s,c]])
+            for identity,sample in samples.items():
+                actor=engine.predictions.actors[identity]
+                gap=(circle_gap(states,sample[:,:2],actor.radius or actor.width/2,
+                    engine.vehicle['length_m'],engine.vehicle['width_m'])[0] if actor.kind=='pedestrian'
+                    else rectangle_gap(states,sample,engine.vehicle['length_m'],engine.vehicle['width_m'],actor.length,actor.width)[0])
+                evaluated=(times<=float(engine.predictions.times[-1])+1e-8)|engine._known_stationary(actor)
+                hit=np.flatnonzero((gap<0.)&evaluated)
+                if not len(hit):continue
+                index=int(hit[0]);normal=sample[index,:2]-states[index,:2]
+                normal/=max(float(np.linalg.norm(normal)),1e-9)
+                other_velocity=sample[index,3]*np.array([math.cos(sample[index,2]),math.sin(sample[index,2])])
+                record=dict(actor_id=identity,time_s=float(times[index]),
+                    closing_speed_mps=max(0.,float((own_velocity[index]-other_velocity)@normal)),
+                    source='conditional_official_controller_forecast;not_observed_future')
+                if identity not in contacts or record['time_s']<contacts[identity]['time_s']:contacts[identity]=record
+        return dict(valid=self.feasible,offroad_samples=int(self.minima.get('road',0.)<0.),
+            line_violation_samples=sum(value<0. for key,value in self.minima.items() if key.startswith('line:')),
+            stop_line_passed=bool(self.minima.get('stop_line',0.)<0.),predicted_contacts=list(contacts.values()),
+            dynamic_collision_scope='original_P_horizon_only;terminal_CV_beyond_is_diagnostic_not_certified',
+            counts_are_constraint_group_alarms=True,actual_future_claim=False)
+
+    def braking_distance(self):
+        distance=float(np.linalg.norm(np.diff(self.forecast['states_world'][:,:2],axis=0),axis=1).sum())
+        terminal=float(self.forecast['states_world'][-1,3])
+        if self.tail is not None and self.tail['forecast'] is not None:
+            distance+=float(np.linalg.norm(np.diff(self.tail['forecast']['states_world'][:,:2],axis=0),axis=1).sum())
+            terminal=float(self.tail['forecast']['states_world'][-1,3])
+            if self.tail['reserve']['supported']:distance+=float(self.tail['reserve']['rear_distance_bound_m'])
+        return distance,terminal
+
+    def _dense_sensitivity(self,rear_sens,center_sens):
+        engine=self.engine;rear=np.asarray(self.forecast['rear_states']);nodes=np.asarray(self.forecast['times'])
+        times=self.times;count=rear_sens.shape[-1]
+        pose_sens=np.empty((len(times),3,count))
+        for axis in range(3):
+            for control in range(count):pose_sens[:,axis,control]=np.interp(times,nodes,rear_sens[:,axis,control])
+        heading=np.interp(times,nodes,np.unwrap(rear[:,2]));radius=float(engine.vehicle['rear_axle_to_center_m'])
+        world_sens=np.zeros((len(times),4,count));world_sens[:,:3]=pose_sens
+        world_sens[:,0]-=radius*np.sin(heading)[:,None]*pose_sens[:,2]
+        world_sens[:,1]+=radius*np.cos(heading)[:,None]*pose_sens[:,2]
+        for control in range(count):world_sens[:,3,control]=np.interp(times,nodes,center_sens[:,3,control])
+        c,s=math.cos(engine.angle),math.sin(engine.angle)
+        local=world_sens.copy();local[:,0]=c*world_sens[:,0]+s*world_sens[:,1]
+        local[:,1]=-s*world_sens[:,0]+c*world_sens[:,1]
+        return local
+
+    def linearize(self,nominal_local_sensitivity):
+        if self._matrix is not None:return self._matrix
+        engine=self.engine
+        response=engine.forecast(engine.scene,self.world,engine.config,engine.dt,with_jacobian=True)
+        if not np.allclose(response['rear_states'],self.forecast['rear_states'],rtol=0.,atol=1e-8):
+            raise ValueError('Execution derivative does not describe the candidate response')
+        world_sens=np.asarray(nominal_local_sensitivity)[:,:3].copy()
+        c,s=math.cos(engine.angle),math.sin(engine.angle)
+        x=world_sens[:,0].copy();y=world_sens[:,1].copy()
+        world_sens[:,0]=c*x-s*y;world_sens[:,1]=s*x+c*y
+        rear_sens=np.einsum('abij,ijc->abc',response['rear_jacobian'],world_sens)
+        center_sens=np.einsum('abij,ijc->abc',response['states_jacobian'],world_sens)
+        dense_sens=self._dense_sensitivity(rear_sens,center_sens)[1:]
+        prefix={};states=self.states[1:];times=self.times[1:]
+        # Geometry rows are minima over the COMPLETE dense set. Differentiate
+        # their active samples, retaining exact fresh nonlinear checks of all.
+        geometry_partials={key:np.zeros(4) for key in self.geometry}
+        active={key:int(np.argmin(value)) for key,value in self.geometry.items()}
+        for axis,epsilon in enumerate((1e-5,1e-5,1e-5)):
+            plus=states.copy();minus=states.copy();plus[:,axis]+=epsilon;minus[:,axis]-=epsilon
+            positive=engine._geometry(plus,times,follow_terminal_only=True)
+            negative=engine._geometry(minus,times,follow_terminal_only=True)
+            for key,index in active.items():geometry_partials[key][axis]=(positive[key][index]-negative[key][index])/(2*epsilon)
+        for key,index in active.items():prefix[key]=geometry_partials[key]@dense_sens[index]
+        rear=np.asarray(self.forecast['rear_states']);center=np.asarray(self.forecast['states_world'])
+        for key,value in self.actuators.items():
+            index=int(np.argmin(value));node=index+1
+            if key=='nonnegative':gradient=rear_sens[node,3]
+            elif key=='speed_limit':gradient=-center_sens[node,3]
+            elif key=='acceleration_min':gradient=rear_sens[node,4]
+            elif key=='acceleration_max':gradient=-rear_sens[node,4]
+            elif key=='steering':gradient=-np.sign(rear[node,5])*rear_sens[node,5]
+            elif key in ('jerk','steering_rate'):
+                axis=4 if key=='jerk' else 5
+                gradient=-np.sign(rear[node,axis]-rear[node-1,axis])*(rear_sens[node,axis]-rear_sens[node-1,axis])
+            else:
+                ratio=float(engine.vehicle['rear_axle_to_center_m'])/float(engine.vehicle['wheelbase_m'])
+                delta=rear[node,5];beta=math.atan(ratio*math.tan(delta))
+                derivative=ratio/(math.cos(delta)**2*(1.+ratio*ratio*math.tan(delta)**2))
+                radius=float(engine.vehicle['rear_axle_to_center_m']);v=center[node,3]
+                lateral=v*v/radius*math.sin(beta)
+                gradient=-np.sign(lateral)*(2*v/radius*math.sin(beta)*center_sens[node,3]
+                    +v*v/radius*math.cos(beta)*derivative*rear_sens[node,5])
+            prefix[key]=gradient
+        if self.timing:
+            _,tangent,interior=engine._borrowing_timing(engine._local(self.forecast['states_world'])[1:])
+            for key,value in self.timing.items():
+                index=int(np.argmin(value));node=index+1
+                if key.startswith('borrowing_speed_'):
+                    gradient=center_sens[node,3]
+                else:
+                    # The registered path is in the MPC local chart, while
+                    # kernel position sensitivities are in world coordinates.
+                    local_xy=np.array([[c,s],[-s,c]])@center_sens[node,:2]
+                    gradient=tangent[index]@local_xy*interior[index]
+                prefix[key]=-gradient if key.endswith('_upper') else gradient
+        tail_jac={}
+        if self.tail is not None and self.tail['horizon_steps'] is not None:
+            terminal=np.asarray(self.forecast['rear_states'][-1]);tail=self.tail
+            partial={key:np.zeros(6) for key in tail['minima']}
+            for axis,epsilon in enumerate((1e-4,1e-4,1e-5,1e-4,1e-4,1e-5)):
+                plus=terminal.copy();minus=terminal.copy();plus[axis]+=epsilon;minus[axis]-=epsilon
+                angular=dict(omega=float(self.forecast['angular_velocity'][-1]),
+                    alpha=float(self.forecast['angular_acceleration'][-1]))
+                positive=engine._tail(plus,tail['policy'],tail['offset_s'],horizon_steps=tail['horizon_steps'],**angular)
+                negative=engine._tail(minus,tail['policy'],tail['offset_s'],horizon_steps=tail['horizon_steps'],**angular)
+                for key in partial:partial[key][axis]=(positive['minima'].get(key,1e6)-negative['minima'].get(key,1e6))/(2*epsilon)
+            tail_jac={key:value@rear_sens[-1] for key,value in partial.items()}
+        rows=[];size=rear_sens.shape[-1]
+        for key in self.names:
+            pref=min(float(np.min(self.geometry.get(key,np.array([1e6])))),
+                     float(np.min(self.actuators.get(key,np.array([1e6])))),
+                     float(np.min(self.timing.get(key,np.array([1e6])))))
+            tail_value=1e6 if self.tail is None else self.tail['minima'].get(key,1e6)
+            rows.append(prefix.get(key,np.zeros(size)) if pref<=tail_value else tail_jac.get(key,np.zeros(size)))
+        self._matrix=np.asarray(rows)
+        return self._matrix
+
+
+class _UnavailableExecutionCandidate:
+    """An expected candidate numerical failure never becomes a safety claim.
+
+    Binding/configuration failures are deliberately not handled here. There
+    is no ideal-response substitute, artificial trajectory or clipped speed.
+    """
+    def __init__(self,engine,reason,count):
+        self.engine=engine;self.reason=reason;self.count=count
+        self.names=['forecast_supported'];self.values=np.array([-1.])
+        self.minima={'forecast_supported':-1.};self.feasible=False;self.valid=False
+
+    def diagnostics(self):
+        return dict(self.engine.status,status='candidate_infeasible',official_execution_validated=False,
+            reason=self.reason,minimum_by_group=self.minima,actual_future_claim=False)
+
+    def linearize(self,nominal_local_sensitivity):
+        return np.zeros((1,np.asarray(nominal_local_sensitivity).shape[-1]))
+
+    def constraint_tolerance(self,name):return float(self.engine.mpc.get('body_constraint_tolerance_m',.001))
+
+    def validation(self):
+        return dict(valid=False,offroad_samples=0,line_violation_samples=0,stop_line_passed=False,
+            predicted_contacts=[],execution_forecast_available=False,actual_future_claim=False)
+
+    def braking_distance(self):return None

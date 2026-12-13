@@ -489,6 +489,9 @@ def evaluate(settings, audit):
     parameters = planning_parameters(read_json(settings["parameters"]), profile,
                                      settings["dino_model"], settings["dino_device"])
     parameters["environment"] = dict(desired_speed_mps=settings["desired_speed_mps"])
+    # Official execution must bind the actual tracker/motion model; never
+    # silently fall back to the ideal numerical plant if metadata is lost.
+    parameters["interplan"]["require_execution_model"] = True
     parameters["interplan"].update({key: memory[key] for key in
                                     ("memory_source_snapshot_id", "memory_snapshot_id")})
     parameter_path = output / "planning_parameters.json"

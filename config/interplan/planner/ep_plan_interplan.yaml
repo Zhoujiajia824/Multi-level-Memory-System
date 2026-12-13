@@ -1,7 +1,12 @@
 ep_plan_interplan:
   _target_: ep_driver_interplan.planner.EPPlanInterplanPlanner
   _convert_: all
+  _recursive_: false
   config_path: ${oc.env:EP_INTERPLAN_PARAMETERS}
   numerical_python: ${oc.env:EP_INTERPLAN_NUMERICAL_PYTHON}
   settings_path: ${oc.env:EP_INTERPLAN_SETTINGS}
   output_dir: ${output_dir}/ep_plan
+  require_execution_model: true
+  execution_controller_target: ${ego_controller._target_}
+  execution_tracker_config: ${ego_controller.tracker}
+  execution_motion_config: ${ego_controller.motion_model}

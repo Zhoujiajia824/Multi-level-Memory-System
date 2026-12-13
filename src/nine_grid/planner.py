@@ -426,6 +426,16 @@ class Planner:
             raise ValueError('道路执行跟踪裕量必须是有限非负米数')
         original_scene,original_predictions=scene,predictions
         _validate_prediction_input(scene,predictions,n*dt)
+        if self.config.get('platform')=='interplan':
+            required=self.config.get('interplan',{}).get('require_execution_model',False)
+            if type(required) is not bool:raise ValueError('require_execution_model must be boolean')
+            model=scene.diagnostics.get('interplan_execution_model')
+            if required and not isinstance(model,dict):
+                raise ValueError('Official interPlan execution model is required for this source')
+            if model is not None:
+                from .interplan_execution import forecast_from_reference
+                initial_world=np.r_[scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)]
+                forecast_from_reference(scene,np.repeat(initial_world[None,:],4,axis=0),self.config,dt)
         borrowing_selection=None
         if self.borrowing is not None and not _brake_only:
             borrowing_selection=self.borrowing.select(scene,predictions,
@@ -1027,6 +1037,24 @@ class Planner:
         if physical_lines:labels.append('noncrossable_line_clearance')
         if stop_local is not None:labels.append('yield_stop_line')
         evaluations={'values':0,'linearizations':0,'value_seconds':0.,'linearization_seconds':0.,'geometry_seconds':0.}
+        execution_engine=None
+        if self.config.get('platform')=='interplan':
+            from .interplan_execution_constraints import ExecutionResponseConstraints
+            execution_borrowing=None
+            if borrowing_timing is not None:
+                source_corridor=None
+                if borrowing_completion is not None:
+                    own_ids=set(authorized_borrowing['source_lane_ids'])
+                    own=shapely.union_all([shapely.Polygon(lane.polygon) for lane in scene.lanes if lane.id in own_ids])
+                    source_corridor=shapely.transform(own,lambda xy:world_to_ego(xy,origin,angle)).buffer(tolerance)
+                execution_borrowing=dict(timing=borrowing_timing,points=borrowing_feedforward['points'],
+                    anchor_s=borrowing_anchor,completion_s=borrowing_completion,source_corridor=source_corridor)
+            execution_engine=ExecutionResponseConstraints(scene=scene,config=self.config,origin=origin,angle=angle,
+                step_s=dt,substeps=self.substeps,road=road,boundary=boundary,potential_geometry=potential_geometry,
+                reference=reference,global_reference=global_reference,guide_world=seed_world,
+                following_candidates=following_candidates,predictions=predictions,physical_lines=physical_lines,
+                body_vertices=body_vertices,clearance=actor_clearance,follow_gap=follow_gap,
+                stop_local=stop_local,max_speed=max_speed,borrowing=execution_borrowing)
 
         def dense_check(controls,dense):
             """按物理子步重积分；周车仅在原预测样本之间插值，不读取真实未来。"""
@@ -1394,6 +1422,18 @@ class Planner:
                     return (-front_partial[-1]@c['sens'][-1]-current[-1,3]/terminal_braking*c['sens'][-1,3])[None,:]
                 penalty('terminal_stopping',np.array([terminal_gap]),terminal_line_jac)
                 terminal_margins.append(terminal_gap)
+            execution_response=execution_engine.evaluate(states,is_brake=is_brake) if execution_engine is not None else None
+            if execution_response is not None:
+                # The reference still satisfies its original physical rows.
+                # Add the actual official-controller response to this SAME QP;
+                # no extra APF, changed weights or post-hoc brake selector.
+                for index,name in enumerate(execution_response.names):
+                    margin=float(execution_response.values[index])
+                    key='interplan_execution_'+name
+                    hard_row_minima[key]=margin
+                    rows.append(lambda c,index=index,response=execution_response:
+                        response.linearize(c['all'])[index:index+1])
+                    lower.append(np.array([-margin-execution_response.constraint_tolerance(name)]));upper.append(np.array([np.inf]))
             evaluations['geometry_seconds']+=time.perf_counter()-geometry_started
             # 进度属于导航，横向/航向跟踪属于局部参考，坐标用途不混用。
             progress=-float(weights.get('progress',1))*(navigation_s[-1]-(ego_s-start_arc))/scales['progress_m'];components['progress']=progress
@@ -1434,6 +1474,7 @@ class Planner:
                              and bool(domain_inside.all()) and field_invalid==0
                              and (goal_evidence is None or goal_evidence['potential_valid'])
                              and bool(np.all(shapely.covers(accepted_road,polygons))))
+            if execution_response is not None:safety_feasible=bool(safety_feasible and execution_response.feasible)
             lower_values=np.concatenate(lower);upper_values=np.concatenate(upper)
             hard_bounds_satisfied=bool(np.all(lower_values<=tolerance) and np.all(upper_values>=-tolerance))
             if navsim and audit_only:
@@ -1455,6 +1496,7 @@ class Planner:
                 safety_feasible=bool(safety_feasible),maneuver_feasible=maneuver_feasible,
                 dense_validation=dense,is_brake=bool(is_brake),
                 execution_constraints=execution_constraints,
+                interplan_execution_candidate=execution_response,
                 violation=max(0.,-min(constrained_minima.values()),-control_margin),goal_evidence=goal_evidence,
                 potential_invalid_samples=field_invalid)
             def linearize():
@@ -1888,15 +1930,31 @@ class Planner:
                 if not value['valid']:continue
                 value['initialization_source']=label;value['candidate_source']='current_state_braking'
                 evidence=value['dense_validation'];contacts=evidence['predicted_contacts']
+                response=value.get('interplan_execution_candidate')
+                if response is not None:
+                    controlled=response.validation()
+                    evidence=dict(evidence,offroad_samples=evidence['offroad_samples']+controlled['offroad_samples'],
+                        line_violation_samples=evidence['line_violation_samples']+controlled['line_violation_samples'],
+                        stop_line_passed=evidence['stop_line_passed'] or controlled['stop_line_passed'])
+                    contacts=[*contacts,*controlled['predicted_contacts']]
                 _,lateral,route_heading=project_polyline(value['states'][:,:2],brake_reference)
                 # 用实际动力学的速度积分比较制动行程；不能用沿导航投影，
                 # 否则拉直偏离弯道反而会因“少前进”获得更低的停止线亏量。
                 travel=float(dt*np.sum(value['states'][:-1,3]+.5*(1.-1./self.substeps)*dt*braking_controls[:,0]))
+                controlled_terminal=None
+                if response is not None:
+                    controlled_distance=response.braking_distance()
+                    if controlled_distance is not None:travel,controlled_terminal=controlled_distance
                 beta=np.r_[np.arctan(axle_ratio*np.tan(braking_controls[:,1])),np.arctan(axle_ratio*np.tan(braking_controls[-1,1]))]
                 braking_metrics={'distance_m':travel,'terminal_speed_mps':float(value['states'][-1,3]),
                     'navigation_lateral_rms_m':float(np.sqrt(np.mean(lateral**2))),
                     'navigation_direction_rms_rad':float(np.sqrt(np.mean(wrap_angle(route_heading-value['states'][:,2]-beta)**2))),
                     'distance_comparison_resolution_m':.001,'speed_comparison_resolution_mps':.001}
+                if controlled_terminal is not None:
+                    braking_metrics.update(terminal_speed_mps=controlled_terminal,
+                        distance_source='official_controller_prediction_plus_separate_stop_contingency')
+                elif response is not None:
+                    braking_metrics['distance_source']='nominal_minimum_risk_estimate;official_response_unavailable_not_validated'
                 value['braking_risk_metrics']=braking_metrics
                 # 仅有限制动集合内排序：物理危险优先，再比较停车能力，
                 # 同级才保持导航；不让毫米以下积分噪声压过转向连续性。
@@ -1922,6 +1980,9 @@ class Planner:
             'braking_reference_source':'public_navigation' if navsim else 'navigation_consistent_current_lane',
             'execution_constraints':accepted.get('execution_constraints'),
             'interplan_actuator_projection':initial_actuator_projection,
+            'interplan_execution_response':(accepted['interplan_execution_candidate'].diagnostics()
+                if accepted.get('interplan_execution_candidate') is not None
+                else None if execution_engine is None else execution_engine.status),
             'initial_speed_recovery':speed_recovery,
             'tracking_corridor_policy':'soft' if reported_soft_tracking else 'hard',
             'admitted_maneuver_tracking':dict(enabled=admitted_borrow_tracking and not accepted.get('is_brake'),
