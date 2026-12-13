@@ -17,6 +17,7 @@ from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from nine_grid.contracts import Actor, Lane, SceneSnapshot, plain
+from nine_grid.geometry import covers_at_coordinate_precision
 from . import INPUT_CONDITION
 
 
@@ -799,7 +800,9 @@ class InterplanInputAdapter:
                     displacement = float(np.linalg.norm(ego.position - before))
                     # This is a geometric bridge between the two actual
                     # observations, not an invented executed trajectory.
-                    covered = bool(native.covers(LineString([before, ego.position])))
+                    observed_bridge = LineString([before, ego.position])
+                    strict_covered = bool(native.covers(observed_bridge))
+                    covered = bool(strict_covered or covers_at_coordinate_precision(native, observed_bridge))
                     accepted = bool(covered and 0 < observed_distance <= upper and displacement <= upper
                         and start_residual <= first.width / 2 + .3
                         and finish_residual <= first.width / 2 + .3
@@ -811,7 +814,10 @@ class InterplanInputAdapter:
                         current_baseline_residual_m=prefix_residual,
                         current_baseline_prefix_offset_m=prefix_offset,
                         projected_travel_m=observed_distance, actual_displacement_m=displacement,
-                        observed_position_bridge_inside_native_union=covered)
+                        observed_position_bridge_inside_native_union=covered,
+                        observed_position_bridge_strict_native_covers=strict_covered,
+                        observed_position_bridge_roundoff_qualified=bool(covered and not strict_covered),
+                        native_union_coverage_policy='strict_covers_or_bounded_float64_coordinate_roundoff')
                     if accepted:
                         distance = observed_distance
             evidence["observed_motion"] = dict(dt_s=dt, native_path_distance_m=distance,

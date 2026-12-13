@@ -5,6 +5,35 @@ import numpy as np
 from shapely.geometry import Point, Polygon
 
 
+def covers_at_coordinate_precision(area, shape):
+    """Native-face predicate with only a float64 coordinate-roundoff bound.
+
+    UTM-scale overlays can leave an ULP-scale slit along a shared native seam.
+    Rebase the predicate locally, then bound BOTH missing area and maximum
+    distance. This never returns or replaces an expanded permission geometry.
+    NumPy/Shapely 1.x suffice for use in the official SDK adapter.
+    """
+    if area.covers(shape):
+        return True
+    if area.is_empty or shape.is_empty or not area.is_valid or not shape.is_valid:
+        return False
+    from shapely.affinity import translate
+    scale=max(1.,*(abs(float(value)) for value in (*area.bounds,*shape.bounds)))
+    epsilon=16.*float(np.spacing(scale))
+    origin=shape.centroid
+    local_area=translate(area,xoff=-origin.x,yoff=-origin.y)
+    local_shape=translate(shape,xoff=-origin.x,yoff=-origin.y)
+    outside=local_shape.difference(local_area)
+    if outside.is_empty:
+        return True
+    if float(outside.area)>epsilon*float(local_shape.length):
+        return False
+    # A round buffer with one segment per quadrant is inscribed: every tested
+    # point remains within epsilon of the unchanged original native area.
+    # The distance predicate also rejects zero-area, arbitrarily long slivers.
+    return local_area.buffer(epsilon,1).covers(outside)
+
+
 def wrap_angle(angle):
     return (np.asarray(angle) + np.pi) % (2 * np.pi) - np.pi
 

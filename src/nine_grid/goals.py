@@ -8,7 +8,8 @@ import numpy as np
 from shapely.geometry import Point, Polygon, LineString
 
 from .geometry import (clean_polyline, polyline_lengths, project_polyline,
-                       sample_polyline, rectangle_corners, wrap_angle)
+                       sample_polyline, rectangle_corners, wrap_angle,
+                       covers_at_coordinate_precision as _covers_at_coordinate_precision)
 from .quintic_reference import quintic_offsets, initial_lateral_state, spatial_samples
 
 
@@ -271,35 +272,6 @@ def goal_seed_path(scene, goal):
         finished=arc>=final_s
         offset[finished]=center_d[finished]
     return clean_polyline(base+normal*offset[:, None])
-
-
-def _covers_at_coordinate_precision(area, shape):
-    """Native-face membership with a bound derived only from float64 ULPs.
-
-    UTM-scale overlays can leave a one-ULP slit along a shared native seam.
-    Rebase the predicate locally, then require BOTH its missing area and its
-    maximum distance to remain within the world-coordinate roundoff bound.
-    The returned map/permission geometry is never buffered or replaced.
-    """
-    if area.covers(shape):
-        return True
-    if area.is_empty or shape.is_empty or not area.is_valid or not shape.is_valid:
-        return False
-    from shapely.affinity import translate
-    scale=max(1.,*(abs(float(value)) for value in (*area.bounds,*shape.bounds)))
-    epsilon=16.*float(np.spacing(scale))
-    origin=shape.centroid
-    local_area=translate(area,xoff=-origin.x,yoff=-origin.y)
-    local_shape=translate(shape,xoff=-origin.x,yoff=-origin.y)
-    outside=local_shape.difference(local_area)
-    if outside.is_empty:
-        return True
-    if float(outside.area)>epsilon*float(local_shape.length):
-        return False
-    # This is only a numeric predicate, not an expanded authorized corridor.
-    # The round buffer is inscribed, so no tested point can be farther than
-    # epsilon from the unchanged native face, including thin protrusions.
-    return local_area.buffer(epsilon,1).covers(outside)
 
 
 def validate_local_goal(scene, reference, value):

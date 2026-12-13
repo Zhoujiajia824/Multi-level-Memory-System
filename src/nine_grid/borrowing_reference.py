@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -43,10 +44,36 @@ def _polygon(lane):
     return Polygon(np.asarray(lane.polygon, float))
 
 
+_OFFSET_BASIS_CACHE_SIZE=8
+_OFFSET_BASIS_ENTRY_BYTES=256*1024
+
+
+@lru_cache(maxsize=_OFFSET_BASIS_CACHE_SIZE)
+def _cached_offset_basis(route_shape,route_dtype,route_bytes,ss_shape,ss_dtype,ss_bytes):
+    """Only exact immutable coordinates; no scene, traffic or permission."""
+    route=np.frombuffer(route_bytes,dtype=np.dtype(route_dtype)).reshape(route_shape)
+    ss=np.frombuffer(ss_bytes,dtype=np.dtype(ss_dtype)).reshape(ss_shape)
+    base=sample_polyline(route,ss)
+    heading=project_polyline(base,route)[2]
+    normal=np.c_[-np.sin(heading),np.cos(heading)]
+    # Byte-backed arrays cannot be made writable by a caller. The small entry
+    # limit below bounds key+base+normal payload to at most 2 MiB in the LRU.
+    return tuple(np.frombuffer(value.tobytes(),dtype=value.dtype).reshape(value.shape)
+                 for value in (base,normal))
+
+
 def _offset_world(route, ss, dd):
-    base = sample_polyline(route, ss)
-    heading = project_polyline(base, route)[2]
-    return base+np.c_[-np.sin(heading), np.cos(heading)]*np.asarray(dd)[:, None]
+    route_array=np.asarray(route);stations=np.asarray(ss)
+    payload=route_array.nbytes+stations.nbytes+32*stations.size
+    if (not route_array.dtype.hasobject and not stations.dtype.hasobject
+            and payload<=_OFFSET_BASIS_ENTRY_BYTES):
+        base,normal=_cached_offset_basis(route_array.shape,route_array.dtype.str,route_array.tobytes(),
+            stations.shape,stations.dtype.str,stations.tobytes())
+    else:
+        base=sample_polyline(route,ss)
+        heading=project_polyline(base,route)[2]
+        normal=np.c_[-np.sin(heading),np.cos(heading)]
+    return base+normal*np.asarray(dd)[:,None]
 
 
 class BorrowingManager:
