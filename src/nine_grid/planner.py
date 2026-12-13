@@ -22,6 +22,20 @@ from .geometry import (clean_polyline, ego_to_world, world_to_ego,
                        rectangle_corners, polyline_lengths, project_polyline, sample_polyline, wrap_angle)
 
 
+def _borrowing_attempt_candidate(value,origin,angle,source=None):
+    """Freeze an optimizer candidate, separately from the later brake wrapper."""
+    if value is None:return None
+    states=np.asarray(value['states'],float).copy()
+    states[:,:2]=ego_to_world(states[:,:2],origin,angle);states[:,2]+=angle
+    return dict(source=source,candidate_source=value.get('candidate_source'),
+        initialization_source=value.get('initialization_source'),
+        states_world=states.tolist(),controls=np.asarray(value['controls'],float).tolist(),
+        constraint_minima=deepcopy(value['minima']),valid=bool(value['valid']),
+        safety_feasible=bool(value['safety_feasible']),
+        maneuver_feasible=bool(value['maneuver_feasible']),is_brake=bool(value['is_brake']),
+        objective=float(value['objective']))
+
+
 def propagate(state, control, length=5., dt=.1, substeps=5,
               wheelbase_m=None,rear_axle_to_center_m=None):
     """几何中心自行车模型显式Euler；未提供轴距时保持highway原公式。"""
@@ -951,7 +965,7 @@ class Planner:
                     headings=np.unwrap(connection['headings']-angle),
                     tangents=np.unwrap(np.arctan2(derivatives[:,1],derivatives[:,0])),
                     width_m=connection['width_m']))
-        def seed(scale=1.):
+        def seed(scale=1.,acceleration_profile=None):
             controls=[];state=initial.copy();last=previous_control.copy()
             for step_index in range(n):
                 s,d,_=project_polyline(state[:2],seed_reference);kappa=float(np.interp(s,seed_arc,seed_curvature))
@@ -981,7 +995,8 @@ class Planner:
                 if stop_local is not None:
                     global_s=project_polyline(state[:2],global_reference)[0]
                     desired=min(desired,np.sqrt(max(0.,2*braking*(stop_local-global_s-scene.ego.length/2))))
-                wanted_acceleration=(desired-state[3])*1.2
+                wanted_acceleration=((desired-state[3])*1.2 if acceleration_profile is None
+                    else float(acceleration_profile[step_index]))
                 if preparation_profile is not None:
                     wanted_acceleration=min(wanted_acceleration,preparation_profile['accelerations'][step_index])
                 control=np.clip([np.clip(wanted_acceleration,last[0]-max_jerk*dt,last[0]+max_jerk*dt),np.clip(steer,last[1]-max_rate*dt,last[1]+max_rate*dt)],[min_a,-max_delta],[max_a,max_delta])
@@ -1613,11 +1628,15 @@ class Planner:
             return (not value['valid'],inner_merit(value)) if navsim and audit_only else preference(value)
         qp_before=(self.qp.cache_builds,self.qp.cache_hits,self.qp.setup_seconds)
         statuses=[];last=None;initial_diagnostics=[];qp_seconds=0.;iterations=0
+        last_qp_nominal=None;last_qp_origin=None
+        initial_borrowing_candidates=[]
         nominal=terms(controls)
         nominal_source='shifted_previous' if warm else 'navigation_seed'
         def record_initial(value,source):
             initial_diagnostics.append({'source':source,'minimum':min(value['minima'].values()),
                 'minimum_by_group':value['minima'],'cost':value['objective'],'cost_terms':value['components']})
+            if borrowing_contract is not None and not borrowing_contract.get('already_committed',False):
+                initial_borrowing_candidates.append((source,value))
         record_initial(nominal,nominal_source)
         motion_seed_evidence=dict(eligible=False,evaluated=False,selected=False,
             policy='same_maneuver_selected_controls_fresh_current_frame_evaluation',
@@ -1670,6 +1689,30 @@ class Planner:
                 nominal,nominal_source=forward,'low_speed_forward_seed'
                 controls=nominal['controls']
                 initial_warm_recovery['selected']=True
+        borrowing_initialization=dict(eligible=False,evaluated=False,selected=False,
+            policy='existing_reachable_acceleration_envelope_midpoint_same_MPC_constraints')
+        if (self.config.get('platform')=='interplan' and not _brake_only
+                and borrowing_contract is not None and borrowing_contract.get('active')
+                and borrowing_contract.get('gap_accepted')
+                and not borrowing_contract.get('already_committed',False)
+                and borrowing_timing is not None and borrowing_timing['feasible']
+                and not nominal['safety_feasible']):
+            # A speed-error seed can sit on the declared upper envelope while
+            # the fixed official preview controller slightly overshoots it.
+            # Compare one interior reachable profile, keeping the same lateral
+            # construction, control projection, objective and hard constraints.
+            midpoint=.5*(np.asarray(borrowing_timing['lower_a'],float)
+                +np.asarray(borrowing_timing['upper_a'],float))
+            candidate=terms(project(seed(acceleration_profile=midpoint)))
+            record_initial(candidate,'borrowing_timing_midpoint_seed')
+            borrowing_initialization.update(eligible=True,evaluated=True,
+                source='borrowing_timing_midpoint_seed',
+                current_safety_feasible=bool(candidate['safety_feasible']),
+                current_maneuver_feasible=bool(candidate['maneuver_feasible']),
+                minimum_by_group=candidate['minima'],cost=candidate['objective'])
+            if candidate['valid'] and preference(candidate)<preference(nominal):
+                nominal,nominal_source=candidate,'borrowing_timing_midpoint_seed'
+                controls=nominal['controls'];borrowing_initialization['selected']=True
         initial_reselection={'evaluated':False,'selected':False}
         if not nominal['valid'] or (not audit_only and not nominal['safety_feasible']):
             initial_reselection.update(evaluated=True,original_violation=nominal['violation'])
@@ -1746,6 +1789,8 @@ class Planner:
                     self.qp.last_unscaled_duals=duals
                     pending_recovery_qp=None
                 else:
+                    last_qp_nominal=nominal
+                    last_qp_origin=dict(iteration=iteration+1,call='main_linearization')
                     step,success,status,spent=self.qp.solve(nominal['hessian'],nominal['gradient'],nominal['matrix'],nominal['lower'],nominal['upper'],low,high)
             except (RuntimeError,np.linalg.LinAlgError) as exc:
                 statuses.append(f'QP数值异常：{type(exc).__name__}: {exc}')
@@ -1765,6 +1810,8 @@ class Planner:
                     qp_trust_recovery.update(attempted=True,original_status=status,
                         original_residuals=dict(getattr(self.qp,'last_diagnostics',{})))
                     try:
+                        last_qp_nominal=nominal
+                        last_qp_origin=dict(iteration=iteration+1,call='physical_box_retry_same_linearization')
                         retry_step,retry_ok,retry_status,retry_spent=self.qp.solve(
                             nominal['hessian'],nominal['gradient'],nominal['matrix'],
                             nominal['lower'],nominal['upper'],wide_low,wide_high)
@@ -1845,6 +1892,8 @@ class Planner:
                                         probe_low=np.tile([min_a,-max_delta],n)-probe['controls'].ravel()
                                         probe_high=np.tile([max_a,max_delta],n)-probe['controls'].ravel()
                                         try:
+                                            last_qp_nominal=probe
+                                            last_qp_origin=dict(iteration=iteration+1,call='alternative_initialization_probe',source=probe_source)
                                             ps,ok,why,seconds=self.qp.solve(probe['hessian'],probe['gradient'],
                                                 probe['matrix'],probe['lower'],probe['upper'],probe_low,probe_high)
                                             qp_seconds+=seconds
@@ -2069,6 +2118,7 @@ class Planner:
                 upper_speed_mps=preparation_upper.tolist(),profile=preparation_profile)),
             'initial_warm_start_recovery':initial_warm_recovery,
             'borrowing_motion_initialization':motion_seed_evidence,
+            'borrowing_timing_initialization':borrowing_initialization,
             'failed_qp_reseed':failed_qp_reseed,
             'tracking_reserve_recovery':reserve_recovery,
             'linearized_qp_trust_recovery':qp_trust_recovery,
@@ -2212,11 +2262,30 @@ class Planner:
             diagnostics['interplan_borrowing']=contract
             diagnostics['maneuver_completion_feasible']=contract['execution_admitted']
             if not contract['execution_admitted'] and not contract.get('already_committed',False):
+                outer_attempt=dict(schema='interplan-borrowing-attempt-1',
+                    frame_id=original_scene.frame_id,time=float(original_scene.time),
+                    coordinates='source_scene_world_xy_m;heading_rad;speed_mps',
+                    control_semantics='nominal_acceleration_mps2_and_front_tire_angle_rad',
+                    initial_candidates=[_borrowing_attempt_candidate(value,origin,angle,source)
+                        for source,value in initial_borrowing_candidates],
+                    last_qp_nominal=_borrowing_attempt_candidate(last_qp_nominal,origin,angle),
+                    last_qp_origin=deepcopy(last_qp_origin),
+                    final_nominal=_borrowing_attempt_candidate(nominal,origin,angle),
+                    accepted_before_fallback=_borrowing_attempt_candidate(accepted,origin,angle),
+                    reference_state_before=deepcopy(reference_state_before),
+                    borrowing_timing=deepcopy(borrowing_timing),
+                    solver={key:deepcopy(diagnostics[key]) for key in (
+                        'solver_status','optimizer_termination','iteration_history','cold_start',
+                        'warm_start','warm_shift_steps','initial_guess_source','deadline_budget_seconds',
+                        'planning_seconds','solver_seconds','qp_seconds','sqp_iterations',
+                        'last_qp_residuals','qp_cache_builds','qp_cache_hits')})
                 braking_result=self.emergency_brake(original_scene,original_predictions,
                     '尚未接纳的清障时序不可执行，保持原车道制动',answer)
                 braking_result.diagnostics['rejected_borrowing_candidate']=dict(
                     maneuver_id=contract.get('maneuver_id'),execution_admitted=False,
-                    constraint_minima=accepted['minima'],gap=contract.get('gap'))
+                    constraint_minima=accepted['minima'],gap=contract.get('gap'),
+                    constraint_minima_semantics='accepted_before_fallback_candidate_may_be_braking',
+                    outer_attempt=outer_attempt)
                 self.previous=None
                 return braking_result
         # 首控制差分锚定真实已执行控制；数值热启动不等于硬连续性保证。
