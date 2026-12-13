@@ -28,12 +28,21 @@ def _vehicle_wheelbase(value):
     """Read the effective SDK vehicle, never substitute a numerical constant."""
     if isinstance(value,dict):
         target=value.get('_target_')
-        if target!="nuplan.common.actor_state.vehicle_parameters.get_pacifica_parameters":
+        if target not in (
+                "nuplan.common.actor_state.vehicle_parameters.get_pacifica_parameters",
+                "nuplan.common.actor_state.vehicle_parameters.VehicleParameters"):
             raise ValueError("Unsupported official execution vehicle parameter factory")
-        # This pure data factory constructs no controller, model or world.
+        # The pinned Hydra config uses the explicit VehicleParameters data
+        # constructor, while the tracker's default uses its Pacifica factory.
+        # Neither builds a controller, motion model or world.  Do not delegate
+        # to generic Hydra instantiation or accept arbitrary nested targets.
+        if any(key.startswith('_') and key not in ('_target_','_convert_') for key in value):
+            raise ValueError("Unsupported official execution vehicle configuration directive")
         module,name=target.rsplit('.',1)
         factory=getattr(importlib.import_module(module),name)
-        value=factory(**{key:item for key,item in value.items() if not key.startswith('_')})
+        supplied={key:item for key,item in value.items() if not key.startswith('_')}
+        arguments=inspect.signature(factory).bind(**supplied)
+        value=factory(*arguments.args,**arguments.kwargs)
     wheelbase=float(value.wheel_base)
     if not math.isfinite(wheelbase) or wheelbase<=0:
         raise ValueError("Official execution vehicle wheelbase must be finite positive metres")
