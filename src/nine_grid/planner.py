@@ -1731,6 +1731,7 @@ class Planner:
         registered_borrowing_initialization=dict(eligible=False,evaluated=False,selected=False,
             registered_source_verified=registered_source,
             policy='registered_reachable_acceleration_upper_envelope_same_MPC_constraints')
+        registered_borrowing_failed_candidate=None
         if (self.config.get('platform')=='interplan' and not _brake_only
                 and registered_source and borrowing_contract.get('already_committed') is True
                 and borrowing_contract.get('active') and borrowing_contract.get('gap_accepted')
@@ -1743,6 +1744,7 @@ class Planner:
             # its lower schedule. Recheck one existing upper-profile seed;
             # neither the native permit nor any execution bound is renewed.
             candidate=terms(project(seed(acceleration_profile=np.asarray(borrowing_timing['upper_a'],float))))
+            if not candidate['safety_feasible']:registered_borrowing_failed_candidate=candidate
             record_initial(candidate,'registered_borrowing_timing_upper_seed')
             registered_borrowing_initialization.update(eligible=True,evaluated=True,
                 source='registered_borrowing_timing_upper_seed',
@@ -2258,6 +2260,26 @@ class Planner:
                               for identity,info in predictions.diagnostics.items()
                               if identity in predictions.actors and isinstance(info,dict) and info.get('valid') is False],
             'last_optimizer_constraints':None if last is None else {'minimum_by_group':last['minima'],'cost':last['objective']}}
+        if registered_borrowing_failed_candidate is not None:
+            value=registered_borrowing_failed_candidate
+            failed=_borrowing_attempt_candidate(value,origin,angle,'registered_borrowing_timing_upper_seed')
+            failed.update(frame_id=original_scene.frame_id,time=float(original_scene.time),
+                state_semantics='nominal_geometric_center_world_XY_heading_rad_speed_mps',
+                control_semantics='nominal_acceleration_mps2_front_tire_angle_rad')
+            response=value.get('interplan_execution_candidate')
+            forecast=getattr(response,'forecast',None)
+            if (isinstance(forecast,dict) and all(key in forecast for key in ('states_world','rear_states','times'))
+                    and all(isinstance(getattr(response,section,None),dict) for section in ('geometry','actuators','timing'))):
+                failed['controlled_prefix']=dict(actual_future_claim=False,
+                    states_world=np.asarray(forecast['states_world']).tolist(),
+                    rear_states_world=np.asarray(forecast['rear_states']).tolist(),
+                    rear_columns=['x_m','y_m','heading_rad','speed_mps','acceleration_mps2','tire_angle_rad'],
+                    times_s=np.asarray(forecast['times']).tolist(),
+                    minima_by_section={section:{key:float(np.min(array)) for key,array in getattr(response,section).items()}
+                        for section in ('geometry','actuators','timing')})
+            elif response is not None:
+                failed['controlled_prefix_unavailable']=response.diagnostics()
+            registered_borrowing_initialization['failed_candidate']=failed
         states=accepted['states'].copy();controls=accepted['controls'].copy()
         states[:,:2]=ego_to_world(states[:,:2],origin,angle);states[:,2]+=angle;self.previous=controls.copy();self.previous_time=scene.time
         self.previous_reference_revision=selection.revision

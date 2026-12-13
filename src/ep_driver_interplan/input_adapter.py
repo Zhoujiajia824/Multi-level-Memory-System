@@ -230,7 +230,7 @@ class InterplanInputAdapter:
             source = unary_union([Polygon(lanes[key].polygon) for key in old['registration']['source_lane_ids']])
             body = self._body_polygon(scene.ego.position, scene.ego.heading, scene.ego.length, scene.ego.width)
             heading = project(np.asarray(old['registration']['source_route_points'], float), scene.ego.position)[2]
-            if (not old.get('observed_outside_source', False) and source.covers(body)
+            if (not old.get('observed_outside_source', False) and covers_at_coordinate_precision(source,body)
                     and abs(_wrap(heading-scene.ego.heading)) <= .35):
                 self._completed_borrowing_ids.add(registration['maneuver_id'])
                 self._last_completed_borrowing = dict(active=False, phase='cancelled',
@@ -366,7 +366,7 @@ class InterplanInputAdapter:
             self._borrowing = dict(registration=registration, geometry=geometry,
                 registered_time=float(scene.time), registered_cursor=self.route_cursor,
                 source_navigation_ids=list(scene.route_lane_ids),
-                observed_outside_source=not source_road.covers(self._body_polygon(
+                observed_outside_source=not covers_at_coordinate_precision(source_road,self._body_polygon(
                     scene.ego.position, scene.ego.heading, scene.ego.length, scene.ego.width)),
                 return_since=None, observed_return_complete=False)
         else:
@@ -388,7 +388,9 @@ class InterplanInputAdapter:
         source_road = unary_union([Polygon(lanes[key].polygon) for key in source_ids])
         point = Point(ego.position)
         body = self._body_polygon(ego.position, ego.heading, ego.length, ego.width)
-        if not source_road.covers(body):
+        source_body_strict=bool(source_road.covers(body))
+        source_body_covered=covers_at_coordinate_precision(source_road,body)
+        if not source_body_covered:
             stored['observed_outside_source'] = True
         route = np.asarray(registration['source_route_points'], dtype=float)
         distances = np.r_[0., np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))]
@@ -413,7 +415,7 @@ class InterplanInputAdapter:
         _, _, proxy, _, source_angle = min(source_candidates)
         phase = str(stored.get('last_selected_phase', '')).lower()
         returning = phase in ('return', 'returning', 'abort', 'aborting', 'complete', 'completed', 'cancel', 'cancelled')
-        if (source_road.covers(body) and source_angle <= .35
+        if (source_body_covered and source_angle <= .35
                 and (s >= float(registration['return_s'])-.35 or returning)):
             if stored['return_since'] is None:
                 stored['return_since'] = float(time_s)
@@ -458,7 +460,10 @@ class InterplanInputAdapter:
             authorization_source='previous_selected_safe_plan_and_native_map;not_current_collision_certificate',
             last_selected_frame_id=stored.get('last_selected_frame_id'),
             source_heading_error_rad=source_angle,
-            actual_body_within_registered_road=bool(allowed.covers(body)))
+            actual_body_within_registered_road=bool(covers_at_coordinate_precision(allowed,body)),
+            actual_body_within_registered_road_strict=bool(allowed.covers(body)),
+            actual_body_within_source_road_strict=source_body_strict,
+            native_body_coverage_policy='unchanged_native_faces_with_float64_coordinate_precision_predicate')
         if 'traversal_points' not in status:
             status['traversal_points'] = np.asarray(geometry['traversal_points'],float).tolist()
         association = dict(projection_residual_m=residual, lane_s_m=arc, valid=True,

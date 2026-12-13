@@ -111,6 +111,142 @@ def _shared_episode_directory(settings, episode_id, output_dir):
     return candidate
 
 
+def _original_bound_request(line, plan, episode_dir):
+    """Reparse the unchanged RPC bytes, independently of the mutated scene."""
+    request = json.loads(line)
+    source = request.get("scene", {})
+    observed = source.get("diagnostics", {})
+    current = observed.get("interplan_execution_model", {}).get("current_state", {})
+    response = plan.diagnostics.get("interplan_execution_response", {})
+    frame, time_s = plan.frame_id, plan.time
+    source_us = observed.get("source_timestamp_us")
+    if (request.get("operation") != "step"
+            or request.get("episode_id") != Path(episode_dir).name
+            or not frame.startswith(Path(episode_dir).name + ":")
+            or any(value.get("frame_id") != frame or value.get("time") != time_s
+                   for value in (request, source))
+            or not isinstance(response, dict)
+            or response.get("source_frame_id") != frame or response.get("source_time") != time_s
+            or current.get("source_frame_id") != frame or current.get("source_time") != time_s
+            or type(source_us) is not int or current.get("time_us") != source_us
+            or frame.rsplit(":", 1)[-1] != str(source_us)):
+        raise ValueError("Planning input evidence is not bound to its original source")
+    return request
+
+
+def _write_bound_planning_input(path, line, request, plan, pipeline, settings, *, schema, trigger, limitations):
+    import hashlib
+    from nine_grid.contracts import plain
+
+    parameters = plain(pipeline.config)
+    encoded_parameters = json.dumps(parameters, sort_keys=True, allow_nan=False).encode("utf-8")
+    evidence = dict(schema=schema, frame_id=plan.frame_id, time=plan.time,
+        request=request, parameters=parameters,
+        parameters_sha256=hashlib.sha256(encoded_parameters).hexdigest(),
+        rpc_line_sha256=hashlib.sha256(line.encode("utf-8")).hexdigest(),
+        source_sha256=settings.get("source_sha256"),
+        frozen_parameters_sha256=settings.get("frozen_parameters_sha256"), trigger=trigger,
+        reference_state_before=plan.diagnostics.get("reference_state_before"),
+        replay_limitations=limitations)
+    encoded = json.dumps(plain(evidence), ensure_ascii=False, allow_nan=False)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(encoded)
+
+
+def _archive_registered_upper_fallback(line, plan, pipeline, episode_dir, settings):
+    """Best-effort retention of one returned registered-upper fallback input.
+
+    A normal fallback is not an RPC exception.  The original request line is
+    reparsed only for this event because pipeline preparation mutates its scene.
+    Preserve a rejected upper candidate when supplied by the planner, without
+    claiming a complete numerical warm/history replay or changing the plan.
+    """
+    diagnostics = plan.diagnostics
+    initialization = diagnostics.get("registered_borrowing_timing_initialization")
+    if (not isinstance(initialization, dict)
+            or initialization.get("eligible") is not True
+            or initialization.get("evaluated") is not True
+            or initialization.get("registered_source_verified") is not True
+            or initialization.get("current_safety_feasible") is not False
+            or initialization.get("source") != "registered_borrowing_timing_upper_seed"
+            or diagnostics.get("candidate_source") != "current_state_braking"):
+        return
+    try:
+        path = Path(episode_dir) / "registered_upper_fallback_input.json"
+        if path.exists():
+            return
+        request = _original_bound_request(line, plan, episode_dir)
+        frame, time_s = plan.frame_id, plan.time
+        failed = initialization.get("failed_candidate")
+        retained = (isinstance(failed, dict) and failed.get("frame_id") == frame
+            and failed.get("time") == time_s and failed.get("source") == initialization["source"]
+            and isinstance(failed.get("states_world"), list) and len(failed["states_world"]) >= 2
+            and all(isinstance(row, list) and len(row) == 4 for row in failed["states_world"])
+            and isinstance(failed.get("controls"), list)
+            and len(failed["controls"]) == len(failed["states_world"]) - 1
+            and all(isinstance(row, list) and len(row) == 2 for row in failed["controls"]))
+        limitations = ["complete_pre_solve_numeric_warm_and_history_state_not_retained"]
+        if not retained:
+            limitations.insert(0, "rejected_upper_candidate_states_and_controls_not_retained")
+        elif not isinstance(failed.get("controlled_prefix"), dict):
+            limitations.append("rejected_upper_controlled_prefix_unavailable" if isinstance(
+                failed.get("controlled_prefix_unavailable"), dict) else "rejected_upper_controlled_prefix_not_retained")
+        _write_bound_planning_input(path, line, request, plan, pipeline, settings,
+            schema="interplan-registered-upper-fallback-input-1",
+            trigger=dict(registered_upper_initialization=initialization,
+                candidate_source=diagnostics.get("candidate_source"),
+                execution_mode=diagnostics.get("execution_mode")),
+            limitations=limitations)
+    except FileExistsError:
+        pass
+    except Exception:
+        print("Failed to archive the original registered-upper fallback input", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+
+
+def _archive_registered_pose_connection_rejection(line, plan, pipeline, episode_dir, settings):
+    """Keep the first numerical pose rejection while SDK registration is active."""
+    contract = plan.diagnostics.get("interplan_borrowing")
+    if (not isinstance(contract, dict)
+            or contract.get("rejection") != "no_valid_actual_pose_connection_within_frozen_maneuver"
+            or plan.diagnostics.get("candidate_source") != "current_state_braking"):
+        return
+    try:
+        path = Path(episode_dir) / "registered_pose_connection_rejection_input.json"
+        if path.exists():
+            return
+        request = _original_bound_request(line, plan, episode_dir)
+        native = request["scene"]["diagnostics"].get("interplan_borrowing_observed_state")
+        if not isinstance(native, dict):
+            return
+        if native.get("frame_id") != plan.frame_id or native.get("time") != plan.time:
+            raise ValueError("SDK borrowing observation is not bound to its original source")
+        state = native.get("state")
+        if (not isinstance(state, dict) or state.get("active") is not True
+                or state.get("committed") is not True or state.get("registration_confirmed_by_sdk") is not True
+                or any(state.get(key) for key in ("cancelled", "completed", "observed_return_complete"))):
+            return
+        registration = state.get("registration")
+        maneuver_id = state.get("maneuver_id")
+        if (not isinstance(registration, dict) or not maneuver_id
+                or registration.get("maneuver_id") != maneuver_id
+                or contract.get("maneuver_id") != maneuver_id
+                or not isinstance(contract.get("registration"), dict)
+                or contract["registration"].get("maneuver_id") != maneuver_id):
+            return
+        _write_bound_planning_input(path, line, request, plan, pipeline, settings,
+            schema="interplan-registered-pose-connection-rejection-input-1",
+            trigger=dict(layer="numerical_reference_selection", sdk_registration_revoked=False,
+                sdk_registration_active=True, registration_confirmed_by_sdk=True,
+                maneuver_id=maneuver_id, numerical_borrowing_rejection=contract),
+            limitations=["complete_pre_solve_numeric_warm_and_history_state_not_retained"])
+    except FileExistsError:
+        pass
+    except Exception:
+        print("Failed to archive the original registered-pose-connection rejection input", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+
+
 def serve(input_stream, output_stream, settings, output_dir, pipeline_factory=None):
     """One failure ends this worker; no invented fallback plan is returned."""
     from nine_grid.contracts import plain
@@ -285,6 +421,8 @@ def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_fac
                     plan = pipeline.step(scene)
                 from .rpc import plan_from_packet
                 plan_from_packet(plain(plan), scene)
+                _archive_registered_upper_fallback(line, plan, pipeline, episode_dir, settings)
+                _archive_registered_pose_connection_rejection(line, plan, pipeline, episode_dir, settings)
                 reply(dict(protocol=PROTOCOL, operation="step_result", request_id=request_id,
                     episode_id=episode_id, frame_id=scene.frame_id, time=float(scene.time),
                     ok=True, plan=plan, counts=getattr(pipeline, "counts", {}),

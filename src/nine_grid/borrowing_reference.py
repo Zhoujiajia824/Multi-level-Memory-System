@@ -17,7 +17,7 @@ import numpy as np
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
-from .geometry import (actor_shape, clean_polyline, polyline_lengths,
+from .geometry import (actor_shape, clean_polyline, covers_at_coordinate_precision, polyline_lengths,
                        project_polyline, rectangle_corners, sample_polyline, wrap_angle)
 from .quintic_reference import frame_geometry, initial_lateral_state, quintic_offsets, spatial_samples
 
@@ -213,7 +213,7 @@ class BorrowingManager:
         indices = np.flatnonzero(arc >= es-1e-5)
         bodies = [Polygon(rectangle_corners(path[i], headings[i], scene.ego.length, scene.ego.width)) for i in indices]
         native_road=allowed.intersection(scene.drivable)
-        if any(not native_road.covers(Point(path[i])) for i in indices):
+        if any(not covers_at_coordinate_precision(native_road,Point(path[i])) for i in indices):
             self._geometry_failure=dict(reason='reference_centre_outside_native_permission')
             return False
         road = native_road.buffer(.001)
@@ -665,7 +665,7 @@ class BorrowingManager:
                     continue
                 # In-lane always wins. A borrowing path must actually occupy
                 # the named opposite lane, not merely a broader map union.
-                if mode!='inlane_nudge' and not any(not own.covers(Point(point)) for point in path):
+                if mode!='inlane_nudge' and not any(not covers_at_coordinate_precision(own,Point(point)) for point in path):
                     continue
                 try:
                     narrowed,chosen_corridor,chosen_borrow=self._narrow_registration(scene,registration,path,float(offset))
@@ -1205,7 +1205,7 @@ class BorrowingManager:
             if cap is None or not self._geometry_ok(scene,path,domains['corridor'],obstacles):continue
             arc=polyline_lengths(path);anchor=float(project_polyline(scene.ego.position,path)[0])
             future=path[arc>=anchor-1e-7]
-            if any(not domains['field_corridor'].covers(Point(point)) for point in future):continue
+            if any(not covers_at_coordinate_precision(domains['field_corridor'],Point(point)) for point in future):continue
             trial=deepcopy(proposal)
             trial.pop('motion_handoff',None)
             if len(option)>3:trial['motion_handoff']=deepcopy(option[3])
