@@ -1433,7 +1433,7 @@ class Planner:
                     hard_row_minima[key]=margin
                     rows.append(lambda c,index=index,response=execution_response:
                         response.linearize(c['all'])[index:index+1])
-                    lower.append(np.array([-margin-execution_response.constraint_tolerance(name)]));upper.append(np.array([np.inf]))
+                    lower.append(np.array([-margin]));upper.append(np.array([np.inf]))
             evaluations['geometry_seconds']+=time.perf_counter()-geometry_started
             # 进度属于导航，横向/航向跟踪属于局部参考，坐标用途不混用。
             progress=-float(weights.get('progress',1))*(navigation_s[-1]-(ego_s-start_arc))/scales['progress_m'];components['progress']=progress

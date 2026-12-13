@@ -10,14 +10,60 @@ from dataclasses import replace
 import math
 import numpy as np
 import shapely
-from shapely.geometry import Point,Polygon
+from shapely.geometry import Point,Polygon,LineString
 
 from .geometry import (clean_polyline,polyline_lengths,project_polyline,wrap_angle,
-                       world_to_ego,ego_to_world)
+                       world_to_ego,ego_to_world,covers_at_coordinate_precision,rectangle_corners)
 from .stop_control import brake_acceleration_limit
 from .following_channel import candidate_following_leads
 from .realtime_solver import circle_gap,rectangle_gap
 from .tracking_reserve import signed_body_road_clearance
+
+
+def verified_return_following_chart(scene):
+    """Use only an observed, frozen native source chart for an early return.
+
+    This is a following-coordinate choice, never new tracking geometry or a
+    permission. A failed verification deliberately leaves the finite chart's
+    coverage rows responsible for refusing an unsupported certificate.
+    """
+    contract=scene.diagnostics.get('interplan_borrowing',{})
+    if not (isinstance(contract,dict) and contract.get('early_return') is True
+            and contract.get('aborted_before_obstacle') is True and contract.get('already_committed') is True):
+        return None,dict(policy='original_tracking_chart')
+    evidence=dict(policy='registered_native_source_chart_for_early_return',verified=False)
+    observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+    if (not isinstance(observed,dict) or observed.get('frame_id')!=scene.frame_id
+            or observed.get('time')!=scene.time or not isinstance(observed.get('state'),dict)):
+        return None,dict(evidence,reason='current_observed_registration_missing')
+    registration=contract.get('registration');previous=observed['state'].get('registration')
+    if (not isinstance(registration,dict) or not isinstance(previous,dict)
+            or {key:value for key,value in registration.items() if key!='phase'}
+                !={key:value for key,value in previous.items() if key!='phase'}):
+        return None,dict(evidence,reason='frozen_registration_mismatch')
+    from .borrowing_contract import borrowing_geometry
+    try:geometry=borrowing_geometry(scene)
+    except ValueError:return None,dict(evidence,reason='registered_native_geometry_invalid')
+    if geometry is None:return None,dict(evidence,reason='registered_native_geometry_unavailable')
+    ids=geometry['source_lane_ids'];lanes={lane.id:lane for lane in scene.lanes}
+    if scene.ego.lane_id not in ids+geometry['allowed_added_lane_ids']:
+        return None,dict(evidence,reason='actual_native_lane_not_in_registration')
+    for first,second in zip(ids,ids[1:]):
+        if (second not in lanes[first].successors
+                or np.linalg.norm(lanes[first].center[-1]-lanes[second].center[0])>2.):
+            return None,dict(evidence,reason='source_native_chain_not_directed_and_connected')
+    route=geometry['source_route_points']
+    if not covers_at_coordinate_precision(geometry['source_field_corridor'],LineString(route)):
+        return None,dict(evidence,reason='source_chart_not_covered_by_named_native_source_faces')
+    body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
+    if not covers_at_coordinate_precision(geometry['corridor'],body):
+        return None,dict(evidence,reason='actual_body_not_in_registered_native_corridor')
+    station,_,heading=project_polyline(scene.ego.position,route,heading=scene.ego.heading)
+    if math.cos(float(heading-scene.ego.heading))<=0.:
+        return None,dict(evidence,reason='actual_body_heading_not_in_source_traversal_direction')
+    return route,dict(evidence,verified=True,source_lane_ids=list(ids),
+        maneuver_id=registration['maneuver_id'],source_route_unchanged=True,
+        actual_source_station_m=float(station),tracking_or_permission_changed=False)
 
 
 def braking_reference(terminal_rear,guide_world,vehicle,mpc,step_s,braking,*,
@@ -186,6 +232,8 @@ class ExecutionResponseConstraints:
         # as ordinary infeasibility. This probe is a reference signal only.
         initial=np.r_[scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)]
         self.forecast(scene,np.repeat(initial[None,:],4,axis=0),config,step_s)
+        following_chart,self.following_chart_evidence=verified_return_following_chart(self.scene)
+        if following_chart is not None:self.reference=world_to_ego(following_chart,origin,angle)
         self.status=dict(enabled=True,status='source_bound',official_execution_validated=False,
             source_frame_id=scene.frame_id,source_time=float(scene.time),
             scope='conditional_controller_forecast_and_terminal_braking_contingency;not_observed_future')
@@ -237,6 +285,7 @@ class ExecutionResponseConstraints:
         candidates=self.follow_cache.get(key)
         if candidates is None:
             candidates=[]
+            chart_end=float(polyline_lengths(self.reference)[-1])
             source_s=float(project_polyline(np.zeros(2),self.reference)[0])
             low_speed=float(self.config.get('prediction',{}).get('low_speed_mps',.3))
             for previous in self.following:
@@ -244,6 +293,9 @@ class ExecutionResponseConstraints:
                 station,actor_d,heading=project_polyline(sample[:,:2],self.reference)
                 actor_foot=sample_polyline(self.reference,station)
                 sample_offset=np.linalg.norm(sample[:,:2]-actor_foot,axis=1)
+                forward_residual=np.einsum('ni,ni->n',sample[:,:2]-actor_foot,
+                    np.c_[np.cos(heading),np.sin(heading)])
+                forward_uncovered=(station>=chart_end-1e-7)&(forward_residual>1e-7)
                 phi=sample[:,2]-heading
                 along=actor.length/2*np.abs(np.cos(phi))+actor.width/2*np.abs(np.sin(phi))
                 across=actor.length/2*np.abs(np.sin(phi))+actor.width/2*np.abs(np.cos(phi))
@@ -257,6 +309,12 @@ class ExecutionResponseConstraints:
                 if np.any(beyond):
                     anchor_sample=self._samples(np.array([self.nominal_horizon]))[actor.id][0]
                     anchor_s,anchor_d,anchor_heading=project_polyline(anchor_sample[:2],self.reference)
+                    # At a short return-path endpoint, signed lateral d alone
+                    # loses an arbitrarily large longitudinal residual. Keep
+                    # the SAME physical coverage check used inside the P
+                    # horizon; a distant actor cannot teleport to the endpoint
+                    # merely because the contingency time crossed 3 seconds.
+                    anchor_offset=float(np.linalg.norm(anchor_sample[:2]-sample_polyline(self.reference,anchor_s)))
                     phi0=anchor_sample[2]-anchor_heading
                     initial_speed=max(0.,float(anchor_sample[3]*math.cos(phi0)))
                     brake=float(self.mpc.get('terminal_braking_mps2',4.))
@@ -270,19 +328,53 @@ class ExecutionResponseConstraints:
                     longitudinal[beyond]=np.maximum(0.,initial_speed-brake*(times[beyond]-self.nominal_horizon))
                     lateral[beyond]=0.
                     stationary[beyond]=longitudinal[beyond]<=low_speed
-                    sample_offset[beyond]=np.abs(actor_d[beyond])
+                    sample_offset[beyond]=anchor_offset
+                    anchor_residual=float((anchor_sample[:2]-sample_polyline(self.reference,anchor_s))@
+                        np.array([math.cos(anchor_heading),math.sin(anchor_heading)]))
+                    forward_uncovered[beyond]=bool(anchor_s>=chart_end-1e-7 and anchor_residual>1e-7)|(station[beyond]>chart_end+1e-7)
                 # This flag is source evidence, never a newly observed stop
                 # obtained by extrapolating the modelled lead.
                 stationary[0]=bool(np.asarray(previous['stationary'])[0])
                 eligible=(sample_offset<=across+width/2+self.clearance)
                 eligible&=(station>source_s)&(stationary|(longitudinal>np.abs(lateral)))
+                coverage_eligible=(np.abs(actor_d)<=across+width/2+self.clearance)
+                coverage_eligible&=(station>source_s)&(stationary|(longitudinal>np.abs(lateral)))
                 candidates.append(dict(id=actor.id,actor_s=station,actor_d=actor_d,along=along,across=across,
-                    eligible=eligible,stationary=stationary,speed=np.maximum(0.,longitudinal)))
+                    eligible=eligible,stationary=stationary,speed=np.maximum(0.,longitudinal),
+                    forward_uncovered=forward_uncovered,coverage_eligible=coverage_eligible,
+                    coverage_rear_lower_bound=np.minimum(station-along,chart_end)))
             if len(self.follow_cache)>=8:self.follow_cache.pop(next(iter(self.follow_cache)))
             self.follow_cache[key]=candidates
         leads=candidate_following_leads(states,s,d,tangents,length,width,candidates,clearance_m=self.clearance)
         vertices=self.vertices(states,length,width)
-        front=project_polyline(vertices.reshape(-1,2),self.reference)[0].reshape(len(states),4).max(axis=1)
+        corners=vertices.reshape(-1,2)
+        corner_s,_,corner_heading=project_polyline(corners,self.reference)
+        front=corner_s.reshape(len(states),4).max(axis=1)
+        # Arc length clamps at an endpoint. Preserve the actual positive
+        # longitudinal residual there: neither the centre nor any body corner
+        # may be treated as covered after it left this finite front chart.
+        end=float(polyline_lengths(self.reference)[-1])
+        centre_residual=np.einsum('ni,ni->n',states[:,:2]-sample_polyline(self.reference,s),tangents)
+        corner_tangent=np.c_[np.cos(corner_heading),np.sin(corner_heading)]
+        corner_residual=np.einsum('ni,ni->n',corners-sample_polyline(self.reference,corner_s),corner_tangent)
+        centre_coverage=end-s-np.maximum(0.,centre_residual)
+        corner_coverage=(end-corner_s-np.maximum(0.,corner_residual)).reshape(len(states),4).min(axis=1)
+        leads['reference_forward_coverage']=np.minimum(centre_coverage,corner_coverage)
+        actor_coverage=np.full(len(states),1e6)
+        phi=states[:,2]-tangent
+        own_along=.5*(length*np.abs(np.cos(phi))+width*np.abs(np.sin(phi)))
+        own_across=.5*(length*np.abs(np.sin(phi))+width*np.abs(np.cos(phi)))
+        for candidate in candidates:
+            lateral_clear=np.abs(candidate['actor_d']-d)>candidate['across']+own_across+self.clearance
+            behind=candidate['actor_s']+candidate['along']<s-own_along-self.clearance
+            released=bool(candidate['stationary'][0])&candidate['stationary']&(lateral_clear|behind)
+            unsupported=candidate['coverage_eligible']&candidate['forward_uncovered']&~released
+            # This is an explicit conservative coverage bound, not a phantom
+            # actor at the endpoint. A partially covered long front vehicle
+            # cannot evade 2m simply because its centre is beyond the chart.
+            actor_coverage=np.minimum(actor_coverage,np.where(unsupported,
+                candidate['coverage_rear_lower_bound']-front-self.follow_gap,1e6))
+        leads['reference_actor_coverage']=actor_coverage
         gap=leads['lead_rear']-front-self.follow_gap
         return np.where(np.isfinite(gap),gap,1e6),leads
 
@@ -328,6 +420,8 @@ class ExecutionResponseConstraints:
             gap,leads=self._follow(states,samples,length,width,times)
             if follow_terminal_only:gap[:-1]=1e6
             groups['following_stop']=gap
+            groups['following_reference_forward_coverage']=leads['reference_forward_coverage']
+            groups['following_reference_actor_coverage']=leads['reference_actor_coverage']
         return groups
 
     def _actuators(self,forecast):
@@ -477,6 +571,11 @@ class _ExecutionCandidate:
                 permit_changed=False,deadline_extended=False,
                 minimum_by_group={key:float(np.min(value)) for key,value in self.timing.items()})),
             residual_scope='road_line_static_entities_and_front_stop_spatial_envelope_only',
+            following_chart=self.engine.following_chart_evidence,
+            following_coverage_supported=all(value>=-self.constraint_tolerance(name)
+                for name,value in self.minima.items() if name.startswith('following_reference_')),
+            following_coverage_minimum_by_group={name:value for name,value in self.minima.items()
+                if name.startswith('following_reference_')},
             physical_sample_s=self.engine.dt/self.engine.substeps,
             interpolation='official_interval_rear_pose_interpolation;centre_from_rear_pose',
             actual_future_claim=False,official_controller_modified=False)
