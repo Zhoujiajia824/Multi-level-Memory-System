@@ -185,7 +185,11 @@ class BorrowingManager:
         arc = polyline_lengths(path)
         indices = np.flatnonzero(arc >= es-1e-5)
         bodies = [Polygon(rectangle_corners(path[i], headings[i], scene.ego.length, scene.ego.width)) for i in indices]
-        road = allowed.intersection(scene.drivable).buffer(.001)
+        native_road=allowed.intersection(scene.drivable)
+        if any(not native_road.covers(Point(path[i])) for i in indices):
+            self._geometry_failure=dict(reason='reference_centre_outside_native_permission')
+            return False
+        road = native_road.buffer(.001)
         # An explicitly noncrossable physical marking cannot be overridden by
         # an interPlan virtual/unknown divider permission.
         lines = [LineString(edge['points']) for lane in scene.lanes for edge in lane.boundaries

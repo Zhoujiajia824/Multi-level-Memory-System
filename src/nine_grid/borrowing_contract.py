@@ -182,23 +182,19 @@ def borrowing_geometry(scene, *, require_active=True):
     corridor,borrow=native_borrowing_corridor(scene.lanes,scene.drivable,registration)
     lanes={lane.id:lane for lane in scene.lanes}
     source_ids=list(registration['source_lane_ids'])
-    extra_ids=[*registration.get('borrowed_lane_ids',[]),
-               *registration.get('additional_same_direction_lane_ids',[])]
-    # Centre-sampled APF support and full physical vehicle permission have
-    # different meanings. A median-width band must never cut legal shoulders
-    # off a complete vehicle in a widening native lane.
-    source_field=_polygonal(unary_union([Polygon(lanes[key].polygon) for key in source_ids]).intersection(
-        unary_union([LineString(lanes[key].center).buffer(float(lanes[key].width)/2,cap_style=2)
-                     for key in source_ids])).intersection(scene.drivable))
-    added_field=(_polygonal(borrow.intersection(unary_union([
-        LineString(lanes[key].center).buffer(float(lanes[key].width)/2,cap_style=2)
-        for key in extra_ids]))) if extra_ids else Polygon())
-    field=_polygonal(source_field.union(added_field).intersection(scene.drivable))
+    # This maneuver already grants exact, direction-checked native faces and
+    # a frozen longitudinal window. A lane's average width/2 band is not its
+    # measured curved/widening boundary: intersecting it again can remove
+    # legal reference centres that the physical registration just accepted.
+    # Keep the APF defined only on this SAME unexpanded native permission.
+    source_field=_polygonal(unary_union([Polygon(lanes[key].polygon) for key in source_ids]).intersection(scene.drivable))
+    added_field=borrow
+    field=corridor
     route=_line(registration['source_route_points'])
     traversal=contract.get('traversal_points')
     traversal=route if traversal is None else _line(traversal)
     return dict(corridor=corridor,borrow_corridor=borrow,field_corridor=field,
-        added_field_corridor=added_field,source_route_points=route,
+        source_field_corridor=source_field,added_field_corridor=added_field,source_route_points=route,
         registration=registration,contract=contract,source_lane_ids=list(registration['source_lane_ids']),
         borrowed_lane_ids=list(registration.get('borrowed_lane_ids',[])),
         additional_same_direction_lane_ids=list(registration.get('additional_same_direction_lane_ids',[])),

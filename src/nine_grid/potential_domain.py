@@ -151,7 +151,7 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
         'domain_registration_is_vehicle_safety_certificate': False,
         'adjacent_permissions': permissions,
         'navigation_connections': [{'from_lane_id': pair[0], 'to_lane_id': pair[1]} for pair in sorted(connections)],
-        'geometry': 'union(per_role_chain(union(actual_lane_polygons) intersect union(native_centerline_half_width_bands));confirmed_traversed_navigation_connection_band) intersect drivable',
+        'geometry': 'union(per_role_chain(validated_corridor_when_registered;otherwise union(actual_lane_polygons) intersect union(native_centerline_half_width_bands));confirmed_traversed_navigation_connection_band) intersect drivable',
         'intersection_type': intersection_type, 'domain_type': domain.geom_type,
         'numeric_overlay': repair,
         'chain_numeric_overlays': chain_overlays,

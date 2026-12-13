@@ -966,9 +966,19 @@ class Planner:
         def execution_projection(value):
             return _project_navsim_execution_controls(value,speed,dt,min_a,max_a,max_delta,
                 previous_control,max_jerk,max_rate,max_lat,wheelbase,rear)
-        project=(lambda value:execution_projection(value)[0]) if navsim else (
+        reachable_actuator_projection=navsim or self.config.get('platform')=='interplan'
+        project=(lambda value:execution_projection(value)[0]) if reachable_actuator_projection else (
             lambda value:_project_executable_controls(value,speed,dt,min_a,max_a,max_delta))
-        controls=project(controls)
+        initial_actuator_projection=None
+        if self.config.get('platform')=='interplan':
+            raw_controls=controls.copy()
+            controls,initial_actuator_projection=execution_projection(controls)
+            initial_actuator_projection.update(
+                source='actual_current_previous_control',
+                maximum_control_change=float(np.max(np.abs(controls-raw_controls))),
+                original_first_control=raw_controls[0].tolist(),projected_first_control=controls[0].tolist())
+        else:
+            controls=project(controls)
         road_hard_margin=None;actor_hard_margins={};reserve_recovery=None
         if navsim and audit_only:
             from .tracking_reserve import (build_tracking_reserve_recovery,signed_body_road_clearance,
@@ -1911,6 +1921,7 @@ class Planner:
             'diagnostic_only_safety_failure':bool(audit_only and not accepted['safety_feasible'] and not accepted.get('is_brake')),
             'braking_reference_source':'public_navigation' if navsim else 'navigation_consistent_current_lane',
             'execution_constraints':accepted.get('execution_constraints'),
+            'interplan_actuator_projection':initial_actuator_projection,
             'initial_speed_recovery':speed_recovery,
             'tracking_corridor_policy':'soft' if reported_soft_tracking else 'hard',
             'admitted_maneuver_tracking':dict(enabled=admitted_borrow_tracking and not accepted.get('is_brake'),

@@ -81,6 +81,7 @@ def lane_role_geometry(scene, current_lane_id=None, front_m=40., rear_m=20.):
         own=trace_lane(scene,source_id,back_m=rear_m,front_m=front_m,center_role=True)
         if own is None:
             raise ValueError('借道缺少可核验的原公共车道链')
+        own['validated_corridor']=borrowing['source_field_corridor']
         route=borrowing['source_route_points']
         side=registration.get('side')
         if side not in ('left','right'):
