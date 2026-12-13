@@ -273,6 +273,35 @@ def goal_seed_path(scene, goal):
     return clean_polyline(base+normal*offset[:, None])
 
 
+def _covers_at_coordinate_precision(area, shape):
+    """Native-face membership with a bound derived only from float64 ULPs.
+
+    UTM-scale overlays can leave a one-ULP slit along a shared native seam.
+    Rebase the predicate locally, then require BOTH its missing area and its
+    maximum distance to remain within the world-coordinate roundoff bound.
+    The returned map/permission geometry is never buffered or replaced.
+    """
+    if area.covers(shape):
+        return True
+    if area.is_empty or shape.is_empty or not area.is_valid or not shape.is_valid:
+        return False
+    from shapely.affinity import translate
+    scale=max(1.,*(abs(float(value)) for value in (*area.bounds,*shape.bounds)))
+    epsilon=16.*float(np.spacing(scale))
+    origin=shape.centroid
+    local_area=translate(area,xoff=-origin.x,yoff=-origin.y)
+    local_shape=translate(shape,xoff=-origin.x,yoff=-origin.y)
+    outside=local_shape.difference(local_area)
+    if outside.is_empty:
+        return True
+    if float(outside.area)>epsilon*float(local_shape.length):
+        return False
+    # This is only a numeric predicate, not an expanded authorized corridor.
+    # The round buffer is inscribed, so no tested point can be farther than
+    # epsilon from the unchanged native face, including thin protrusions.
+    return local_area.buffer(epsilon,1).covers(outside)
+
+
 def validate_local_goal(scene, reference, value):
     """严格原帧解释，不夹紧、不吸附、不按新帧重新加 delta_s。"""
     if not isinstance(reference, dict) or reference.get('frame_id') != scene.frame_id or reference.get('time') != scene.time:
@@ -316,7 +345,8 @@ def validate_local_goal(scene, reference, value):
             if Polygon(lane.polygon).covers(Point(world)):
                 rejected_reasons.append(reason)
             continue
-        if lane.id in borrowed_ids and not borrowing['borrow_corridor'].covers(Point(world)):
+        added_native=lane.id in borrowed_ids
+        if added_native and not _covers_at_coordinate_precision(borrowing['borrow_corridor'],Point(world)):
             rejected_reasons.append('目标超出已登记临时借道区间')
             continue
         # 当前车道的已核查导航含连接段；邻道只能沿相容公开后继。
@@ -327,13 +357,23 @@ def validate_local_goal(scene, reference, value):
             if target_delta>=native['verified_forward_until_m']-1e-6:
                 rejected_reasons.append('目标跨过尚未验证的NAVSIM原生车道连接')
                 continue
-        _, lateral, tangent = project_polyline(world, path, heading=heading)
-        if abs(lateral) > lane.width/2-scene.ego.width/2+1e-6:
-            continue
+        if added_native:
+            # _continuation deliberately returns the complete out/pass/return
+            # maneuver. It is not this native lane's centre or measured width.
+            # Preserve the exact goal and native direction; identify its real
+            # segment and check the body against the bounded registered faces.
+            if not _covers_at_coordinate_precision(Polygon(lane.polygon),Point(world)):
+                continue
+            _,lateral,tangent=project_polyline(world,np.asarray(lane.center,float))
+        else:
+            _, lateral, tangent = project_polyline(world, path, heading=heading)
+            if abs(lateral) > lane.width/2-scene.ego.width/2+1e-6:
+                continue
         corners = rectangle_corners(world, tangent, scene.ego.length, scene.ego.width)
-        if not scene.drivable.covers(Polygon(corners)):
+        body=Polygon(corners)
+        if not (_covers_at_coordinate_precision(scene.drivable,body) if added_native else scene.drivable.covers(body)):
             continue
-        if lane.id in borrowed_ids and not borrowing['corridor'].covers(Polygon(corners)):
+        if added_native and not _covers_at_coordinate_precision(borrowing['corridor'],body):
             rejected_reasons.append('目标完整车体超出已登记临时借道与归回走廊')
             continue
         if abs(lateral) < best:

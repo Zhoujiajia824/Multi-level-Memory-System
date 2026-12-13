@@ -773,11 +773,55 @@ class InterplanInputAdapter:
             # fresh tolerance on every native segment of a long return path.
             tolerance = 2.
             upper = max(initial_speed, current_speed) * dt + .5 * acceleration * dt ** 2 + tolerance
+            endpoint_distance = distance
+            prefix_bridge = None
+            if dt > 0 and distance > upper and len(path) == 2:
+                # A successor's polygon may begin well before its baseline.
+                # Changing native polygon membership there does not mean that
+                # the untravelled predecessor baseline tail was just driven.
+                # Reproject only these two observed poses onto this already
+                # verified direct native edge; never search another road/lap.
+                first, last = lanes[path[0]], lanes[path[-1]]
+                before = np.asarray(observed["position"], dtype=float)
+                prefix_s, prefix_residual, prefix_heading = project(last.center, ego.position)
+                prefix_offset = float(np.dot(ego.position - last.center[0],
+                    [math.cos(prefix_heading), math.sin(prefix_heading)]))
+                native = unary_union([Polygon(first.polygon), Polygon(last.polygon)])
+                if (prefix_s <= 1e-7 and prefix_offset < -1e-7
+                        and prefix_residual > last.width / 2 + .3
+                        and Polygon(first.polygon).covers(Point(before))
+                        and Polygon(last.polygon).covers(Point(ego.position))
+                        and abs(_wrap(ego.heading - prefix_heading)) <= .35):
+                    chart = _clean(np.vstack([first.center, last.center]))
+                    start, start_residual, _ = project(chart, before)
+                    finish, finish_residual, tangent = project(chart, ego.position)
+                    observed_distance = finish - start
+                    displacement = float(np.linalg.norm(ego.position - before))
+                    # This is a geometric bridge between the two actual
+                    # observations, not an invented executed trajectory.
+                    covered = bool(native.covers(LineString([before, ego.position])))
+                    accepted = bool(covered and 0 < observed_distance <= upper and displacement <= upper
+                        and start_residual <= first.width / 2 + .3
+                        and finish_residual <= first.width / 2 + .3
+                        and abs(_wrap(ego.heading - tangent)) <= .35)
+                    prefix_bridge = dict(valid=accepted,
+                        policy="observed_direct_native_prefix_common_chart;unchanged_travel_bound",
+                        lane_path=list(path), previous_chart_s_m=start, current_chart_s_m=finish,
+                        previous_residual_m=start_residual, current_residual_m=finish_residual,
+                        current_baseline_residual_m=prefix_residual,
+                        current_baseline_prefix_offset_m=prefix_offset,
+                        projected_travel_m=observed_distance, actual_displacement_m=displacement,
+                        observed_position_bridge_inside_native_union=covered)
+                    if accepted:
+                        distance = observed_distance
             evidence["observed_motion"] = dict(dt_s=dt, native_path_distance_m=distance,
                 previous_speed_mps=initial_speed, current_speed_mps=current_speed,
                 acceleration_max_mps2=acceleration, geometry_allowance_m=tolerance,
                 maximum_distance_m=upper, valid=bool(dt > 0 and distance <= upper),
                 allowance_policy="one_global_2m_allowance_not_per_segment")
+            if prefix_bridge is not None:
+                evidence["observed_motion"].update(baseline_endpoint_distance_m=endpoint_distance,
+                    native_prefix_bridge=prefix_bridge)
             return dt > 0 and distance <= upper
         if self.previous_lane_id is None:
             evidence.update(valid=True, reason="initial_observed_pose_earliest_matching_occurrence")
