@@ -1713,6 +1713,45 @@ class Planner:
             if candidate['valid'] and preference(candidate)<preference(nominal):
                 nominal,nominal_source=candidate,'borrowing_timing_midpoint_seed'
                 controls=nominal['controls'];borrowing_initialization['selected']=True
+        observed_borrowing=scene.diagnostics.get('interplan_borrowing_observed_state')
+        native_borrowing=(observed_borrowing.get('state',{})
+            if isinstance(observed_borrowing,dict) else {})
+        native_registration=(native_borrowing.get('registration',{})
+            if isinstance(native_borrowing,dict) else {})
+        registered_source=bool(isinstance(observed_borrowing,dict)
+            and observed_borrowing.get('frame_id')==scene.frame_id
+            and observed_borrowing.get('time')==scene.time
+            and isinstance(native_borrowing,dict) and native_borrowing.get('committed') is True
+            and native_borrowing.get('active') is True
+            and not native_borrowing.get('observed_return_complete')
+            and not native_borrowing.get('cancelled')
+            and isinstance(native_registration,dict) and native_registration.get('maneuver_id')
+            and borrowing_contract is not None
+            and native_registration.get('maneuver_id')==borrowing_contract.get('registration',{}).get('maneuver_id'))
+        registered_borrowing_initialization=dict(eligible=False,evaluated=False,selected=False,
+            registered_source_verified=registered_source,
+            policy='registered_reachable_acceleration_upper_envelope_same_MPC_constraints')
+        if (self.config.get('platform')=='interplan' and not _brake_only
+                and registered_source and borrowing_contract.get('already_committed') is True
+                and borrowing_contract.get('active') and borrowing_contract.get('gap_accepted')
+                and not any(borrowing_contract.get(key) for key in
+                    ('early_return','recovery_only','cancelled','completed'))
+                and borrowing_timing is not None and borrowing_timing['feasible']
+                and not nominal['safety_feasible']):
+            # A registered maneuver can have an admissible accelerating prefix
+            # even when a speed-error seed and the old selected controls lag
+            # its lower schedule. Recheck one existing upper-profile seed;
+            # neither the native permit nor any execution bound is renewed.
+            candidate=terms(project(seed(acceleration_profile=np.asarray(borrowing_timing['upper_a'],float))))
+            record_initial(candidate,'registered_borrowing_timing_upper_seed')
+            registered_borrowing_initialization.update(eligible=True,evaluated=True,
+                source='registered_borrowing_timing_upper_seed',
+                current_safety_feasible=bool(candidate['safety_feasible']),
+                current_maneuver_feasible=bool(candidate['maneuver_feasible']),
+                minimum_by_group=candidate['minima'],cost=candidate['objective'])
+            if candidate['valid'] and preference(candidate)<preference(nominal):
+                nominal,nominal_source=candidate,'registered_borrowing_timing_upper_seed'
+                controls=nominal['controls'];registered_borrowing_initialization['selected']=True
         initial_reselection={'evaluated':False,'selected':False}
         if not nominal['valid'] or (not audit_only and not nominal['safety_feasible']):
             initial_reselection.update(evaluated=True,original_violation=nominal['violation'])
@@ -2119,6 +2158,7 @@ class Planner:
             'initial_warm_start_recovery':initial_warm_recovery,
             'borrowing_motion_initialization':motion_seed_evidence,
             'borrowing_timing_initialization':borrowing_initialization,
+            'registered_borrowing_timing_initialization':registered_borrowing_initialization,
             'failed_qp_reseed':failed_qp_reseed,
             'tracking_reserve_recovery':reserve_recovery,
             'linearized_qp_trust_recovery':qp_trust_recovery,
