@@ -771,20 +771,58 @@ class Planner:
         max_a=float(p.get('acceleration_max_mps2',3));min_a=float(p.get('acceleration_min_mps2',-6))
         max_delta=float(p.get('steering_abs_max_rad',.6));max_jerk=float(p.get('jerk_abs_max_mps3',8));max_rate=float(p.get('steering_rate_abs_max_radps',.8));max_lat=float(p.get('lateral_acceleration_abs_max_mps2',4.89))
         max_speed=min(float(p.get('maximum_speed_mps',33.3333333)),float(scene.rules.get('speed_limit',33.3333333)))
-        borrowing_timing=None
-        if (borrowing_contract is not None and borrowing_contract.get('gap_accepted')
+        borrowing_timing=None;borrowing_seed_timing=None;borrowing_clock=None;borrowing_timing_points=None
+        if (not _brake_only and borrowing_contract is not None and borrowing_contract.get('gap_accepted')
                 and borrowing_contract.get('active') and not borrowing_contract.get('completed')):
             cap=float(borrowing_contract['speed_cap_mps'])
-            borrowing_timing=maneuver_timing(speed,float(previous_control[0]),cap,
-                float(borrowing_contract.get('minimum_traversal_speed_mps',.8*cap)),
+            bounded_return=bool(borrowing_contract.get('normal_through_allowed') is False
+                and any(borrowing_contract.get(key) for key in ('early_return','recovery_only','aborted_before_obstacle')))
+            return_wrapper=borrowing_contract.get('bounded_return_timing')
+            seed_floor=(float(return_wrapper['profile']['configuration']['minimum_speed'])
+                if bounded_return and isinstance(return_wrapper,dict)
+                else min(cap,float(borrowing_contract.get('minimum_traversal_speed_mps',.8*cap))))
+            borrowing_seed_timing=maneuver_timing(speed,float(previous_control[0]),cap,
+                seed_floor,
                 dt,max_a,-min_a,max_jerk,steps=n,
                 progress_acceleration=float(borrowing_contract.get('traversal_acceleration_mps2',1.5)),
                 progress_jerk=float(borrowing_contract.get('traversal_jerk_mps3',3.5)))
-            if not borrowing_timing['feasible']:
+            if not borrowing_seed_timing['feasible']:
                 result=self.emergency_brake(original_scene,original_predictions,
-                    '通过时序与当前执行状态不可达：'+str(borrowing_timing['reason']),answer)
-                result.diagnostics['borrowing_timing']=borrowing_timing
+                    '通过时序与当前执行状态不可达：'+str(borrowing_seed_timing['reason']),answer)
+                result.diagnostics['borrowing_timing']=borrowing_seed_timing
                 return result
+            from .borrowing_timing import (validate_timing_clock,sample_timing_clock,timing_source_status,
+                timing_clock_geometry,TimingCoverageError,sample_bounded_return_timing,bounded_return_geometry)
+            borrowing_clock=borrowing_contract.get('timing_clock')
+            validated=validate_timing_clock(borrowing_clock,borrowing_contract['registration'],self.config)
+            if bounded_return:
+                borrowing_timing=sample_bounded_return_timing(return_wrapper,borrowing_clock,scene,self.config,np.arange(n+1)*dt)
+                try:
+                    chart=bounded_return_geometry(return_wrapper,borrowing_clock,borrowing_contract['registration'],scene,self.config,
+                        borrowing_timing['station_anchor_s']+max(borrowing_timing['upper_s']))
+                except TimingCoverageError as error:
+                    result=self.emergency_brake(original_scene,original_predictions,'有界归回缺少合法源车道尾覆盖：'+str(error),answer)
+                    self.previous=None
+                    return result
+                borrowing_timing_points=world_to_ego(chart['points'],origin,angle)
+            else:
+                clock_status=timing_source_status(borrowing_clock,scene,self.config,borrowing_contract['registration'])
+                if not clock_status['valid']:
+                    result=self.emergency_brake(original_scene,original_predictions,
+                        '当前实际状态已超出首次准入时序：'+str(clock_status['reason']),answer)
+                    result.diagnostics['borrowing_timing_source_status']=clock_status
+                    self.previous=None
+                    return result
+                borrowing_timing=sample_timing_clock(borrowing_clock,scene.time,np.arange(n+1)*dt,
+                    registration=borrowing_contract['registration'],config=self.config)
+                try:
+                    chart=timing_clock_geometry(borrowing_clock,borrowing_contract['registration'],scene,self.config,
+                        borrowing_clock['station_anchor_s']+max(borrowing_timing['upper_s']))
+                except TimingCoverageError as error:
+                    result=self.emergency_brake(original_scene,original_predictions,'首次准入时序缺少合法源车道尾覆盖：'+str(error),answer)
+                    self.previous=None
+                    return result
+                borrowing_timing_points=world_to_ego(chart['points'],origin,angle)
         preparation_profile=None;preparation_upper=None
         if (self.config.get('platform')=='interplan' and navigation_budget is not None
                 and (navigation_budget.get('preparing') or not navigation_budget.get('reachable'))):
@@ -919,10 +957,11 @@ class Planner:
                 headings=np.unwrap(yaw-angle),steering=steering)
         borrowing_anchor=(None if borrowing_feedforward is None else
             float(project_polyline(initial[:2],borrowing_feedforward['points'],heading=initial[2])[0]))
+        if borrowing_clock is not None:borrowing_anchor=float(borrowing_timing['station_anchor_s'])
         borrowing_completion=None
         if borrowing_timing is not None and borrowing_contract.get('aborted_before_obstacle'):
             point=world_to_ego(np.asarray(borrowing_contract['gap_review_end_world'],float),origin,angle)
-            borrowing_completion=float(project_polyline(point,borrowing_feedforward['points'])[0])
+            borrowing_completion=float(project_polyline(point,borrowing_timing_points)[0])
         # 目标纵向截面之后，仅由预测位置所在的同向合法车道确定基础引导。
         lane_references=[]
         for lane in scene.lanes:
@@ -1096,12 +1135,13 @@ class Planner:
             execution_borrowing=None
             if borrowing_timing is not None:
                 source_corridor=None
-                if borrowing_completion is not None:
+                if borrowing_completion is not None and borrowing_clock is None:
                     own_ids=set(authorized_borrowing['source_lane_ids'])
                     own=shapely.union_all([shapely.Polygon(lane.polygon) for lane in scene.lanes if lane.id in own_ids])
                     source_corridor=shapely.transform(own,lambda xy:world_to_ego(xy,origin,angle)).buffer(tolerance)
-                execution_borrowing=dict(timing=borrowing_timing,points=borrowing_feedforward['points'],
-                    anchor_s=borrowing_anchor,completion_s=borrowing_completion,source_corridor=source_corridor)
+                execution_borrowing=dict(timing=borrowing_timing,points=borrowing_timing_points,
+                    anchor_s=borrowing_anchor,completion_s=borrowing_completion,source_corridor=source_corridor,
+                    contract=borrowing_contract,clock=borrowing_clock)
             execution_engine=ExecutionResponseConstraints(scene=scene,config=self.config,origin=origin,angle=angle,
                 step_s=dt,substeps=self.substeps,road=road,boundary=boundary,potential_geometry=potential_geometry,
                 reference=reference,global_reference=global_reference,guide_world=seed_world,
@@ -1292,10 +1332,14 @@ class Planner:
                 penalty('navigation_preparation_speed',preparation_upper-current[:,3],
                     lambda c:-c['sens'][:,3],scales['speed_mps'])
             if borrowing_timing is not None and not is_brake:
-                bs,_,bt,bi=_path_projection(current[:,:2],borrowing_feedforward['points'])
+                bs,_,bt,bi=_path_projection(current[:,:2],borrowing_timing_points)
                 lower_v=np.asarray(borrowing_timing['lower_v'],float)[1:].copy()
                 lower_s=np.asarray(borrowing_timing['lower_s'],float)[1:].copy()
-                if borrowing_completion is not None:
+                from .borrowing_timing import timing_return_geometry
+                world_return=current.copy();world_return[:,:2]=ego_to_world(current[:,:2],origin,angle);world_return[:,2]+=angle
+                returned_clock=timing_return_geometry(scene,world_return,np.arange(1,n+1)*dt,borrowing_contract,self.config)
+                released=returned_clock['released'];lower_v[released]=0.
+                if borrowing_completion is not None and borrowing_clock is None:
                     # An early return before an obstacle ends in an own-lane
                     # stop. End the passing floor only after the actual future
                     # footprint is back in the original native corridor.
@@ -1308,9 +1352,32 @@ class Planner:
                 bjac=lambda c:np.einsum('ni,nij->nj',bt,c['sens'][:,:2])*bi[:,None]
                 penalty('borrowing_speed_lower',current[:,3]-lower_v,lambda c:c['sens'][:,3],scales['speed_mps'])
                 penalty('borrowing_speed_upper',np.asarray(borrowing_timing['upper_v'])[1:]-current[:,3],lambda c:-c['sens'][:,3],scales['speed_mps'])
+                if np.any(released):lower_s[released]=np.minimum(lower_s[released],returned_clock['completion_station_s']-borrowing_anchor)
                 penalty('borrowing_progress_lower',bs-borrowing_anchor-lower_s,bjac,scales['position_m'])
                 penalty('borrowing_progress_upper',borrowing_anchor+np.asarray(borrowing_timing['upper_s'])[1:]-bs,
                     lambda c:-bjac(c),scales['position_m'])
+                deadline=returned_clock['deadline_margin']<1e5
+                if np.any(deadline):
+                    margins=returned_clock['deadline_margin'][deadline]
+                    def return_deadline_jac(c):
+                        partial=np.zeros((int(np.sum(deadline)),3))
+                        for axis in range(3):
+                            eps=1e-5;plus=world_return.copy();minus=world_return.copy();plus[:,axis]+=eps;minus[:,axis]-=eps
+                            positive=timing_return_geometry(scene,plus,np.arange(1,n+1)*dt,borrowing_contract,self.config,
+                                fixed_deadline_active=returned_clock['deadline_active'],fixed_deadline_brackets=returned_clock['deadline_brackets'])['deadline_margin']
+                            negative=timing_return_geometry(scene,minus,np.arange(1,n+1)*dt,borrowing_contract,self.config,
+                                fixed_deadline_active=returned_clock['deadline_active'],fixed_deadline_brackets=returned_clock['deadline_brackets'])['deadline_margin']
+                            partial[:,axis]=(positive[deadline]-negative[deadline])/(2*eps)
+                        rotation=np.array([[np.cos(angle),-np.sin(angle)],[np.sin(angle),np.cos(angle)]])
+                        partial[:,:2]=partial[:,:2]@rotation
+                        sensitivity=c['sens'][deadline,:3].copy()
+                        for row_index,index in enumerate(np.flatnonzero(deadline)):
+                            bracket=returned_clock['deadline_brackets'].get(int(index))
+                            if bracket is not None and bracket[0]>=0:
+                                left,right,fraction=bracket
+                                sensitivity[row_index]=(1-fraction)*c['sens'][left,:3]+fraction*c['sens'][right,:3]
+                        return np.einsum('ni,nij->nj',partial,sensitivity)
+                    penalty('borrowing_source_return_deadline',margins,return_deadline_jac,scales['position_m'])
             penalty('lateral_acceleration',max_lat-np.abs(lateral),
                     lambda c:-np.sign(lateral)[:,None]*lateral_jac(c),max_lat)
             rows.extend([difference@accel_selector,difference@steer_selector])
@@ -1548,7 +1615,7 @@ class Planner:
             dense=dense_check(controls,dense_states)
             constrained_minima={key:value for key,value in metrics.items()
                 if key!='tracking_corridor' or (not is_brake and not soft_tracking)}
-            safety_feasible=(all(initial_safety.values()) and all(value>=-(speed_tolerance if key in ('speed_limit','navigation_preparation_speed','borrowing_speed_lower','borrowing_speed_upper') else tolerance) for key,value in constrained_minima.items())
+            safety_feasible=(all(initial_safety.values()) and all(value>=-(0. if key=='borrowing_source_return_deadline' else speed_tolerance if key in ('speed_limit','navigation_preparation_speed','borrowing_speed_lower','borrowing_speed_upper') else tolerance) for key,value in constrained_minima.items())
                              and dense['valid']
                              and bool(domain_inside.all()) and field_invalid==0
                              and (goal_evidence is None or goal_evidence['potential_valid'])
@@ -1701,8 +1768,8 @@ class Planner:
             # the fixed official preview controller slightly overshoots it.
             # Compare one interior reachable profile, keeping the same lateral
             # construction, control projection, objective and hard constraints.
-            midpoint=.5*(np.asarray(borrowing_timing['lower_a'],float)
-                +np.asarray(borrowing_timing['upper_a'],float))
+            midpoint=.5*(np.asarray(borrowing_seed_timing['lower_a'],float)
+                +np.asarray(borrowing_seed_timing['upper_a'],float))
             candidate=terms(project(seed(acceleration_profile=midpoint)))
             record_initial(candidate,'borrowing_timing_midpoint_seed')
             borrowing_initialization.update(eligible=True,evaluated=True,
@@ -1743,7 +1810,7 @@ class Planner:
             # even when a speed-error seed and the old selected controls lag
             # its lower schedule. Recheck one existing upper-profile seed;
             # neither the native permit nor any execution bound is renewed.
-            candidate=terms(project(seed(acceleration_profile=np.asarray(borrowing_timing['upper_a'],float))))
+            candidate=terms(project(seed(acceleration_profile=np.asarray(borrowing_seed_timing['upper_a'],float))))
             if not candidate['safety_feasible']:registered_borrowing_failed_candidate=candidate
             record_initial(candidate,'registered_borrowing_timing_upper_seed')
             registered_borrowing_initialization.update(eligible=True,evaluated=True,

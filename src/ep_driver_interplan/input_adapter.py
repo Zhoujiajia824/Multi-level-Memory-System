@@ -262,9 +262,9 @@ class InterplanInputAdapter:
             return
         old = self._borrowing
         same = old is not None and registration['maneuver_id'] == old['registration']['maneuver_id']
+        mode = plan.diagnostics.get('execution_mode')
+        admitted = payload.get('execution_admitted')
         if not same:
-            mode = plan.diagnostics.get('execution_mode')
-            admitted = payload.get('execution_admitted')
             if (admitted is False or mode in ('safe_brake', 'safe_braking')
                     or plan.diagnostics.get('candidate_source') == 'current_state_braking'
                     or (mode is not None and admitted is not True)):
@@ -308,6 +308,47 @@ class InterplanInputAdapter:
             geometry = self._registration_geometry(scene, registration)
             if geometry is None:
                 raise ValueError('Borrowing registration has no validated native corridor')
+        timing_clock=payload.get('timing_clock')
+        clock_required=(self.require_execution_model or mode is not None or admitted is True)
+        from nine_grid.borrowing_timing import make_timing_clock,validate_timing_clock,sample_bounded_return_timing
+        if same:
+            previous_clock=old.get('timing_clock')
+            if previous_clock is not None:
+                validate_timing_clock(previous_clock,registration=registration,config=self.config)
+                if timing_clock is not None and timing_clock!=previous_clock:
+                    raise ValueError('An active borrowing timing clock cannot change')
+                if admitted is True and timing_clock is None:
+                    raise ValueError('A normal registered maneuver must carry its original timing clock')
+                timing_clock=deepcopy(previous_clock)
+            elif timing_clock is not None or (clock_required and admitted is True):
+                raise ValueError('An existing unbound maneuver cannot acquire a later timing clock')
+        elif timing_clock is not None or clock_required:
+            validate_timing_clock(timing_clock,registration=registration,config=self.config)
+            path=payload.get('traversal_points')
+            if path is None:
+                raise ValueError('Initial timing clock needs the selected complete traversal')
+            options=self.config.get('interplan',{}).get('temporary_oncoming_borrowing',{})
+            cap=payload.get('speed_cap_mps');floor=payload.get('minimum_traversal_speed_mps')
+            progress_a=float(options.get('progress_acceleration',1.5))
+            progress_j=float(options.get('progress_jerk',3.5))
+            if (type(cap) not in (int,float) or not math.isfinite(cap) or cap<=0.
+                    or type(floor) not in (int,float) or not math.isfinite(floor)
+                    or floor!=float(options.get('traversal_speed_fraction',.8))*cap
+                    or registration.get('speed_cap_mps')!=cap
+                    or payload.get('traversal_acceleration_mps2',progress_a)!=progress_a
+                    or payload.get('traversal_jerk_mps3',progress_j)!=progress_j):
+                raise ValueError('Initial timing clock differs from the selected bounded schedule')
+            expected=make_timing_clock(scene,registration,path,self.config,speed_cap=cap,
+                minimum_speed=floor,progress_acceleration=progress_a,progress_jerk=progress_j)
+            if timing_clock!=expected:
+                raise ValueError('Initial timing clock is not bound to the actual selected source')
+        if payload.get('normal_through_allowed') is False and admitted is True:
+            if not same or not any(payload.get(key) for key in ('early_return','recovery_only','aborted_before_obstacle')):
+                raise ValueError('A bounded return cannot create a new borrowing permission')
+            sample_bounded_return_timing(payload.get('bounded_return_timing'),timing_clock,scene,self.config,[0.])
+            if not np.array_equal(np.asarray(payload['bounded_return_timing']['path_points'],float),
+                    np.asarray(payload.get('traversal_points'),float)):
+                raise ValueError('Bounded return timing must bind its selected current reference')
         lane_table = {lane.id: lane for lane in scene.lanes}
         source_road = unary_union([Polygon(lane_table[key].polygon) for key in registration['source_lane_ids']])
         permitted = source_road.union(geometry['corridor']).intersection(scene.drivable)
@@ -322,8 +363,10 @@ class InterplanInputAdapter:
                          'traversal_acceleration_mps2', 'traversal_jerk_mps3',
                          'gap_review_end_world', 'early_return', 'physical_borrow_started',
                          'recovery_only', 'aborted_before_obstacle', 'early_return_end_s',
-                         'remaining_duration_s', 'complete_since', 'motion_witness')
+                         'remaining_duration_s', 'complete_since', 'motion_witness',
+                         'normal_through_allowed','bounded_return_timing')
         metadata = {key: deepcopy(plain(payload[key])) for key in metadata_keys if key in payload}
+        if timing_clock is not None:metadata['timing_clock']=deepcopy(timing_clock)
         if 'motion_witness' in metadata:
             witness=metadata['motion_witness']
             if (not isinstance(witness,dict) or witness.get('schema')!='interplan-selected-motion-1'
@@ -364,6 +407,7 @@ class InterplanInputAdapter:
         if not same:
             self._last_completed_borrowing = None
             self._borrowing = dict(registration=registration, geometry=geometry,
+                timing_clock=deepcopy(timing_clock),
                 registered_time=float(scene.time), registered_cursor=self.route_cursor,
                 source_navigation_ids=list(scene.route_lane_ids),
                 observed_outside_source=not covers_at_coordinate_precision(source_road,self._body_polygon(
@@ -457,6 +501,7 @@ class InterplanInputAdapter:
             corridor_wkt=geometry['corridor'].wkt, borrow_corridor_wkt=geometry['borrow_corridor'].wkt,
             gap_accepted=False, expired=bool(expired),
             requires_return_or_brake=bool(expired or stored.get('return_requested', False)),
+            observed_return_since=stored.get('return_since'),
             authorization_source='previous_selected_safe_plan_and_native_map;not_current_collision_certificate',
             last_selected_frame_id=stored.get('last_selected_frame_id'),
             source_heading_error_rad=source_angle,
@@ -464,6 +509,8 @@ class InterplanInputAdapter:
             actual_body_within_registered_road_strict=bool(allowed.covers(body)),
             actual_body_within_source_road_strict=source_body_strict,
             native_body_coverage_policy='unchanged_native_faces_with_float64_coordinate_precision_predicate')
+        if stored.get('timing_clock') is not None:
+            status['timing_clock']=deepcopy(stored['timing_clock'])
         if 'traversal_points' not in status:
             status['traversal_points'] = np.asarray(geometry['traversal_points'],float).tolist()
         association = dict(projection_residual_m=residual, lane_s_m=arc, valid=True,

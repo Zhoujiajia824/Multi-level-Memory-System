@@ -170,6 +170,43 @@ def _native_forward_evidence(scene,lane_id):
     return scene.diagnostics.get('native_navigation_validation',{}).get(role)
 
 
+def _current_early_return_end(scene,reference,borrowing):
+    """Report a current reduction of registered permission, never a new grant."""
+    contract=borrowing['contract'];registration=borrowing['registration']
+    if (scene.scenario!='interplan' or contract.get('early_return') is not True
+            or contract.get('gap_accepted') is not True or contract.get('already_committed') is not True
+            or any(contract.get(key) for key in ('recovery_only','cancelled','completed','expired','deadline_missed'))
+            or reference.get('frame_id')!=scene.frame_id or reference.get('time')!=scene.time):
+        return None
+    observed=scene.diagnostics.get('interplan_borrowing_observed_state')
+    if (not isinstance(observed,dict) or observed.get('frame_id')!=scene.frame_id
+            or observed.get('time')!=scene.time):
+        return None
+    state=observed.get('state')
+    if (not isinstance(state,dict) or state.get('active') is not True or state.get('committed') is not True
+            or state.get('registration_confirmed_by_sdk') is not True
+            or any(state.get(key) for key in ('cancelled','completed','expired','observed_return_complete'))):
+        return None
+    native_registration=state.get('registration')
+    maneuver_id=registration.get('maneuver_id')
+    if (not maneuver_id or state.get('maneuver_id')!=maneuver_id
+            or not isinstance(native_registration,dict) or native_registration.get('maneuver_id')!=maneuver_id):
+        return None
+    finish=contract.get('early_return_end_s');remaining=contract.get('remaining_duration_s')
+    values=(finish,registration['entry_s'],registration['return_s'],registration.get('source_time'),
+            registration.get('max_duration_s'),remaining)
+    if not all(type(value) in (int,float) and np.isfinite(value) for value in values):
+        return None
+    if (not registration['entry_s']<=finish<=registration['return_s'] or remaining<=0.
+            or not 0.<=scene.time-registration['source_time']<registration['max_duration_s']):
+        return None
+    # Both stations must use exactly the same frozen origin and arc chart.
+    points=np.asarray(reference['points'],float);source=borrowing['source_route_points']
+    if points.shape!=source.shape or not np.array_equal(points,source):
+        return None
+    return float(finish)
+
+
 def goal_reference_context(scene, reference):
     """只外发解释目标所需的参考摘要，不发送完整地图或内部控制缓存。"""
     line = np.asarray(reference['points'], float)
@@ -205,6 +242,10 @@ def goal_reference_context(scene, reference):
         additional_same_direction_lane_ids=borrowing['additional_same_direction_lane_ids'],
         entry_s_m=borrowing['registration']['entry_s'],return_s_m=borrowing['registration']['return_s'],
         rule='仅限已登记借道区；原生对向车道方向不变，必须在规定截面前归回原公共车道')
+    if borrowing is not None:
+        current_end=_current_early_return_end(scene,reference,borrowing)
+        if current_end is not None:
+            temporary.update(return_s_m=current_end,early_return=True,require_source_after_return=True)
     return {'frame_id': reference['frame_id'], 'time_s': reference['time'],
         'semantic_reference_valid':reference.get('semantic_reference_valid',True),
         'reference_rejection':reference.get('reference_rejection'),
@@ -318,6 +359,8 @@ def validate_local_goal(scene, reference, value):
                 rejected_reasons.append(reason)
             continue
         added_native=lane.id in borrowed_ids
+        if added_native and not _covers_at_coordinate_precision(Polygon(lane.polygon),Point(world)):
+            continue
         if added_native and not _covers_at_coordinate_precision(borrowing['borrow_corridor'],Point(world)):
             rejected_reasons.append('目标超出已登记临时借道区间')
             continue
@@ -334,12 +377,20 @@ def validate_local_goal(scene, reference, value):
             # maneuver. It is not this native lane's centre or measured width.
             # Preserve the exact goal and native direction; identify its real
             # segment and check the body against the bounded registered faces.
-            if not _covers_at_coordinate_precision(Polygon(lane.polygon),Point(world)):
-                continue
             _,lateral,tangent=project_polyline(world,np.asarray(lane.center,float))
         else:
             _, lateral, tangent = project_polyline(world, path, heading=heading)
             if abs(lateral) > lane.width/2-scene.ego.width/2+1e-6:
+                if borrowing is not None and lane.id==reference['source_lane_id']:
+                    contract=borrowing['contract'];finish=contract.get('early_return_end_s')
+                    if contract.get('early_return') is True and type(finish) in (int,float):
+                        station=project_polyline(world,borrowing['source_route_points'])[0]
+                        body=Polygon(rectangle_corners(world,tangent,scene.ego.length,scene.ego.width))
+                        if (station>finish+1e-6
+                                and _covers_at_coordinate_precision(borrowing['source_field_corridor'],Point(world))
+                                and _covers_at_coordinate_precision(borrowing['corridor'],body)
+                                and not _covers_at_coordinate_precision(borrowing['source_field_corridor'],body)):
+                            rejected_reasons.append('目标在提前归回截面之后仍占用借道区域')
                 continue
         corners = rectangle_corners(world, tangent, scene.ego.length, scene.ego.width)
         body=Polygon(corners)

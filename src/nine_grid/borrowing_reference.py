@@ -20,6 +20,9 @@ from shapely.ops import unary_union
 from .geometry import (actor_shape, clean_polyline, covers_at_coordinate_precision, polyline_lengths,
                        project_polyline, rectangle_corners, sample_polyline, wrap_angle)
 from .quintic_reference import frame_geometry, initial_lateral_state, quintic_offsets, spatial_samples
+from .borrowing_timing import (make_timing_clock,validate_timing_clock,sample_timing_clock,
+    timing_source_status,timing_clock_completion,timing_return_geometry,timing_clock_geometry,
+    sample_bounded_return_timing,bounded_return_geometry,TimingCoverageError,TimingActuatorError)
 
 
 SCHEMA = 'interplan-temporary-borrowing-1'
@@ -31,6 +34,41 @@ DEFAULTS = dict(blocker_speed_mps=.3, stationary_history_s=.8, lookahead_m=65.,
     oncoming_acceleration_bound_mps2=1., time_margin_s=1.,
     completion_lateral_m=.35, completion_heading_rad=.15, completion_hold_s=.3,
     unknown_arrival_gate=False)
+
+
+def _clearance_at_coordinate_precision(first,second,threshold,raw_distance=None):
+    """Preserve a physical clearance boundary up to coordinate roundoff only.
+
+    No geometry is expanded. Both the original and locally translated GEOS
+    distance must be within the existing float64 coordinate-ULP bound of the
+    unchanged threshold. Real deficits outside that bound remain conflicts.
+    """
+    distance=float(first.distance(second)) if raw_distance is None else float(raw_distance)
+    evidence=dict(raw_distance_m=distance,threshold_m=float(threshold),roundoff_qualified=False)
+    if (not math.isfinite(distance) or not math.isfinite(float(threshold))
+            or first.is_empty or second.is_empty or not first.is_valid or not second.is_valid):
+        evidence['reason']='invalid_clearance_geometry_or_distance'
+        return False,evidence
+    if distance>=threshold:
+        return True,evidence
+    values=(*first.bounds,*second.bounds)
+    if not np.isfinite(values).all():
+        evidence['reason']='nonfinite_clearance_coordinates'
+        return False,evidence
+    scale=max(1.,*(abs(float(value)) for value in values))
+    bound=16.*float(np.spacing(scale));deficit=float(threshold-distance)
+    evidence.update(raw_deficit_m=deficit,coordinate_roundoff_bound_m=bound)
+    if deficit>bound:
+        return False,evidence
+    from shapely.affinity import translate
+    origin=first.centroid
+    local_first=translate(first,xoff=-origin.x,yoff=-origin.y)
+    local_second=translate(second,xoff=-origin.x,yoff=-origin.y)
+    local_distance=float(local_first.distance(local_second))
+    evidence['local_distance_m']=local_distance
+    accepted=math.isfinite(local_distance) and threshold-local_distance<=bound
+    evidence['roundoff_qualified']=bool(accepted)
+    return bool(accepted),evidence
 
 
 @dataclass
@@ -135,6 +173,11 @@ class BorrowingManager:
 
     def _traversal_floor(self,proposal,cap):
         """A numerical re-anchor cannot tighten the selected maneuver's floor."""
+        if proposal.get('normal_through_allowed') is False:
+            return float(self.p['traversal_speed_fraction'])*float(cap)
+        if isinstance(proposal.get('timing_clock'),dict):
+            bound=validate_timing_clock(proposal['timing_clock'],proposal['registration'],self.config)
+            return float(bound['clock']['parameters']['minimum_speed'])
         value=float(self.p['traversal_speed_fraction'])*float(cap)
         if self.state is not None or proposal.get('already_committed'):
             previous=(self.state if self.state is not None else proposal).get('minimum_traversal_speed_mps')
@@ -516,6 +559,22 @@ class BorrowingManager:
                 self._revision+=1
                 return None
             if native.get('committed') is True:
+                native_clock=native.get('timing_clock')
+                previous_clock=self.state.get('timing_clock')
+                previous_missing=self.state.get('timing_clock_observation_missing',False)
+                if native_clock is not None:
+                    validate_timing_clock(native_clock,native.get('registration'),self.config)
+                    if previous_clock is not None and previous_clock!=native_clock:
+                        raise ValueError('Observed registered traversal clock changed')
+                    self.state['timing_clock']=deepcopy(native_clock)
+                    self.state['timing_clock_observation_missing']=False
+                elif previous_clock is not None:
+                    # Missing native confirmation is not a new source clock.
+                    self.state['timing_clock_observation_missing']=True
+                if ((previous_clock is None and native_clock is not None)
+                        or previous_missing!=self.state.get('timing_clock_observation_missing',False)):
+                    self._prepared_key=self._prepared=self._selected_key=self._selected=None
+                self.state['observed_return_since']=native.get('observed_return_since')
                 previous=self.state.get('motion_witness')
                 witness=native.get('motion_witness')
                 if previous!=witness:
@@ -707,6 +766,14 @@ class BorrowingManager:
         return None
 
     def _timed_ego(self, scene, proposal, *, slow=False):
+        if proposal.get('normal_through_allowed') is False and isinstance(proposal.get('timing_clock'),dict):
+            return self._bounded_timed_ego(scene,proposal,slow=slow)
+        if isinstance(proposal.get('timing_clock'),dict):
+            return self._frozen_timed_ego(scene,proposal,slow=slow)
+        if proposal.get('already_committed'):
+            self._last_timed_ego_review=dict(frame_id=scene.frame_id,time=float(scene.time),
+                failure='missing_registered_timing_clock',profile_feasible=False)
+            return None
         from .borrowing_timing import maneuver_timing
         path=np.asarray(proposal['traversal_points'],float)
         arc=polyline_lengths(path)
@@ -722,6 +789,9 @@ class BorrowingManager:
             minimum_speed_mps=float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
             profile_feasible=False,failure=None)
         self._last_timed_ego_review=review
+        if remaining<0.:
+            review['failure']='distance_not_reached_within_window'
+            return None
         steps=max(1,int(math.ceil(remaining/dt)))
         profile=maneuver_timing(float(np.linalg.norm(scene.ego.velocity)),
             float(scene.diagnostics.get('previous_control',[0.,0.])[0]),
@@ -738,21 +808,283 @@ class BorrowingManager:
             upper_distance_m=float(profile['upper_s'][-1]))
         lower=np.asarray(profile['lower_s'],float)
         reached=np.flatnonzero(lower>=max(0.,end-anchor)-1e-7)
-        if not len(reached) or float(reached[0])*dt>remaining+1e-7:
+        if not len(reached):
             review['failure']='distance_not_reached_within_window'
             return None
         final=int(reached[0]);stride=max(1,int(round(float(self.p['prediction_step_s'])/dt)))
-        review['traversal_time_s']=float(final*dt)
-        indices=sorted(set([*range(0,final+1,stride),final]))
-        times=np.asarray(indices,float)*dt
-        offsets=np.asarray(profile['lower_s' if slow else 'upper_s'],float)[indices]
+        review['rounded_traversal_time_s']=float(final*dt)
+        if float(final)*dt>remaining+1e-7:
+            # The first enclosing grid endpoint can lie outside the frozen
+            # window although the same conservative endpoint-speed integral
+            # reaches the return inside its last partial interval. Keep the
+            # original accepted grid schedules untouched; certify this case
+            # using the unchanged profile and the actual remaining duration.
+            grid=np.arange(steps+1,dtype=float)*dt
+            lower_v=np.asarray(profile['lower_v'],float)
+            rates=np.minimum(lower_v[:-1],lower_v[1:])
+            raw_lower=np.r_[0.,np.cumsum(rates*dt)]
+            margin=float(profile['configuration']['progress_tolerance_m'])
+            available=max(0.,float(np.interp(remaining,grid,raw_lower))-margin)
+            required=max(0.,float(end-anchor))
+            review['lower_distance_at_deadline_m']=available
+            if available<required:
+                review['failure']='distance_not_reached_within_window'
+                return None
+            hits=np.flatnonzero(raw_lower>=required+margin)
+            if not len(hits) or hits[0]==0 or rates[int(hits[0])-1]<=0.:
+                review['failure']='distance_not_reached_within_window'
+                return None
+            enclosing=int(hits[0])
+            completion=(enclosing-1)*dt+(required+margin-raw_lower[enclosing-1])/rates[enclosing-1]
+            # available already proves full distance at the exact deadline;
+            # min only prevents arithmetic roundoff producing a later stamp.
+            completion=min(float(completion),remaining)
+            times=np.unique(np.r_[np.asarray(list(range(0,enclosing,stride)),float)*dt,completion])
+            if slow:
+                offsets=np.maximum(0.,np.interp(times,grid,raw_lower)-margin)
+            else:
+                upper_v=np.asarray(profile['upper_v'],float)
+                raw_upper=np.r_[0.,np.cumsum(np.maximum(upper_v[:-1],upper_v[1:])*dt)]
+                offsets=np.interp(times,grid,raw_upper)+margin
+            offsets[times==0.]=0.
+            review.update(partial_interval_s=float(completion-(enclosing-1)*dt),
+                timing_policy='same_endpoint_speed_integral_within_frozen_partial_interval')
+        else:
+            indices=sorted(set([*range(0,final+1,stride),final]))
+            times=np.asarray(indices,float)*dt
+            offsets=np.asarray(profile['lower_s' if slow else 'upper_s'],float)[indices]
+        review['traversal_time_s']=float(times[-1])
         stations=np.minimum(arc[-1],anchor+offsets)
         points=sample_polyline(path,stations)
         body_heading,_,_=self._body_geometry(scene,path)
         yaw=np.interp(stations,arc,np.unwrap(body_heading))
         return times,points,yaw,stations
 
+    def _bounded_timed_ego(self,scene,proposal,*,slow=False):
+        """Review a current abort primitive without renewing its old deadline."""
+        value=proposal['bounded_return_timing'];clock=proposal['timing_clock']
+        profile=value['profile'];remaining=float(value['remaining_s'])
+        review=dict(frame_id=scene.frame_id,time=float(scene.time),bound='slow' if slow else 'fast',
+            remaining_s=remaining,profile_feasible=bool(profile['feasible']),failure=None,
+            normal_through_allowed=False,clock_source_time=clock['source_time'],
+            clock_curve_sha256=clock['curve_sha256'],timing_policy='bounded_return_inside_original_absolute_deadline')
+        self._last_timed_ego_review=review
+        if not profile['feasible']:
+            review['failure']='actuator_profile_infeasible';return None
+        if remaining<=0.:
+            review['failure']='distance_not_reached_within_window';return None
+        path=np.asarray(value['path_points'],float);arc=polyline_lengths(path)
+        finish=np.asarray(proposal['gap_review_end_world'],float)
+        end=float(project_polyline(finish,path)[0]);anchor=float(value['station_anchor_s'])
+        required=max(0.,end-anchor);review['required_distance_m']=required
+        dt=float(profile['configuration']['dt']);lower=np.asarray(profile['lower_s'],float)
+        reached=np.flatnonzero(lower>=required-1e-7)
+        if not len(reached):
+            review['failure']='distance_not_reached_within_window';return None
+        final=int(reached[0]);duration=float(final*dt)
+        if duration>remaining+1e-7:
+            velocity=np.asarray(profile['lower_v']);rates=np.minimum(velocity[:-1],velocity[1:])
+            raw=np.r_[0.,np.cumsum(rates*dt)];grid=np.arange(len(raw))*dt
+            reserve=float(profile['configuration']['progress_tolerance_m'])
+            available=max(0.,float(np.interp(remaining,grid,raw))-reserve)
+            review['lower_distance_at_deadline_m']=available
+            hits=np.flatnonzero(raw>=required+reserve)
+            if available<required or not len(hits) or hits[0]==0 or rates[int(hits[0])-1]<=0.:
+                review['failure']='distance_not_reached_within_window';return None
+            index=int(hits[0]);duration=min(float((index-1)*dt+(required+reserve-raw[index-1])/rates[index-1]),remaining)
+            review['partial_interval_s']=duration-(index-1)*dt
+        step=dt*max(1,int(round(float(self.p['prediction_step_s'])/dt)))
+        times=np.unique(np.r_[np.arange(0.,duration,step),duration])
+        band=self._bounded_reference_samples(scene,proposal,times)
+        if band is None:
+            review['failure']=self._frozen_band_failure;return None
+        stations=band['lower_stations'] if slow else band['upper_stations']
+        headings,_,_=self._body_geometry(scene,band['path'])
+        review['traversal_time_s']=duration
+        return times,sample_polyline(band['path'],stations),np.interp(stations,band['arc'],np.unwrap(headings)),stations
+
+    def _bounded_reference_samples(self,scene,proposal,times):
+        value=proposal['bounded_return_timing'];clock=proposal['timing_clock']
+        samples=sample_bounded_return_timing(value,clock,scene,self.config,times)
+        low=value['station_anchor_s']+np.asarray(samples['lower_s'],float)
+        high=value['station_anchor_s']+np.asarray(samples['upper_s'],float)
+        # After the existing return completion point the local policy may
+        # brake/hold on its original source. Do not pretend it must keep its
+        # positive through-floor, or clamp a still-moving fast endpoint.
+        original=np.asarray(value['path_points'],float)
+        completion=float(project_polyline(proposal['gap_review_end_world'],original)[0])
+        finish_row=np.r_[proposal['gap_review_end_world'],scene.ego.heading,0.][None,:]
+        release=timing_return_geometry(scene,finish_row,np.zeros(1),proposal,self.config)['release_station_s']
+        low=np.minimum(low,float(release))
+        if proposal.get('aborted_before_obstacle') and proposal.get('stop_world') is not None:
+            route=np.asarray(proposal['source_route_points'],float)
+            stop_s=float(project_polyline(proposal['stop_world'],route)[0])-scene.ego.length/2
+            stop_center=sample_polyline(route,stop_s)
+            terminal=float(project_polyline(stop_center,original)[0])
+            # The existing explicit stop constraint and released return floor
+            # allow a stationary source terminal, not an extrapolated moving
+            # vehicle through the blocker after an abort.
+            high=np.minimum(high,terminal);low=np.minimum(low,terminal)
+        try:
+            geometry=bounded_return_geometry(value,clock,proposal['registration'],scene,self.config,float(np.max(high)))
+        except TimingCoverageError as exc:
+            self._frozen_band_failure='bounded_return_source_tail_coverage:'+str(exc);return None
+        path=geometry['points'];arc=polyline_lengths(path)
+        if geometry['source_only_extension']:
+            headings,_,_=self._body_geometry(scene,path)
+            used=spatial_samples(float(geometry['source_tail_start_s']),float(np.max(high)),.35)
+            rows=np.c_[sample_polyline(path,used),np.interp(used,arc,np.unwrap(headings)),np.zeros(len(used))]
+            returned=timing_return_geometry(scene,rows,np.zeros(len(rows)),proposal,self.config)
+            if not np.all(returned['basic']):
+                self._frozen_band_failure='bounded_return_tail_has_no_full_body_source_certificate';return None
+        return dict(lower_stations=low,upper_stations=high,path=path,arc=arc,
+            clock_geometry=path,samples=samples,source_only_extension=geometry['source_only_extension'],
+            mapping='bounded_return_current_chart_inside_original_absolute_deadline')
+
+    def _frozen_timed_ego(self,scene,proposal,*,slow=False):
+        """Review this geometry on the one original time/station contract."""
+        clock=proposal['timing_clock'];registration=proposal['registration']
+        bound=validate_timing_clock(clock,registration,self.config)
+        status=timing_source_status(clock,scene,self.config,registration)
+        review=dict(frame_id=scene.frame_id,time=float(scene.time),bound='slow' if slow else 'fast',
+            remaining_s=clock['max_duration_s']-(float(scene.time)-clock['source_time']),
+            profile_feasible=True,failure=None,clock_source_time=clock['source_time'],
+            clock_curve_sha256=clock['curve_sha256'],current_source_status=status)
+        self._last_timed_ego_review=review
+        if not status['valid']:
+            review['failure']=status['reason'];return None
+        floor=float(clock['parameters']['minimum_speed'])
+        if float(proposal['speed_cap_mps'])<floor:
+            review['failure']='current_reference_cap_below_frozen_traversal_minimum';return None
+        path=np.asarray(proposal['traversal_points'],float);arc=polyline_lengths(path)
+        immutable=bound['points']
+        same=np.array_equal(path,immutable)
+        clock_station=(arc if same else np.asarray(project_polyline(path,immutable)[0],float))
+        route=np.asarray(proposal['source_route_points'],float)
+        finish=np.asarray(proposal.get('gap_review_end_world',sample_polyline(route,proposal['return_s'])),float)
+        end=min(float(arc[-1]),float(project_polyline(finish,path)[0])+(0. if proposal.get('early_return') else scene.ego.length/2))
+        target=float(end if same else np.interp(end,arc,clock_station))
+        completion=timing_clock_completion(clock,target,registration=registration,config=self.config)
+        review.update(required_clock_station_s=target,completion=completion)
+        if not completion['feasible']:
+            review['failure']='distance_not_reached_within_window';return None
+        age=float(scene.time)-clock['source_time']
+        duration=max(0.,float(completion['absolute_elapsed_s'])-age)
+        dt=float(self.config.get('mpc',{}).get('step_s',.1));stride=max(1,int(round(float(self.p['prediction_step_s'])/dt)))
+        step=dt*stride
+        times=np.unique(np.r_[np.arange(0.,duration,step),duration])
+        band=self._frozen_reference_samples(scene,proposal,times)
+        if band is None:
+            review['failure']=self._frozen_band_failure;return None
+        stations=band['lower_stations'] if slow else band['upper_stations']
+        points=sample_polyline(band['path'],stations)
+        headings,_,_=self._body_geometry(scene,band['path']);yaw=np.interp(stations,band['arc'],np.unwrap(headings))
+        review.update(traversal_time_s=float(times[-1]),station_chart='immutable_initial_traversal',
+            current_reference_mapping=band['mapping'],earliest_absolute_completion_s=completion['absolute_elapsed_s'])
+        return times,points,yaw,stations
+
+    def _frozen_reference_samples(self,scene,proposal,times):
+        """Map the original band to this reference without endpoint clamping."""
+        clock=proposal['timing_clock'];registration=proposal['registration']
+        bound=validate_timing_clock(clock,registration,self.config)
+        path=np.asarray(proposal['traversal_points'],float)
+        samples=sample_timing_clock(clock,scene.time,times,registration=registration,config=self.config)
+        low=clock['station_anchor_s']+np.asarray(samples['lower_s'],float)
+        high=clock['station_anchor_s']+np.asarray(samples['upper_s'],float)
+        needed_low=float(np.min(np.minimum(low,high)));needed_high=float(np.max(np.maximum(low,high)))
+        try:
+            geometry=timing_clock_geometry(clock,registration,scene,self.config,needed_high)
+        except TimingCoverageError as exc:
+            self._frozen_band_failure='registered_source_tail_coverage:'+str(exc);return None
+        chart=geometry['points'];same=np.array_equal(path,bound['points'])
+        if geometry['source_only_extension']:
+            original_length=float(polyline_lengths(path)[-1])
+            scale=max(1.,float(np.max(np.abs(path[-1]))));epsilon=16.*float(np.spacing(scale))
+            if float(np.linalg.norm(path[-1]-bound['points'][-1]))>epsilon:
+                self._frozen_band_failure='current_reference_has_no_verified_clock_source_tail_join';return None
+            path=(chart if same else clean_polyline(np.vstack((path,chart[len(bound['points']):]))))
+            headings,_,_=self._body_geometry(scene,path)
+            lengths=polyline_lengths(path)
+            # A native bracketing vertex supplies interpolation coverage; its
+            # unvisited body beyond the reviewed band is not this candidate.
+            needed_current=original_length+needed_high-float(geometry['source_tail_start_s'])
+            used=spatial_samples(original_length,needed_current,.35)
+            rows=np.c_[sample_polyline(path,used),np.interp(used,lengths,np.unwrap(headings)),
+                np.full(len(used),clock['parameters']['minimum_speed'])]
+            returned=timing_return_geometry(scene,rows,np.zeros(len(rows)),proposal,self.config)
+            if not np.all(returned['basic']):
+                self._frozen_band_failure='registered_source_tail_has_no_full_body_forward_source_certificate';return None
+        arc=polyline_lengths(path)
+        identical=np.array_equal(path,chart)
+        clock_station=(arc if identical else np.asarray(project_polyline(path,chart)[0],float))
+        # A new reference can change local arc length, but not the original
+        # progress chart. Only a one-to-one forward part spanning the FULL
+        # slow/fast band may be inverted; endpoints are never a fallback.
+        if identical:
+            left,right=0,len(clock_station)-1
+        else:
+            edges=np.flatnonzero((np.minimum(clock_station[:-1],clock_station[1:])<=needed_high)
+                &(np.maximum(clock_station[:-1],clock_station[1:])>=needed_low))
+            if not len(edges):
+                self._frozen_band_failure='current_reference_does_not_cover_frozen_station_band';return None
+            left,right=int(edges[0]),int(edges[-1])+1
+            if np.any(np.diff(clock_station[left:right+1])<=0.):
+                self._frozen_band_failure='current_reference_is_not_monotone_on_frozen_station_band';return None
+        if needed_low<clock_station[left] or needed_high>clock_station[right]:
+            self._frozen_band_failure='current_reference_does_not_cover_frozen_station_band';return None
+        return dict(lower_stations=low if identical else np.interp(low,clock_station[left:right+1],arc[left:right+1]),
+            upper_stations=high if identical else np.interp(high,clock_station[left:right+1],arc[left:right+1]),
+            path=path,arc=arc,clock_geometry=chart,samples=samples,source_only_extension=geometry['source_only_extension'],
+            mapping='identical_path' if identical else 'verified_forward_clock_station_to_current_arc')
+
     def _gap(self, scene, predictions, proposal):
+        if isinstance(proposal.get('registration'),dict):
+            already=bool(self.state is not None or proposal.get('already_committed'))
+            if already:
+                clock=proposal.get('timing_clock')
+                if not isinstance(clock,dict) or proposal.get('timing_clock_observation_missing'):
+                    if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('missing_registered_timing_clock')
+                    return False,dict(reason='missing_registered_timing_clock',timing_failure='missing_registered_timing_clock')
+                validate_timing_clock(clock,proposal['registration'],self.config)
+                previous=(self.state or {}).get('timing_clock')
+                if previous is not None and previous!=clock:
+                    raise ValueError('A registered maneuver cannot replace its traversal clock')
+                if self.config.get('interplan',{}).get('require_execution_model') is True:
+                    observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+                    native=observed.get('state',{}) if isinstance(observed,dict) else {}
+                    if (observed.get('frame_id')!=scene.frame_id or observed.get('time')!=scene.time
+                            or native.get('active') is not True or native.get('committed') is not True
+                            or native.get('timing_clock')!=clock):
+                        return False,dict(reason='missing_current_native_clock_confirmation',timing_failure='missing_current_native_clock_confirmation')
+            else:
+                try:
+                    proposal['timing_clock']=make_timing_clock(scene,proposal['registration'],proposal['traversal_points'],self.config,
+                        speed_cap=float(proposal['speed_cap_mps']),minimum_speed=float(proposal['minimum_traversal_speed_mps']),
+                        progress_acceleration=float(proposal.get('traversal_acceleration_mps2',1.5)),
+                        progress_jerk=float(proposal.get('traversal_jerk_mps3',3.5)))
+                except TimingActuatorError as exc:
+                    if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('actuator_profile_infeasible')
+                    return False,dict(reason='full_return_exceeds_bounded_traversal_time',
+                        timing_failure='actuator_profile_infeasible',profile_reason=str(exc))
+        bounded=proposal.get('normal_through_allowed') is False
+        if bounded:
+            if not already or not any(proposal.get(key) for key in ('early_return','recovery_only','aborted_before_obstacle')):
+                raise ValueError('Bounded return requires an existing registered abort or recovery')
+            from .borrowing_timing import maneuver_timing
+            clock=proposal['timing_clock'];deadline=clock['source_time']+clock['max_duration_s']
+            remaining=deadline-scene.time
+            if remaining<=0.:
+                return False,dict(reason='bounded_return_original_deadline_elapsed',timing_failure='distance_not_reached_within_window')
+            path=np.asarray(proposal['traversal_points'],float);mpc=self.config.get('mpc',{});dt=float(mpc.get('step_s',.1))
+            profile=maneuver_timing(float(np.linalg.norm(scene.ego.velocity)),float(scene.diagnostics['previous_control'][0]),
+                float(proposal['speed_cap_mps']),float(proposal['minimum_traversal_speed_mps']),dt,
+                float(mpc.get('acceleration_max_mps2',3.)),-float(mpc.get('acceleration_min_mps2',-6.)),
+                float(mpc.get('jerk_abs_max_mps3',8.)),steps=int(math.ceil(remaining/dt)),
+                progress_acceleration=float(self.p['progress_acceleration']),progress_jerk=float(self.p['progress_jerk']))
+            proposal['bounded_return_timing']=dict(schema='interplan-bounded-return-timing-1',
+                source_frame_id=scene.frame_id,source_time=float(scene.time),deadline=deadline,remaining_s=remaining,
+                path_points=path.tolist(),path_sha256=hashlib.sha256(path.astype('<f8').tobytes()).hexdigest(),
+                station_anchor_s=float(project_polyline(scene.ego.position,path,heading=scene.ego.heading)[0]),profile=profile)
         self._last_timed_ego_review=None
         ego = self._timed_ego(scene, proposal,slow=True)
         slow_review=deepcopy(self._last_timed_ego_review)
@@ -761,6 +1093,12 @@ class BorrowingManager:
         fast_review=deepcopy(self._last_timed_ego_review)
         if ego is None or fast is None:
             reviews=[slow_review,fast_review]
+            clock_failures=[row.get('failure') for row in reviews if isinstance(row,dict) and row.get('failure') not in (None,'distance_not_reached_within_window')]
+            if proposal.get('timing_clock') is not None and clock_failures:
+                failure=clock_failures[0]
+                if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append(failure)
+                return False,dict(reason='frozen_traversal_clock_unavailable_for_current_reference',timing_failure=failure,
+                    timing_review=dict(slow=slow_review,fast=fast_review))
             distance_only=all(isinstance(row,dict) and row.get('profile_feasible') is True
                 and row.get('failure') in (None,'distance_not_reached_within_window') for row in reviews)
             failure=('distance_not_reached_within_window' if distance_only else 'actuator_profile_infeasible')
@@ -770,24 +1108,79 @@ class BorrowingManager:
         times, positions, headings, slow_s = ego
         margin = float(self.p['time_margin_s'])
         extended = np.r_[times, times[-1]+margin]
-        positions = np.vstack((positions, positions[-1]))
-        headings = np.r_[headings, headings[-1]]
-        own = [Polygon(rectangle_corners(point, heading, scene.ego.length, scene.ego.width))
-               for point, heading in zip(positions, headings)]
         # Review the whole timing interval between the admitted slow schedule
         # and the faster cap schedule, along the curved path rather than its
         # convex chord (which could cut through a static obstacle).
         path=np.asarray(proposal['traversal_points'],float);path_arc=polyline_lengths(path)
+        if isinstance(proposal.get('timing_clock'),dict):
+            clock=proposal['timing_clock'];remaining=clock['source_time']+clock['max_duration_s']-scene.time
+            if 0.<remaining<extended[-1]:extended=np.unique(np.r_[extended,remaining])
+            band=(self._bounded_reference_samples(scene,proposal,extended) if bounded
+                else self._frozen_reference_samples(scene,proposal,extended))
+            if band is None:
+                return False,dict(reason=self._frozen_band_failure,timing_failure=self._frozen_band_failure)
+            lower_s=band['lower_stations'];faster_s=band['upper_stations']
+            path=band['path'];path_arc=band['arc']
+            positions=np.vstack((sample_polyline(path,lower_s),sample_polyline(path,faster_s)))
+            post_deadline=extended>=remaining
+        else:
+            lower_s=np.r_[slow_s,slow_s[-1]]
+            faster_s=np.interp(extended,fast[0],fast[3])
+            post_deadline=np.zeros(len(extended),dtype=bool)
         body_yaw,_,_=self._body_geometry(scene,path)
-        lower_s=np.r_[slow_s,slow_s[-1]]
-        faster_s=np.interp(extended,fast[0],fast[3])
+        own=[];return_rows=[];return_times=[];source_stop_branch=False
+        source_route=np.asarray(proposal['source_route_points'],float)
+        source_arc=polyline_lengths(source_route)
+        source_yaw=None
+        if isinstance(proposal.get('timing_clock'),dict):
+            source_yaw,_,_=self._body_geometry(scene,source_route)
+            source_finish=float(proposal.get('early_return_end_s',proposal['pass_s']))
+            if bounded:
+                finish_row=np.r_[proposal['gap_review_end_world'],scene.ego.heading,0.][None,:]
+                release=timing_return_geometry(scene,finish_row,np.zeros(1),proposal,self.config)['release_station_s']
+                release_world=sample_polyline(np.asarray(proposal['bounded_return_timing']['path_points']),release)
+                source_finish=float(project_polyline(release_world,source_route)[0])
+            finish_world=sample_polyline(source_route,source_finish)
+            finish_clock=float(project_polyline(finish_world,band['clock_geometry'])[0])
         for index,(low,high) in enumerate(zip(lower_s,faster_s)):
             stations=np.linspace(min(low,high),max(low,high),max(2,int(abs(high-low)/.5)+2))
             swept_points=sample_polyline(path,stations)
             swept_yaw=np.interp(stations,path_arc,np.unwrap(body_yaw))
-            own[index]=unary_union([Polygon(rectangle_corners(point,heading,scene.ego.length,scene.ego.width))
-                for point,heading in zip(swept_points,swept_yaw)])
+            own.append(unary_union([Polygon(rectangle_corners(point,heading,scene.ego.length,scene.ego.width))
+                for point,heading in zip(swept_points,swept_yaw)]))
+            if source_yaw is not None:
+                high_clock=(proposal['bounded_return_timing']['station_anchor_s'] if bounded
+                    else proposal['timing_clock']['station_anchor_s'])+band['samples']['upper_s'][index]
+                if bounded:high_clock=float(faster_s[index])
+                if high_clock>=finish_clock:
+                    high_world=sample_polyline(band['clock_geometry'],high_clock)
+                    high_source=float(project_polyline(high_world,source_route,previous_s=source_finish,window=120.)[0])
+                    if high_source>=source_finish:
+                        source_s=(np.unique([source_finish,high_source]) if high_source-source_finish<=.5
+                            else spatial_samples(source_finish,high_source,.5))
+                        source_points=sample_polyline(source_route,source_s)
+                        source_heading=np.interp(source_s,source_arc,np.unwrap(source_yaw))
+                        rows=np.c_[source_points,source_heading,np.zeros(len(source_s))]
+                        source_geometry=timing_return_geometry(scene,rows,np.zeros(len(rows)),proposal,self.config)
+                        legal=source_geometry['basic']
+                        if np.any(legal):
+                            # This source-only branch conservatively includes
+                            # legitimate braking/holding AFTER return. Zero is
+                            # a geometry placeholder, not an instantaneous
+                            # stop command or a new through-speed allowance.
+                            bodies=[Polygon(rectangle_corners(p,h,scene.ego.length,scene.ego.width))
+                                for p,h in zip(source_points[legal],source_heading[legal])]
+                            own[index]=unary_union([own[index],*bodies]);source_stop_branch=True
+            if post_deadline[index]:
+                return_rows.append(np.c_[swept_points,swept_yaw,np.full(len(stations),band['samples']['lower_v'][index])])
+                return_times.extend([float(extended[index])]*len(stations))
+        if return_rows:
+            returned=timing_return_geometry(scene,np.vstack(return_rows),np.asarray(return_times),proposal,self.config)
+            if np.min(returned['deadline_margin'])<0.:
+                return False,dict(reason='post_deadline_band_not_wholly_on_original_source',
+                    timing_failure='post_deadline_source_geometry',minimum_margin_m=float(np.min(returned['deadline_margin'])))
         conflicts = []
+        clearance_roundoff=[]
         minima = math.inf
         actors = {actor.id: actor for actor in scene.actors if actor.visible}
         actors.update({key:actor for key,actor in predictions.actors.items() if actor.visible})
@@ -851,7 +1244,12 @@ class BorrowingManager:
                         body = unary_union((lo, body, hi)).convex_hull
                 gap = float(own[index].distance(body))
                 minima = min(minima, gap)
-                if gap < self.p['body_clearance_m']:
+                enough=math.isfinite(gap) and gap>=self.p['body_clearance_m']
+                if not enough:
+                    enough,evidence=_clearance_at_coordinate_precision(own[index],body,self.p['body_clearance_m'],gap)
+                    if evidence['roundoff_qualified']:
+                        clearance_roundoff.append(dict(actor_id=identity,time_s=float(extended[index]),**evidence))
+                if not enough:
                     conflicts.append(dict(actor_id=identity, time_s=float(extended[index]), clearance_m=gap))
                     break
             # One witnessed conflict already rejects this candidate. Continue
@@ -866,6 +1264,9 @@ class BorrowingManager:
             prediction_horizon_s=float(predictions.times[-1]), extension='causal_prediction_then_native_inflow_chain_or_crossing_CV_with_bounded_longitudinal_acceleration',
             acceleration_bound_mps2=float(self.p['oncoming_acceleration_bound_mps2']),
             ego_schedule='full_path_footprint_union_between_causal_slow_floor_and_fast_cap',
+            verified_source_stop_branch=source_stop_branch,
+            source_stop_occupancy_policy='conservative_source_body_pose_superset_after_native_return_geometry;not_a_control_reachability_certificate',
+            clearance_roundoff_qualifications=clearance_roundoff,
             minimum_traversal_speed_mps=float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
             observed_actor_radius_m=scene.diagnostics.get('observed_actor_radius_m'),
             unknown_arrival_gate=bool(self.p['unknown_arrival_gate']),
@@ -960,12 +1361,14 @@ class BorrowingManager:
                 nominal_speed_cap_mps=min(cap,float(self.p['maximum_speed_mps'])),
                 gap_review_end_world=sample_polyline(route,finish).tolist(),early_return_end_s=finish,
                 aborted_before_obstacle=not passed)
-            if proposal.get('remaining_duration_s',self.p['maximum_duration_s'])<5.:
+            if isinstance(proposal.get('timing_clock'),dict):
+                trial['normal_through_allowed']=False
+            elif proposal.get('remaining_duration_s',self.p['maximum_duration_s'])<5.:
                 # This never renews the registration or expands its geometry:
                 # it is a bounded recovery lookahead for an already occupied
                 # opposite lane after the original maneuver deadline was lost.
                 trial.update(recovery_only=True,remaining_duration_s=5.)
-            trial['minimum_traversal_speed_mps']=self._traversal_floor(proposal,trial['speed_cap_mps'])
+            trial['minimum_traversal_speed_mps']=self._traversal_floor(trial,trial['speed_cap_mps'])
             if not passed:
                 trial['stop_world']=sample_polyline(route,min(finish+scene.ego.length/2,closest-self.p['body_clearance_m'])).tolist()
                 trial['stop_reference']='world_xy_m;project_into_current_public_route_before_use'
@@ -1321,6 +1724,7 @@ class BorrowingManager:
             sort_keys=True).encode())
         fingerprint.update(self._native_geometry_fingerprint(scene))
         fingerprint.update(json.dumps(proposal.get('motion_witness'),sort_keys=True).encode())
+        fingerprint.update(json.dumps(proposal.get('timing_clock'),sort_keys=True).encode())
         for identity in sorted(proposal['hazard_actor_ids']):
             actor=next((a for a in scene.actors if a.id==identity),None)
             if actor is not None:
@@ -1340,7 +1744,8 @@ class BorrowingManager:
         route = np.asarray(proposal['source_route_points'], float)
         s, d, heading = project_polyline(scene.ego.position, route,
             previous_s=proposal['entry_s'], window=120.)
-        phase = ('shift_out' if s < proposal['out_end_s'] else 'pass' if s < proposal['pass_s'] else 'return')
+        phase = ('return' if proposal.get('early_return') else
+            'shift_out' if s < proposal['out_end_s'] else 'pass' if s < proposal['pass_s'] else 'return')
         already = bool(self.state is not None or proposal.get('already_committed'))
         elapsed=max(0.,float(scene.time)-float(proposal['registration']['source_time']))
         proposal['remaining_duration_s']=max(0.,float(proposal['max_duration_s'])-elapsed)

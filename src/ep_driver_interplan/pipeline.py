@@ -90,7 +90,9 @@ def _snapshot_signature(scene):
     payload = dict(frame_id=scene.frame_id, time=scene.time, version=scene.version,
                    coordinates=scene.coordinates, ego=scene.ego, actors=scene.actors,
                    lanes=scene.lanes, route=scene.route, route_lane_ids=scene.route_lane_ids,
-                   drivable=scene.drivable, rules=scene.rules)
+                   drivable=scene.drivable, rules=scene.rules,
+                   interplan_borrowing_observed_state=scene.diagnostics.get('interplan_borrowing_observed_state'),
+                   interplan_execution_model=scene.diagnostics.get('interplan_execution_model'))
     return hashlib.sha256(json.dumps(plain(payload), sort_keys=True, ensure_ascii=False,
                                      allow_nan=False).encode('utf-8')).hexdigest()
 

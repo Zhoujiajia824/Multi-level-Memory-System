@@ -554,8 +554,17 @@ class ExecutionResponseConstraints:
         station,_,tangent,interior=_path_projection(states[:,:2],contract['points'])
         lower_v=np.asarray(timing['lower_v'],float)[1:].copy()
         lower_s=np.asarray(timing['lower_s'],float)[1:].copy()
+        released=np.zeros(len(states),dtype=bool)
+        if contract.get('clock') is not None:
+            from .borrowing_timing import timing_return_geometry
+            world=states.copy();world[:,:2]=ego_to_world(states[:,:2],self.origin,self.angle);world[:,2]+=self.angle
+            return_state=timing_return_geometry(self.scene,world,np.arange(1,len(states)+1)*self.dt,
+                contract['contract'],self.config)
+            released=return_state['released']
+            lower_v[released]=0.
+            lower_s[released]=np.minimum(lower_s[released],return_state['completion_station_s']-contract['anchor_s'])
         completion=contract.get('completion_s')
-        if completion is not None:
+        if completion is not None and contract.get('clock') is None:
             bodies=shapely.polygons(self.vertices(states,self.vehicle['length_m'],self.vehicle['width_m']))
             returned=shapely.covers(contract['source_corridor'],bodies)&(station>=completion-.1)
             lower_v[returned]=0.
@@ -565,6 +574,15 @@ class ExecutionResponseConstraints:
             borrowing_progress_lower=station-contract['anchor_s']-lower_s,
             borrowing_progress_upper=contract['anchor_s']+np.asarray(timing['upper_s'],float)[1:]-station)
         return groups,tangent,interior
+
+    def _return_deadline_geometry(self,states,times,*,details=False,fixed_active=None,fixed_brackets=None):
+        if self.borrowing is None or self.borrowing.get('clock') is None:return ({},{}) if details else {}
+        from .borrowing_timing import timing_return_geometry
+        world=states.copy();world[:,:2]=ego_to_world(states[:,:2],self.origin,self.angle);world[:,2]+=self.angle
+        value=timing_return_geometry(self.scene,world,times,self.borrowing['contract'],self.config,
+            fixed_deadline_active=fixed_active,fixed_deadline_brackets=fixed_brackets)
+        groups={'borrowing_source_return_deadline':value['deadline_margin']}
+        return (groups,value['deadline_brackets']) if details else groups
 
     def _modelled_state(self,rear,omega=None,alpha=0.):
         current=deepcopy(self.actual);current.update(rear_axle_pose=np.asarray(rear[:3]).tolist(),
@@ -613,6 +631,10 @@ class ExecutionResponseConstraints:
             return _UnavailableExecutionCandidate(self,type(error).__name__+':'+str(error),len(world))
         states,times=self._dense(forecast)
         geometry=self._geometry(states[1:],times[1:],follow_terminal_only=True)
+        return_brackets={}
+        if not is_brake:
+            returning,return_brackets=self._return_deadline_geometry(states[1:],times[1:],details=True)
+            geometry.update(returning)
         actuators=self._actuators(forecast)
         timing=(self._borrowing_timing(self._local(forecast['states_world'])[1:])[0]
             if self.borrowing is not None and not is_brake else {})
@@ -632,14 +654,15 @@ class ExecutionResponseConstraints:
             tail=min(candidates,key=lambda value:(min(value['minima'].values())< -float(self.mpc.get('body_constraint_tolerance_m',.001)),
                 max(0.,-min(value['minima'].values())),value['policy']))
             for key,value in tail['minima'].items():minima[key]=min(minima.get(key,1e6),value)
-        return _ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing)
+        return _ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing,return_brackets)
 
 
 class _ExecutionCandidate:
-    def __init__(self,engine,world,forecast,states,times,geometry,actuators,minima,tail,timing):
+    def __init__(self,engine,world,forecast,states,times,geometry,actuators,minima,tail,timing,return_brackets=None):
         self.engine=engine;self.world=world;self.forecast=forecast;self.states=states;self.times=times
         self.geometry=geometry;self.actuators=actuators;self.minima=minima;self.tail=tail;self._matrix=None
         self.timing=timing
+        self.return_brackets=return_brackets or {}
         self.names=sorted(minima)
         self.values=np.asarray([minima[key] for key in self.names])
         self.valid=bool(np.isfinite(self.values).all() and np.min(forecast['rear_states'][:,3])>=-1e-8
@@ -649,6 +672,7 @@ class _ExecutionCandidate:
             and np.all(engine.potential.domain_contains(states[1:,:2])))
 
     def constraint_tolerance(self,name):
+        if name=='borrowing_source_return_deadline':return 0.
         key=('speed_numerical_tolerance_mps' if name in ('speed_limit','borrowing_speed_lower','borrowing_speed_upper')
              else 'body_constraint_tolerance_m')
         return float(self.engine.mpc.get(key,.0001 if key=='speed_numerical_tolerance_mps' else .001))
@@ -768,8 +792,19 @@ class _ExecutionCandidate:
             plus=states.copy();minus=states.copy();plus[:,axis]+=epsilon;minus[:,axis]-=epsilon
             positive=engine._geometry(plus,times,follow_terminal_only=True)
             negative=engine._geometry(minus,times,follow_terminal_only=True)
+            if 'borrowing_source_return_deadline' in self.geometry:
+                deadline_active=self.geometry['borrowing_source_return_deadline']<1e5
+                positive.update(engine._return_deadline_geometry(plus,times,
+                    fixed_active=deadline_active,fixed_brackets=self.return_brackets))
+                negative.update(engine._return_deadline_geometry(minus,times,
+                    fixed_active=deadline_active,fixed_brackets=self.return_brackets))
             for key,index in active.items():geometry_partials[key][axis]=(positive[key][index]-negative[key][index])/(2*epsilon)
-        for key,index in active.items():prefix[key]=geometry_partials[key]@dense_sens[index]
+        for key,index in active.items():
+            sensitivity=dense_sens[index]
+            if key=='borrowing_source_return_deadline' and index in self.return_brackets:
+                left,right,fraction=self.return_brackets[index]
+                if left>=0:sensitivity=(1-fraction)*dense_sens[left]+fraction*dense_sens[right]
+            prefix[key]=geometry_partials[key]@sensitivity
         rear=np.asarray(self.forecast['rear_states']);center=np.asarray(self.forecast['states_world'])
         for key,value in self.actuators.items():
             index=int(np.argmin(value));node=index+1
