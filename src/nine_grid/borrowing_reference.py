@@ -1143,6 +1143,29 @@ class BorrowingManager:
             remaining=deadline-scene.time
             if remaining<=0.:
                 return False,dict(reason='bounded_return_original_deadline_elapsed',timing_failure='distance_not_reached_within_window')
+            # A new return geometry can be straighter than the registered
+            # traversal. It does not acquire a higher original speed budget.
+            # Derive cap AND floor from one final bounded policy so a motion
+            # prefix/tail splice cannot supply inconsistent limits either.
+            requested_cap=float(proposal['speed_cap_mps'])
+            fraction=float(self.p['traversal_speed_fraction'])
+            parameters=clock['parameters']
+            cap=min(requested_cap,float(parameters['speed_cap']))
+            floor=fraction*cap
+            if floor>float(parameters['minimum_speed']):
+                cap=min(cap,float(parameters['minimum_speed'])/fraction)
+                floor=fraction*cap
+                # Division followed by multiplication can round upward.
+                # Lower only the candidate cap; never relax the validator.
+                while floor>float(parameters['minimum_speed']):
+                    cap=float(np.nextafter(cap,0.));floor=fraction*cap
+            if cap<=0.:
+                return False,dict(reason='bounded_return_has_no_positive_original_speed_budget',
+                    timing_failure='actuator_profile_infeasible')
+            proposal.update(speed_cap_mps=cap,nominal_speed_cap_mps=cap,minimum_traversal_speed_mps=floor,
+                bounded_return_speed_policy=dict(requested_cap_mps=requested_cap,effective_cap_mps=cap,
+                    effective_floor_mps=floor,original_clock_cap_mps=float(parameters['speed_cap']),
+                    original_clock_floor_mps=float(parameters['minimum_speed'])))
             path=np.asarray(proposal['traversal_points'],float);mpc=self.config.get('mpc',{});dt=float(mpc.get('step_s',.1))
             profile=maneuver_timing(float(np.linalg.norm(scene.ego.velocity)),float(scene.diagnostics['previous_control'][0]),
                 float(proposal['speed_cap_mps']),float(proposal['minimum_traversal_speed_mps']),dt,
