@@ -685,7 +685,20 @@ class BorrowingManager:
         from .borrowing_contract import native_borrowing_corridor
         offsets = sorted(np.r_[np.arange(-.5, -self.p['maximum_offset_m']-.01, -.25),
                                 np.arange(.5, self.p['maximum_offset_m']+.01, .25)], key=abs)
-        for mode in ('inlane_nudge','same_direction_bypass','temporary_oncoming_borrow'):
+        original_outgoing=min(available,30.)
+        # Finish every original mode/offset before trying a longer outgoing
+        # curve. Full lateral displacement before longitudinal overlap is only
+        # a search heuristic: a later completion may still clear the blocker
+        # with the actual oriented body. Entry/pass/return permission stays
+        # unchanged, and all the same geometry/control/gap checks still apply.
+        outgoing_distances=tuple(dict.fromkeys((original_outgoing,
+            min(30.,available+scene.ego.length/2),min(30.,available+scene.ego.length))))
+        geometry_search=((distance,mode) for distance in outgoing_distances
+            for mode in ('inlane_nudge','same_direction_bypass','temporary_oncoming_borrow'))
+        for outgoing_distance,mode in geometry_search:
+            out_end=ego_s+outgoing_distance
+            if out_end>=pass_s:
+                continue
             borrowing=mode=='temporary_oncoming_borrow'
             if (borrowing and not opposing) or (mode=='same_direction_bypass' and not same_direction):
                 continue
@@ -714,7 +727,6 @@ class BorrowingManager:
             candidate_borrowed=list(registration['borrowed_lane_ids'])
             candidate_same_direction=list(registration['additional_same_direction_lane_ids'])
             for offset in offsets:
-                out_end = ego_s+min(available, 30.)
                 try:
                     path = self._path(scene, route, out_end, pass_s, return_s, float(offset))
                     cap = self._speed_cap(scene, path)
@@ -744,6 +756,11 @@ class BorrowingManager:
                     maneuver_id=registration['maneuver_id'], kind=mode,
                     phase='prepare', side='left' if offset > 0. else 'right', offset_m=float(offset),
                     out_end_s=float(out_end), obstacle_ids=[row['actor'].id for row in group],
+                    outgoing_geometry_search=dict(policy='original' if outgoing_distance==original_outgoing
+                        else 'finite_vehicle_length_extension_after_original_geometry_failure',
+                        original_outgoing_distance_m=float(original_outgoing),
+                        selected_outgoing_distance_m=float(outgoing_distance),
+                        completion_extension_m=float(outgoing_distance-original_outgoing)),
                     candidate_borrowed_lane_ids=candidate_borrowed,
                     candidate_same_direction_lane_ids=candidate_same_direction,
                     candidate_lane_rejections=candidate_rejections,

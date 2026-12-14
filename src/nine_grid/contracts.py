@@ -110,6 +110,9 @@ class ModelAnswer:
     # 输出文本协议与Frenet几何协议分开版本化；旧记忆不需要迁移。
     output_protocol_version: str = LEGACY_MODEL_OUTPUT_PROTOCOL_VERSION
     model_output: dict = field(default_factory=dict)
+    # Raw/model_output retain the model's original answer; this records only
+    # deterministic, exact-duplicate attention normalization for its consumer.
+    answer_normalizations: list[dict] = field(default_factory=list)
 
 
 @dataclass

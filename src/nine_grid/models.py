@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 from shapely.geometry import LineString,box
-from .contracts import ModelAnswer, plain
+from .contracts import ModelAnswer, MODEL_OUTPUT_PROTOCOL_VERSION, plain
 from .decision_protocol import normalize_model_output
 from .object_scope import scope_scene
 from .perception_scope import perception_scene
@@ -210,17 +210,36 @@ def parse_answer(raw,scene,source='fast',max_characters=6000,reference=None,conf
     attention,goal,explanation,output_protocol=normalize_model_output(data)
     scene, _ = perception_scene(scene, config)
     ids={actor.id for actor in scene.actors}
-    seen=set()
-    for item in attention:
-        if item['id'] not in ids or item['id'] in seen:
+    seen={}
+    effective_attention=[]
+    answer_normalizations=[]
+    for index,(item,original_item) in enumerate(zip(attention,data['attention'])):
+        if item['id'] not in ids:
             raise ValueError('关注 ID 不存在、不可用、自车或重复')
-        seen.add(item['id'])
+        if item['id'] in seen:
+            retained_index,retained_original=seen[item['id']]
+            # The complete template, original list bound and every field were
+            # validated above. Only an identical modern item is redundant;
+            # different reasons and all legacy ranked duplicates still fail.
+            if (output_protocol!=MODEL_OUTPUT_PROTOCOL_VERSION
+                    or original_item!=retained_original):
+                raise ValueError('关注 ID 不存在、不可用、自车或重复')
+            answer_normalizations.append(dict(
+                rule='modern_exact_attention_duplicate_v1',id=item['id'],index_base=0,
+                removed_original_index=index,retained_original_index=retained_index,
+                original_attention_count=len(attention)))
+            continue
+        seen[item['id']]=(index,original_item)
+        effective_attention.append(dict(item,rank=len(effective_attention)+1))
+    for audit in answer_normalizations:
+        audit['effective_attention_count']=len(effective_attention)
     from .goals import validate_local_goal
     selected=validate_local_goal(scene,_goal_reference(scene,config) if reference is None else reference,goal)
-    return ModelAnswer(scene.frame_id,scene.time,attention,selected['local_goal'],explanation,
+    return ModelAnswer(scene.frame_id,scene.time,effective_attention,selected['local_goal'],explanation,
                        selected['world_goal'],selected['goal_reference'],selected['goal_id'],raw,source,
                        target_lane_id=selected['target_lane_id'],
-                       output_protocol_version=output_protocol,model_output=data)
+                       output_protocol_version=output_protocol,model_output=data,
+                       answer_normalizations=answer_normalizations)
 
 
 def local_line(points,origin,radius=120.):

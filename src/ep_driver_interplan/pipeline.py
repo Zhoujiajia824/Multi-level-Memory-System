@@ -284,7 +284,8 @@ class InterplanPipeline:
             answer = None
         else:
             self.counts[role+'_valid_answers'] += 1
-            event.update(status='accepted', raw=raw, answer=answer)
+            event.update(status='accepted', raw=raw, answer=answer,
+                         answer_normalizations=copy.deepcopy(getattr(answer,'answer_normalizations',[])))
         attempts = int(getattr(client, 'attempts', before)) - before
         self.counts[role+'_transport_attempts'] += max(0, attempts)
         event.update(wall_seconds=time.perf_counter()-started, transport_attempts=max(0, attempts),
