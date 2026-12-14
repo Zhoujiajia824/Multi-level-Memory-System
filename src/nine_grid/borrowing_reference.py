@@ -1223,6 +1223,7 @@ class BorrowingManager:
                     timing_failure='post_deadline_source_geometry',minimum_margin_m=float(np.min(returned['deadline_margin'])))
         conflicts = []
         clearance_roundoff=[]
+        actor_continuations=[]
         minima = math.inf
         actors = {actor.id: actor for actor in scene.actors if actor.visible}
         actors.update({key:actor for key,actor in predictions.actors.items() if actor.visible})
@@ -1233,52 +1234,59 @@ class BorrowingManager:
             if actor is None:
                 continue
             checked_ids.append(identity)
+            # Static objects retain the original zero-uncertainty policy.
+            stationary = actor.kind == 'static_obstacle' or (
+                identity in proposal['obstacle_ids'] and self._stationary(actor))
             if identity in predictions.trajectories:
-                rows = np.asarray(predictions.trajectories[identity], float)
-                sample_times = np.asarray(predictions.times[:len(rows)], float)
-                predicted = np.column_stack([np.interp(extended, sample_times, rows[:,axis]) for axis in (0,1)])
-                yaw = np.interp(extended, sample_times, np.unwrap(rows[:,2]))
-                beyond = extended > sample_times[-1]
-                # Causal constant-velocity extension. The growing uncertainty
-                # interval below includes the configured acceleration bound.
-                predicted[beyond] = rows[-1,:2]+(extended[beyond]-sample_times[-1])[:,None]*actor.velocity
-                yaw[beyond] = rows[-1,2]
-                uncertain_time = np.maximum(extended-sample_times[-1], 0.)
+                continuation=self._prediction_continuation(scene,actor,proposal,predictions,extended,
+                    acceleration_bound=0. if stationary else self.p['oncoming_acceleration_bound_mps2'])
+                actor_continuations.append(continuation['diagnostics'])
+                if not continuation['available']:
+                    if hasattr(self,'_gap_rejection_kinds'):
+                        self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
+                    return False,dict(accepted=False,reason='unverifiable_prediction_terminal_motion',
+                        actor_id=identity,actor_prediction_continuations=actor_continuations)
+                predicted,yaw=continuation['positions'],continuation['headings']
+                uncertain_time=continuation['uncertain_time']
+                native_path=continuation['native_path'];native_stations=continuation['native_stations']
+                direction=continuation['direction']
             else:
+                # Registry-only objects keep their original current-state
+                # prediction and native continuation policy.
                 predicted = actor.position+extended[:,None]*actor.velocity
                 yaw = np.full(len(extended), actor.heading)
                 uncertain_time = extended
-            native_path=self._native_actor_path(scene,actor,proposal)
-            native_stations=None
-            if native_path is not None:
-                native_s=float(project_polyline(actor.position,native_path,heading=actor.heading)[0])
-                native_stations=native_s+extended*np.linalg.norm(actor.velocity)
-                use_native=(extended>float(predictions.times[-1]))
-                predicted[use_native]=sample_polyline(native_path,native_stations[use_native])
-                yaw[use_native]=project_polyline(predicted[use_native],native_path)[2] if np.any(use_native) else yaw[use_native]
-            # A static road obstacle cannot acquire vehicle acceleration just
-            # because it was outside the initial blocker cluster. Keep its
-            # native physical footprint fixed throughout this causal review.
-            stationary = actor.kind == 'static_obstacle' or (
-                identity in proposal['obstacle_ids'] and self._stationary(actor))
+                native_path=self._native_actor_path(scene,actor,proposal)
+                native_stations=None
+                if native_path is not None:
+                    native_s=float(project_polyline(actor.position,native_path,heading=actor.heading)[0])
+                    native_stations=native_s+extended*np.linalg.norm(actor.velocity)
+                    use_native=(extended>float(predictions.times[-1]))
+                    predicted[use_native]=sample_polyline(native_path,native_stations[use_native])
+                    yaw[use_native]=project_polyline(predicted[use_native],native_path)[2] if np.any(use_native) else yaw[use_native]
+                direction = np.asarray(actor.velocity, float).copy()
+                norm = np.linalg.norm(direction)
+                if norm < .1:
+                    direction = np.array([math.cos(actor.heading), math.sin(actor.heading)])
+                else:
+                    direction /= norm
             uncertainty = np.zeros(len(extended)) if stationary else .5*self.p['oncoming_acceleration_bound_mps2']*uncertain_time**2
-            direction = np.asarray(actor.velocity, float).copy()
-            norm = np.linalg.norm(direction)
-            if norm < .1:
-                direction = np.array([math.cos(actor.heading), math.sin(actor.heading)])
-            else:
-                direction /= norm
             for index, (point, angle) in enumerate(zip(predicted, yaw)):
                 body = actor_shape(actor, point, angle)
                 if uncertainty[index] > 0.:
                     # Swept longitudinal uncertainty, not a radial inflated
                     # object or a fabricated known future trajectory.
-                    if native_path is not None and extended[index]>float(predictions.times[-1]):
-                        low=max(0.,float(native_stations[index]-uncertainty[index]))
+                    native_after=(extended[index]>continuation['end_time_s']) if identity in predictions.trajectories else (extended[index]>float(predictions.times[-1]))
+                    if native_path is not None and native_after:
+                        low=float(native_stations[index]-uncertainty[index])
                         high=float(native_stations[index]+uncertainty[index])
+                        if identity not in predictions.trajectories:low=max(0.,low)
                         stations=np.linspace(low,high,max(2,int((high-low)/1.)+2))
-                        points=sample_polyline(native_path,stations)
-                        angles=project_polyline(points,native_path)[2]
+                        if identity in predictions.trajectories:
+                            points,angles=self._anchored_native_samples(continuation,stations)
+                        else:
+                            points=sample_polyline(native_path,stations)
+                            angles=project_polyline(points,native_path)[2]
                         body=unary_union([actor_shape(actor,p,h) for p,h in zip(points,angles)])
                     else:
                         lo = actor_shape(actor, point-direction*uncertainty[index], angle)
@@ -1309,6 +1317,7 @@ class BorrowingManager:
             verified_source_stop_branch=source_stop_branch,
             source_stop_occupancy_policy='current_admitted_guide_source_body_poses_after_original_completion_and_within_fast_interval;not_a_control_reachability_certificate',
             clearance_roundoff_qualifications=clearance_roundoff,
+            actor_prediction_continuations=actor_continuations,
             minimum_traversal_speed_mps=float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
             observed_actor_radius_m=scene.diagnostics.get('observed_actor_radius_m'),
             unknown_arrival_gate=bool(self.p['unknown_arrival_gate']),
@@ -1333,7 +1342,114 @@ class BorrowingManager:
             self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
         return not conflicts, diagnostic
 
-    def _native_actor_path(self,scene,actor,proposal):
+    @staticmethod
+    def _native_headings(path,stations):
+        """Right-hand native tangent, including the terminal segment."""
+        arc=polyline_lengths(path)
+        indices=np.clip(np.searchsorted(arc,np.asarray(stations),side='right')-1,0,len(path)-2)
+        differences=path[indices+1]-path[indices]
+        return np.arctan2(differences[...,1],differences[...,0])
+
+    @classmethod
+    def _anchored_native_samples(cls,continuation,stations):
+        path=continuation['native_path']
+        points=continuation['anchor_position']+(sample_polyline(path,stations)-continuation['anchor_foot'])
+        headings=continuation['anchor_heading']+wrap_angle(
+            cls._native_headings(path,stations)-continuation['native_anchor_heading'])
+        return points,headings
+
+    def _prediction_continuation(self,scene,actor,proposal,predictions,times,*,acceleration_bound):
+        """Continue the causal P endpoint, never restart its current-state model.
+
+        P provides body yaw and scalar speed separately. Its last resolvable
+        XY increment supplies a causal world-course estimate; yaw is not
+        silently treated as world velocity. Native motion is only used if
+        this course, endpoint face, translated path and finite coverage agree.
+        """
+        rows=np.asarray(predictions.trajectories[actor.id],float)
+        sample_times=np.asarray(predictions.times[:len(rows)],float)
+        end=float(sample_times[-1]);beyond=np.asarray(times)>end
+        positions=np.column_stack([np.interp(times,sample_times,rows[:,axis]) for axis in (0,1)])
+        headings=np.interp(times,sample_times,np.unwrap(rows[:,2]))
+        tau=np.maximum(np.asarray(times)-end,0.)
+        evidence=dict(actor_id=actor.id,prediction_end_time_s=end,terminal_speed_mps=float(rows[-1,3]),
+            mode='terminal_prediction_constant_velocity',native_coverage_verified=False)
+        result=dict(available=True,positions=positions,headings=headings,uncertain_time=tau,
+            native_path=None,native_stations=None,end_time_s=end,diagnostics=evidence)
+        displacements=np.diff(rows[:,:2],axis=0)
+        scales=np.maximum(1.,np.maximum(np.max(np.abs(rows[:-1,:2]),axis=1),
+            np.max(np.abs(rows[1:,:2]),axis=1)))
+        resolutions=16.*np.spacing(scales)
+        resolvable=np.flatnonzero(np.linalg.norm(displacements,axis=1)>resolutions)
+        speed=float(rows[-1,3])
+        if len(resolvable):
+            k=int(resolvable[-1]);length=float(np.linalg.norm(displacements[k]))
+            direction=displacements[k]/length
+            direction_roundoff=float(np.spacing(max(1.,float(np.max(np.abs(rows[k:k+2,:2]))))))/length
+            evidence.update(terminal_course_source='last_resolvable_prediction_xy_increment',
+                course_increment_length_m=length,course_increment_resolution_m=float(resolutions[k]))
+        elif speed==0.:
+            direction=np.array([math.cos(rows[-1,2]),math.sin(rows[-1,2])])
+            direction_roundoff=np.finfo(float).eps
+            evidence['terminal_course_source']='stationary_terminal_box_axis_for_uncertainty'
+        elif end==0. and np.array_equal(rows[-1,:2],actor.position) and np.linalg.norm(actor.velocity)>0.:
+            direction=np.asarray(actor.velocity,float)/np.linalg.norm(actor.velocity)
+            direction_roundoff=np.finfo(float).eps
+            evidence['terminal_course_source']='observed_current_velocity_at_zero_time_prediction_endpoint'
+        else:
+            result.update(available=not np.any(beyond),direction=np.zeros(2))
+            evidence.update(mode='unavailable',reason='moving_terminal_speed_without_causal_world_course')
+            return result
+        result['direction']=direction
+        positions[beyond]=rows[-1,:2]+tau[beyond,None]*speed*direction
+        headings[beyond]=rows[-1,2]
+        if not np.any(beyond):
+            evidence['mode']='original_prediction_only'
+            return result
+        native=self._native_actor_path(scene,actor,proposal,with_lane_ids=True)
+        if native is None:
+            evidence['native_fallback_reason']='no_verified_current_native_chain'
+            return result
+        path,lane_ids=native;arc=polyline_lengths(path)
+        anchor=float(project_polyline(rows[-1,:2],path,heading=rows[-1,2])[0])
+        current=float(project_polyline(actor.position,path,heading=actor.heading)[0])
+        lane_map={lane.id:lane for lane in scene.lanes}
+        area=unary_union([_polygon(lane_map[key]) for key in lane_ids])
+        if anchor<current or not covers_at_coordinate_precision(area,Point(rows[-1,:2])):
+            evidence['native_fallback_reason']='terminal_not_forward_on_original_native_chain'
+            return result
+        segment=int(np.clip(np.searchsorted(arc,anchor,side='right')-1,0,len(path)-2))
+        native_delta=path[segment+1]-path[segment]
+        native_length=float(np.linalg.norm(native_delta));tangent=native_delta/native_length
+        direction_error=float(np.linalg.norm(direction-tangent))
+        numeric_bound=16.*(direction_roundoff+float(np.spacing(max(1.,float(np.max(np.abs(path[segment:segment+2]))))))/native_length+np.finfo(float).eps)
+        evidence.update(native_terminal_course_error=direction_error,native_course_roundoff_bound=numeric_bound)
+        if numeric_bound>=1. or float(direction@tangent)<=0. or direction_error>numeric_bound:
+            evidence['native_fallback_reason']='terminal_world_course_differs_from_native_forward_tangent'
+            return result
+        stations=anchor+tau*speed
+        uncertainty=.5*float(acceleration_bound)*tau**2
+        low=float(np.min((stations-uncertainty)[beyond]));high=float(np.max((stations+uncertainty)[beyond]))
+        evidence.update(native_anchor_station_m=anchor,native_chain_length_m=float(arc[-1]),
+            native_required_lower_station_m=low,native_required_upper_station_m=high)
+        if low<0. or high>float(arc[-1]):
+            evidence['native_fallback_reason']='finite_native_chain_cannot_cover_terminal_mean_and_uncertainty'
+            return result
+        foot=sample_polyline(path,anchor)
+        inspected=np.unique(np.r_[low,arc[(arc>low)&(arc<high)],anchor,high])
+        translated=rows[-1,:2]+(sample_polyline(path,inspected)-foot)
+        shape=LineString(translated) if len(translated)>1 else Point(translated[0])
+        if not covers_at_coordinate_precision(area,shape):
+            evidence['native_fallback_reason']='offset_preserving_native_continuation_leaves_verified_faces'
+            return result
+        result.update(native_path=path,native_stations=stations,anchor_position=rows[-1,:2].copy(),
+            anchor_foot=foot,native_anchor_heading=float(math.atan2(tangent[1],tangent[0])),
+            anchor_heading=float(rows[-1,2]))
+        positions[beyond],headings[beyond]=self._anchored_native_samples(result,stations[beyond])
+        evidence.update(mode='terminal_prediction_anchored_native_chain',native_coverage_verified=True)
+        return result
+
+    def _native_actor_path(self,scene,actor,proposal,*,with_lane_ids=False):
         """Conservative possible native continuation, never the hidden agent route."""
         if actor.kind not in ('vehicle','bicycle') or np.linalg.norm(actor.velocity)<.3:
             return None
@@ -1350,7 +1466,7 @@ class BorrowingManager:
             previous=len(reaches)
             reaches.update(lane.id for lane in scene.lanes if any(key in reaches for key in lane.successors))
             if len(reaches)==previous:break
-        path=clean_polyline(current.center).copy();seen={current.id}
+        path=clean_polyline(current.center).copy();seen={current.id};chain=[current.id]
         distance=float(np.linalg.norm(actor.velocity))*float(self.p['maximum_duration_s'])+120.
         for _ in range(20):
             s=project_polyline(actor.position,path)[0]
@@ -1364,8 +1480,9 @@ class BorrowingManager:
                 return (lane.id not in reaches,
                     abs(float(wrap_angle(math.atan2(tangent[1],tangent[0])-math.atan2(end[1],end[0])))),lane.id)
             current=min(options,key=priority);seen.add(current.id)
+            chain.append(current.id)
             path=clean_polyline(np.vstack((path,current.center)))
-        return path
+        return (path,tuple(chain)) if with_lane_ids else path
 
     def _early_return(self,scene,predictions,proposal):
         """Try a native-contained escape before falling back to braking."""
