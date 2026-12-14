@@ -322,9 +322,12 @@ def _reflection_diagnostics(value,allowed_actor_ids=None,forbidden_actor_ids=Non
     forbidden=set(forbidden_actor_ids or ())
     ids_keys={'actor_ids','evaluated_actor_ids','entity_collision_target_ids','blocking_actor_ids',
               'lead_ids','released_stationary_ids_per_step'}
+    actor_key_prefixes=('actor_clearance:','interplan_execution_actor:','actor:')
     if isinstance(value,dict):
         if (allowed_actor_ids is not None and value.get('actor_id') is not None
                 and value['actor_id'] not in allowed_actor_ids):
+            return None
+        if isinstance(value.get('id'),str) and value['id'] in forbidden:
             return None
         if (allowed_actor_ids is not None and 'id' in value and
                 ('eligible_steps' in value or 'current_front' in value) and value['id'] not in allowed_actor_ids):
@@ -332,8 +335,9 @@ def _reflection_diagnostics(value,allowed_actor_ids=None,forbidden_actor_ids=Non
         result={}
         for key,item in value.items():
             if (key in excluded or key in forbidden or
-                    (allowed_actor_ids is not None and key.startswith('actor_clearance:')
-                     and key.split(':',1)[1] not in allowed_actor_ids)):
+                    (allowed_actor_ids is not None and any(
+                        key.startswith(prefix) and key[len(prefix):] not in allowed_actor_ids
+                        for prefix in actor_key_prefixes))):
                 continue
             if allowed_actor_ids is not None and key in ids_keys:
                 def permitted_ids(data):
@@ -363,6 +367,76 @@ def _reflection_diagnostics(value,allowed_actor_ids=None,forbidden_actor_ids=Non
     return value
 
 
+def _reflection_summary(value):
+    """Current final physical evidence, without repeated numerical trace.
+
+    Call only after _reflection_diagnostics has applied the current actor view.
+    The full candidate trajectories, controls and optimizer history remain in
+    the original plan archive; this summary never changes a planning result.
+    """
+    plan=value.get('plan') or {}
+    source=plan.get('diagnostics') or {}
+    keep=('execution_mode','candidate_source','accepted_initialization_source',
+          'safety_feasible','emergency','maneuver_completion_feasible',
+          'optimizer_termination','solver_status','deadline_missed','deadline_budget_seconds',
+          'constraint_policy','postsolve_safety_policy','postsolve_rejection_enabled',
+          'diagnostic_only_safety_failure','emergency_request_reason','emergency_generation',
+          'hard_constraint_groups','dense_validation','braking_release_conflicts',
+          'braking_risk_metrics','road_execution_tracking','following','following_channel',
+          'hard_following_channel','constraint_minima','initial_safety_checks')
+    diagnostic={key:source[key] for key in keep if key in source}
+
+    def scalars(item):
+        return {key:entry for key,entry in item.items()
+                if entry is None or isinstance(entry,(str,bool,int,float))}
+
+    if isinstance(source.get('execution_road_domain'),dict):
+        diagnostic['execution_road_domain']=scalars(source['execution_road_domain'])
+    if isinstance(source.get('last_optimizer_constraints'),dict):
+        diagnostic['last_optimizer_constraints']={key:source['last_optimizer_constraints'][key]
+            for key in ('minimum_by_group','constraint_minima','cost')
+            if key in source['last_optimizer_constraints']}
+    if isinstance(source.get('initial_constraints'),list):
+        initial=[]
+        for item in source['initial_constraints']:
+            row={key:item[key] for key in ('source','minimum') if key in item}
+            row['violated_minimum_by_group']={key:entry for key,entry in
+                (item.get('minimum_by_group') or {}).items()
+                if isinstance(entry,(int,float)) and entry<0}
+            initial.append(row)
+        diagnostic['initial_constraints']=initial
+    if isinstance(source.get('emergency_candidates'),list):
+        diagnostic['emergency_candidates']=[
+            {key:item[key] for key in ('source','safety_feasible','risk_order','dense_validation',
+             'braking_risk_metrics','braking_release_conflicts') if key in item}
+            for item in source['emergency_candidates']]
+    if isinstance(source.get('rejected_borrowing_candidate'),dict):
+        rejected=source['rejected_borrowing_candidate']
+        row={key:rejected[key] for key in
+             ('execution_admitted','constraint_minima_semantics','constraint_minima','gap')
+             if key in rejected}
+        outer=rejected.get('outer_attempt') or {}
+        final=outer.get('final_nominal')
+        if isinstance(final,dict):
+            row['final_optimized_candidate']={key:final[key] for key in
+                ('source','candidate_source','initialization_source','valid','safety_feasible',
+                 'maneuver_feasible','is_brake','objective') if key in final}
+            if final.get('constraint_minima')==rejected.get('constraint_minima'):
+                row['final_optimized_candidate']['constraint_minima_source']='rejected_borrowing_candidate.constraint_minima'
+            elif 'constraint_minima' in final:
+                row['final_optimized_candidate']['constraint_minima']=final['constraint_minima']
+        solver=outer.get('solver') or {}
+        row['optimizer']={key:solver[key] for key in
+            ('optimizer_termination','solver_status','deadline_missed','deadline_budget_seconds')
+            if key in solver}
+        if isinstance(solver.get('last_qp_residuals'),dict):
+            row['optimizer']['last_qp_residuals']=scalars(solver['last_qp_residuals'])
+        diagnostic['rejected_borrowing_candidate']=row
+    selected={key:plan[key] for key in ('valid','reason') if key in plan}
+    selected['diagnostics']=diagnostic
+    return dict(errors=value.get('errors'),plan=selected,quality=value.get('quality'))
+
+
 def build_prompt(scene,reps,retrieval=None,reflection=None):
     prompt='当前帧\n'+scene_text(scene,reps)
     if retrieval is not None and retrieval.records:
@@ -387,7 +461,7 @@ def build_prompt(scene,reps,retrieval=None,reflection=None):
         model_scene,_=perception_scene(scene)
         allowed={actor.id for actor in model_scene.actors}
         forbidden=set(reflection.predictions.actors)-allowed
-        prompt+='\n原帧诊断\n'+json.dumps(_reflection_diagnostics(
-            {'errors':reflection.errors,'plan':reflection.plan,'quality':reflection.quality},allowed,forbidden),
+        prompt+='\n原帧诊断\n'+json.dumps(_reflection_summary(_reflection_diagnostics(
+            {'errors':reflection.errors,'plan':reflection.plan,'quality':reflection.quality},allowed,forbidden)),
             ensure_ascii=False,allow_nan=False)
     return prompt
