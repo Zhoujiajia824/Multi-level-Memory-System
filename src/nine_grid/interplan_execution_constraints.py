@@ -138,9 +138,37 @@ def verified_native_source_following_chart(scene,reference,origin,angle,context=
     if (context.get('frame_id')!=scene.frame_id or context.get('time')!=scene.time
             or context.get('source_lane_id')!=scene.ego.lane_id):
         return None,dict(evidence,reason='source_lane_follow_context_not_current')
+    proposal=scene.diagnostics.get('interplan_borrowing_proposal')
+    proposal_active=isinstance(proposal,dict) and (proposal.get('available') or proposal.get('active'))
+    observed=scene.diagnostics.get('interplan_borrowing_observed_state')
+    native=(observed.get('state') if isinstance(observed,dict)
+        and observed.get('frame_id')==scene.frame_id
+        and isinstance(observed.get('time'),(int,float)) and not isinstance(observed.get('time'),bool)
+        and observed['time']==scene.time else None)
+    def valid_time(value):
+        return isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value)
     for key in ('interplan_borrowing','interplan_borrowing_proposal'):
         borrowing=scene.diagnostics.get(key)
         if isinstance(borrowing,dict) and (borrowing.get('registration') or borrowing.get('available') or borrowing.get('active')):
+            registration=borrowing.get('registration')
+            # The SDK retains the completed registration for audit. It is not
+            # an active following chart; only its current physical completion
+            # observation can release this marker, never future model intent.
+            if (key=='interplan_borrowing' and not proposal_active
+                    and borrowing.get('phase')=='completed' and borrowing.get('active') is False
+                    and not borrowing.get('available')
+                    and borrowing.get('observed_return_complete') is True
+                    and isinstance(native,dict) and native.get('phase')=='completed'
+                    and native.get('active') is False and native.get('observed_return_complete') is True
+                    and isinstance(registration,dict)
+                    and registration.get('schema')=='interplan-temporary-borrowing-1'
+                    and isinstance(registration.get('maneuver_id'),str) and registration['maneuver_id']
+                    and native.get('registration')==registration
+                    and valid_time(borrowing.get('completion_time')) and valid_time(native.get('completion_time'))
+                    and borrowing['completion_time']==native['completion_time']
+                    and valid_time(registration.get('source_time'))
+                    and registration['source_time']<=borrowing['completion_time']<=scene.time):
+                continue
             return None,dict(evidence,reason='reviewed_borrowing_chart_kept')
     ids=scene.route_lane_ids;lanes={lane.id:lane for lane in scene.lanes}
     if (not isinstance(ids,list) or not ids or len(set(ids))!=len(ids)
