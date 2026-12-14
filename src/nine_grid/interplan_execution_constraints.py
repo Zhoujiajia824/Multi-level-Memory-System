@@ -350,7 +350,8 @@ class ExecutionResponseConstraints:
     def __init__(self,*,scene,config,origin,angle,step_s,substeps,road,boundary,
                  potential_geometry,reference,global_reference,guide_world,
                  following_candidates,predictions,physical_lines,body_vertices,
-                 clearance,follow_gap,stop_local,max_speed,borrowing=None,following_context=None):
+                 clearance,follow_gap,stop_local,max_speed,borrowing=None,following_context=None,
+                 departure_center_local=None):
         self.scene=scene;self.config=config;self.origin=origin;self.angle=angle
         self.dt=step_s;self.substeps=substeps;self.road=road;self.boundary=boundary
         self.potential=potential_geometry;self.reference=reference;self.navigation=global_reference
@@ -359,6 +360,19 @@ class ExecutionResponseConstraints:
         self.follow_gap=follow_gap;self.stop_local=stop_local;self.max_speed=max_speed
         self.borrowing=borrowing
         self.mpc=config.get('mpc',{});self.sample_cache={};self.follow_cache={}
+        self.departure_center_local=departure_center_local
+        if departure_center_local is not None:
+            if (isinstance(departure_center_local,(bool,np.bool_))
+                    or not isinstance(departure_center_local,(int,float,np.integer,np.floating))
+                    or not math.isfinite(float(departure_center_local))):
+                raise ValueError('Source departure centre budget must be a finite local station')
+            chart=np.asarray(global_reference,float)
+            if (chart.ndim!=2 or chart.shape[1]!=2 or len(chart)<2 or not np.isfinite(chart).all()
+                    or polyline_lengths(chart)[-1]<=0.
+                    or not 0.<=float(departure_center_local)<=float(polyline_lengths(chart)[-1])):
+                raise ValueError('Source departure centre budget lacks a verified finite navigation chart')
+            self.departure_center_local=float(departure_center_local)
+            self.departure_center_chart_supported=bool(LineString(chart).is_simple)
         required=config.get('interplan',{}).get('require_execution_model',False)
         if type(required) is not bool:raise ValueError('require_execution_model must be boolean')
         model=scene.diagnostics.get('interplan_execution_model')
@@ -546,11 +560,30 @@ class ExecutionResponseConstraints:
         gap=leads['lead_rear']-front-self.follow_gap
         return np.where(np.isfinite(gap),gap,1e6),leads
 
+    def _departure_center_margins(self,states,body_extra=0.):
+        from .geometry import sample_polyline
+        station,_,heading=project_polyline(states[:,:2],self.navigation)
+        tangent=np.c_[np.cos(heading),np.sin(heading)]
+        residual=np.einsum('ni,ni->n',states[:,:2]-sample_polyline(self.navigation,station),tangent)
+        end=float(polyline_lengths(self.navigation)[-1])
+        coverage=np.minimum(station+np.minimum(residual,0.),end-station-np.maximum(residual,0.))-body_extra
+        raw=self.departure_center_local-station-body_extra
+        return raw,coverage
+
     def _geometry(self,states,times,*,follow_terminal_only=False,body_extra=0.,static_only=False,diagnostic=None):
         length=float(self.vehicle['length_m'])+2*body_extra;width=float(self.vehicle['width_m'])+2*body_extra
         polygons=shapely.polygons(self.vertices(states,length,width));samples=self._samples(times)
         groups=dict(road=signed_body_road_clearance(polygons,self.road,self.boundary),
             domain=self.potential.domain_clearance(states[:,:2])[0]-body_extra)
+        if self.departure_center_local is not None:
+            raw,coverage=self._departure_center_margins(states,body_extra)
+            tolerance=float(self.mpc.get('body_constraint_tolerance_m',.001))
+            groups['departure_center']=raw-tolerance
+            groups['departure_center_reference_coverage']=coverage-tolerance
+            if diagnostic is not None:
+                diagnostic['source_departure_center']=dict(raw_minimum_m=float(np.min(raw)),
+                    reference_coverage_minimum_m=float(np.min(coverage)),tolerance_compensation_m=tolerance,
+                    analytic_remaining_displacement_bound_m=float(body_extra),temporary_permission=False)
         for identity,sample in samples.items():
             actor=self.predictions.actors[identity]
             stationary=self._known_stationary(actor)
@@ -671,8 +704,15 @@ class ExecutionResponseConstraints:
         minima['stop_tail_certification']=0. if reserve['supported'] else -1.
         if reserve['supported']:
             last=np.repeat(states[-1:],2,axis=0);extra=float(reserve['body_point_displacement_bound_m'])
-            remaining=self._geometry(last,np.repeat(times[-1:],2),body_extra=extra,static_only=True)
+            remaining_diagnostic={} if self.departure_center_local is not None else None
+            remaining=self._geometry(last,np.repeat(times[-1:],2),body_extra=extra,static_only=True,
+                diagnostic=remaining_diagnostic)
             for key,value in remaining.items():minima[key]=min(minima.get(key,1e6),float(np.min(value)))
+            if remaining_diagnostic is not None:
+                for key in ('raw_minimum_m','reference_coverage_minimum_m'):
+                    diagnostic['source_departure_center'][key]=min(diagnostic['source_departure_center'][key],
+                        remaining_diagnostic['source_departure_center'][key])
+                diagnostic['source_departure_center']['analytic_remaining_displacement_bound_m']=extra
             bound=float(reserve['acceleration_abs_bound_mps2'])
             minima['acceleration_min']=min(minima['acceleration_min'],-float(self.mpc.get('acceleration_min_mps2',-6.))-bound)
             minima['acceleration_max']=min(minima['acceleration_max'],float(self.mpc.get('acceleration_max_mps2',3.))-bound)
@@ -682,6 +722,8 @@ class ExecutionResponseConstraints:
 
     def evaluate(self,nominal_local,*,is_brake=False):
         if not self.enabled:return None
+        if self.departure_center_local is not None and not self.departure_center_chart_supported:
+            return _UnavailableExecutionCandidate(self,'source_departure_navigation_chart_not_unambiguous',len(nominal_local))
         world=np.asarray(nominal_local).copy();world[:,:2]=ego_to_world(world[:,:2],self.origin,self.angle);world[:,2]+=self.angle
         self.nominal_horizon=float((len(world)-1)*self.dt)
         from .interplan_execution import ExecutionCandidateError
@@ -689,7 +731,8 @@ class ExecutionResponseConstraints:
         except ExecutionCandidateError as error:
             return _UnavailableExecutionCandidate(self,type(error).__name__+':'+str(error),len(world))
         states,times=self._dense(forecast)
-        geometry=self._geometry(states[1:],times[1:],follow_terminal_only=True)
+        departure_diagnostic={} if self.departure_center_local is not None else None
+        geometry=self._geometry(states[1:],times[1:],follow_terminal_only=True,diagnostic=departure_diagnostic)
         return_brackets={}
         if not is_brake:
             returning,return_brackets=self._return_deadline_geometry(states[1:],times[1:],details=True)
@@ -699,7 +742,7 @@ class ExecutionResponseConstraints:
             if self.borrowing is not None and not is_brake else {})
         minima={key:float(np.min(value)) for key,value in {**geometry,**actuators,**timing}.items()}
         terminal_follow=minima.get('following_stop',1e6)<1e5
-        need_tail=self.stop_local is not None or terminal_follow
+        need_tail=self.stop_local is not None or terminal_follow or self.departure_center_local is not None
         tail=None
         if need_tail:
             candidates=[]
@@ -713,7 +756,20 @@ class ExecutionResponseConstraints:
             tail=min(candidates,key=lambda value:(min(value['minima'].values())< -float(self.mpc.get('body_constraint_tolerance_m',.001)),
                 max(0.,-min(value['minima'].values())),value['policy']))
             for key,value in tail['minima'].items():minima[key]=min(minima.get(key,1e6),value)
-        return _ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing,return_brackets)
+        candidate=_ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing,return_brackets)
+        if departure_diagnostic is not None:
+            evidence=deepcopy(departure_diagnostic['source_departure_center'])
+            evidence['prefix_raw_minimum_m']=evidence['raw_minimum_m']
+            if tail is not None and 'source_departure_center' in tail['future_collision_evidence']:
+                tail_evidence=tail['future_collision_evidence']['source_departure_center']
+                evidence['stop_tail_raw_minimum_m']=tail_evidence['raw_minimum_m']
+                for key in ('raw_minimum_m','reference_coverage_minimum_m'):
+                    evidence[key]=min(evidence[key],tail_evidence[key])
+                evidence['analytic_remaining_displacement_bound_m']=tail_evidence['analytic_remaining_displacement_bound_m']
+            candidate.departure_center_evidence=evidence
+            candidate.feasible=bool(candidate.feasible and evidence['raw_minimum_m']>=0.
+                and evidence['reference_coverage_minimum_m']>=0.)
+        return candidate
 
 
 class _ExecutionCandidate:
@@ -738,7 +794,7 @@ class _ExecutionCandidate:
 
     def diagnostics(self):
         tail=self.tail
-        return dict(self.engine.status,status='feasible' if self.feasible else 'candidate_infeasible',
+        result=dict(self.engine.status,status='feasible' if self.feasible else 'candidate_infeasible',
             official_execution_validated=self.feasible,
             reference_is_original_nominal=True,prefix_horizon_s=float(self.times[-1]),
             prefix_states_world=np.asarray(self.forecast['states_world']).tolist(),
@@ -771,6 +827,9 @@ class _ExecutionCandidate:
             physical_sample_s=self.engine.dt/self.engine.substeps,
             interpolation='official_interval_rear_pose_interpolation;centre_from_rear_pose',
             actual_future_claim=False,official_controller_modified=False)
+        if hasattr(self,'departure_center_evidence'):
+            result['source_departure_center']=self.departure_center_evidence
+        return result
 
     def validation(self):
         contacts={};engine=self.engine

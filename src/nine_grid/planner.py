@@ -472,6 +472,21 @@ class Planner:
         # 完整输入必须先验明；局部MPC视图不污染模型、检索、反思和独立审计。
         scene,predictions,object_selection=planning_view(scene,predictions,self.config,answer)
         approach=scene.diagnostics.get('interplan_borrowing_approach')
+        departure_hold=(approach.get('departure_hold') if isinstance(approach,dict)
+            and approach.get('frame_id')==scene.frame_id and approach.get('time')==scene.time else None)
+        native_hold=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        native_hold=(native_hold.get('state',{}) if native_hold.get('frame_id')==scene.frame_id
+            and native_hold.get('time')==scene.time else {})
+        holding_applies=(self.borrowing is not None and self.borrowing.enabled
+            and isinstance(departure_hold,dict) and departure_hold.get('schema')=='interplan-source-departure-hold-1'
+            and departure_hold.get('frame_id')==scene.frame_id and departure_hold.get('time')==scene.time
+            and native_hold.get('active') is not True
+            and (_brake_only or borrowing_selection is None or not borrowing_selection.diagnostics.get('gap_accepted')))
+        if holding_applies and departure_hold.get('past_holding_gate') and not _brake_only:
+            result=self.emergency_brake(scene,predictions,'已失去完整出道等待空间，按当前实际状态最小风险制动',answer)
+            result.diagnostics['source_departure_holding']=dict(departure_hold,virtual_line_applied=False,
+                forward_recovery_available=False)
+            return result
         approach_road=None;approach_lane_ids=set()
         if (self.config.get('platform')=='interplan' and isinstance(approach,dict)
                 and approach.get('schema')=='interplan-source-approach-1'
@@ -513,6 +528,9 @@ class Planner:
         start_arc=max(0.,ego_s-20);end_arc=min(full_arc[-1],ego_s+max(120,speed*4))
         global_reference=clean_polyline(world_to_ego(sample_polyline(scene.route,np.linspace(start_arc,end_arc,max(2,int((end_arc-start_arc)/.5)+1))),origin,angle))
         global_arc=polyline_lengths(global_reference)
+        if holding_applies and (not LineString(global_reference).is_simple or LineString(global_reference).is_ring):
+            holding_applies=False
+            scene.diagnostics['interplan_borrowing_approach']['departure_hold_qualification_rejection']='ambiguous_local_navigation_chart'
         reference_state_before=self.export_reference_state()
         goal_revision_before=self.goals.revision
         active_goal=self.goals.update(scene,answer)
@@ -661,6 +679,11 @@ class Planner:
         for k in range(len(speed_profile)-2,-1,-1):
             speed_profile[k]=min(speed_profile[k],np.sqrt(speed_profile[k+1]**2+2*braking*(reference_arc[k+1]-reference_arc[k])))
         stop_s,wait_reason=self._rules(scene,predictions)
+        if holding_applies and not departure_hold.get('past_holding_gate'):
+            point=np.asarray(departure_hold['holding_front_world'],float)
+            proposed=float(project_polyline(point,scene.route,previous_s=ego_s,heading=angle)[0])
+            if stop_s is None or proposed<stop_s:
+                stop_s=proposed;wait_reason='等待当前可执行清障，保留已核验的出道几何空间'
         if borrowing_contract is not None and borrowing_contract.get('stop_world') is not None:
             stop_point=np.asarray(borrowing_contract['stop_world'],float)
             if stop_point.shape!=(2,) or not np.isfinite(stop_point).all():
@@ -670,6 +693,10 @@ class Planner:
                 stop_s=proposed;wait_reason=borrowing_contract.get('rejection') or '等待可完成清障并归回的交通间隙'
         # 规则的弧长始终属于全局导航；不能把换道路径的弧长当成停车线坐标。
         stop_local=None if stop_s is None else stop_s-start_arc
+        departure_center_local=None
+        if holding_applies and not departure_hold.get('past_holding_gate'):
+            centre_point=world_to_ego(np.asarray(departure_hold['holding_center_reference_world'],float),origin,angle)
+            departure_center_local=float(project_polyline(centre_point,global_reference)[0])
         previous_control=np.asarray(scene.diagnostics.get('previous_control',[0.,0.]),float)
         horizon=n*dt;risk_cfg=self.config.get('risk',{})
         reach=speed*horizon+.5*max(0.,float(p.get('acceleration_max_mps2',3.)))*horizon**2+np.hypot(scene.ego.length,scene.ego.width)/2+.01
@@ -1145,10 +1172,13 @@ class Planner:
         initial_safety['noncrossable_line']=all(initial_body.distance(item['geometry'])>=clearance-tolerance for item in physical_lines.values())
         if stop_local is not None:
             initial_safety['yield_stop_line']=bool(np.max(project_polyline(np.asarray(initial_body.exterior.coords)[:4],global_reference)[0])<=stop_local+tolerance)
+        if departure_center_local is not None:
+            initial_safety['departure_entry_budget']=bool(project_polyline(initial[:2],global_reference)[0]<=departure_center_local)
         labels=['road_clearance','nonnegative_speed','speed_limit','jerk','steering_rate','lateral_acceleration']
         labels.extend('actor_clearance:'+actor.id for actor,_,_ in targets)
         if physical_lines:labels.append('noncrossable_line_clearance')
         if stop_local is not None:labels.append('yield_stop_line')
+        if departure_center_local is not None:labels.append('departure_entry_budget')
         evaluations={'values':0,'linearizations':0,'value_seconds':0.,'linearization_seconds':0.,'geometry_seconds':0.}
         execution_engine=None
         if self.config.get('platform')=='interplan':
@@ -1169,7 +1199,7 @@ class Planner:
                 following_candidates=hard_following_candidates,predictions=predictions,physical_lines=physical_lines,
                 body_vertices=body_vertices,clearance=actor_clearance,follow_gap=follow_gap,
                 stop_local=stop_local,max_speed=max_speed,borrowing=execution_borrowing,
-                following_context=following_context)
+                following_context=following_context,departure_center_local=departure_center_local)
 
         def dense_check(controls,dense):
             """按物理子步重积分；周车仅在原预测样本之间插值，不读取真实未来。"""
@@ -1208,12 +1238,15 @@ class Planner:
             if stop_local is not None:
                 front_s=project_polyline(body_vertices(dense,scene.ego.length,scene.ego.width).reshape(-1,2),global_reference)[0]
                 stop_ok=bool(np.max(front_s)<=stop_local+tolerance)
-            return {'valid':bool(inside.all() and domain_inside.all() and line_ok.all() and actor_ok.all() and stop_ok),
+            departure_ok=(departure_center_local is None or bool(np.max(
+                project_polyline(dense[:,:2],global_reference)[0])<=departure_center_local))
+            return {'valid':bool(inside.all() and domain_inside.all() and line_ok.all() and actor_ok.all() and stop_ok and departure_ok),
                 'substep_s':sub_dt,'samples':len(dense),'actor_clearance_min_m':None if not np.isfinite(minimum) else minimum,
                 'offroad_samples':int((~inside).sum()),'line_violation_samples':int((~line_ok).sum()),
                 'line_clearance_min_m':None if not np.isfinite(line_clearance_minimum) else line_clearance_minimum,
                 'outside_potential_domain_samples':int((~domain_inside).sum()),
                 'stop_line_passed':not stop_ok,'predicted_contacts':contacts,
+                'source_departure_entry_passed':not departure_ok,
                 'limitation':'物理子步离散复核，不是连续时间碰撞证明；周车未来来自预测'}
 
         def terms(controls,is_brake=False):
@@ -1561,6 +1594,16 @@ class Planner:
                 gap=stop_local-front_s
                 penalty('yield_stop_line',gap+tolerance,lambda c:-np.einsum('ni,nij->nj',front_partial,c['sens']))
                 minima.append(float(gap.min()))
+            departure_raw=None
+            if departure_center_local is not None:
+                raw=departure_center_local-navigation_s
+                margin=raw-tolerance
+                departure_raw=float(np.min(raw))
+                hard_row_minima['departure_entry_budget']=float(np.min(margin))
+                rows.append(lambda c:-np.einsum('ni,nij->nj',navigation_tangent,c['sens'][:,:2])*navigation_interior[:,None])
+                lower.append(-margin);upper.append(np.full(n,np.inf))
+                if merit_units is not None:merit_units.append(np.full(n,scales['position_m']))
+                minima.append(float(np.min(margin)))
             # 时域末端仍保留停车空间。车体前缘而非中心到障碍物的距离。
             terminal_margins=[]
             soft_follow_terminal=bool(np.isfinite(current_lead_rear[-1]))
@@ -1687,6 +1730,7 @@ class Planner:
                 evaluations['linearization_seconds']+=time.perf_counter()-linearization_started
                 return value
             result['linearize']=linearize
+            result['departure_center_raw_margin_m']=departure_raw
             if merit_units is not None:
                 units=np.concatenate(merit_units)
                 if units.shape!=result['lower'].shape or not np.all(np.isfinite(units)&(units>0.)):
@@ -2354,6 +2398,10 @@ class Planner:
             'geometry_evaluation_seconds':evaluations['geometry_seconds'],
             'cold_start':cold_start,
             'local_reference':selection.diagnostics,'navigation_goal_arbitration':navigation_goal_arbitration,
+            'source_departure_holding':(dict(departure_hold,virtual_line_applied=bool(holding_applies and not departure_hold.get('past_holding_gate')),
+                raw_center_margin_m=accepted.get('departure_center_raw_margin_m'),
+                numerical_margin_policy='raw_entry_margin_minus_original_body_tolerance;QP_target_zero')
+                if isinstance(departure_hold,dict) else None),
             'interplan_borrowing':(borrowing_contract if borrowing_contract is not None
                 else scene.diagnostics.get('interplan_borrowing')),
             'reference_state_before':reference_state_before,

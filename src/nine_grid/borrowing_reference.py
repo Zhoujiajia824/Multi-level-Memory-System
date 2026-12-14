@@ -145,15 +145,17 @@ class BorrowingManager:
         self._alternative_key=self._alternative_geometry=None
         self._body_geometry_epoch=None
         self._body_geometry_cache={}
+        self.departure_hold=None
 
     def export_state(self):
         return deepcopy(dict(state=self.state, pending=self.pending,
             last_diagnostics=self.last_diagnostics, revision=self._revision,
-            last_selected_path_key=self._last_selected_path_key))
+            last_selected_path_key=self._last_selected_path_key,departure_hold=self.departure_hold))
 
     def import_state(self, state):
         self.state = deepcopy(state.get('state'))
         self.pending = deepcopy(state.get('pending'))
+        self.departure_hold=deepcopy(state.get('departure_hold'))
         self.last_diagnostics = deepcopy(state.get('last_diagnostics', {}))
         self._revision = int(state.get('revision', 0))
         self._prepared_key = self._prepared = None
@@ -170,6 +172,76 @@ class BorrowingManager:
     @property
     def is_active(self):
         return self.state is not None and not self.state.get('completed', False)
+
+    def _departure_hold_summary(self,scene,proposal=None,*,arm=False,suspended=False):
+        if not self.enabled or scene.scenario!='interplan':
+            self.departure_hold=None;return None
+        from .departure_hold import build_departure_hold,current_departure_hold,stopping_budget_witness
+        observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        native=(observed.get('state',{}) if observed.get('frame_id')==scene.frame_id
+            and observed.get('time')==scene.time else {})
+        if native.get('observed_return_complete') is True or (self.state or {}).get('physical_borrow_started'):
+            self.departure_hold=None;return None
+        shared=scene.diagnostics.get('interplan_borrowing_approach',{})
+        if (self.departure_hold is None and isinstance(shared,dict)
+                and shared.get('frame_id')==scene.frame_id and shared.get('time')==scene.time
+                and isinstance(shared.get('departure_hold_binding'),dict)):
+            candidate=shared['departure_hold_binding']
+            if current_departure_hold(self,scene,candidate) is not None:
+                self.departure_hold=deepcopy(candidate)
+        status=current_departure_hold(self,scene,self.departure_hold)
+        if status is None:self.departure_hold=None
+        if self.departure_hold is None and arm and proposal is not None:
+            candidate=build_departure_hold(self,scene,proposal)
+            if candidate is not None:
+                witness=stopping_budget_witness(self,scene,candidate)
+                if witness['available']:
+                    candidate['arming_stop_witness']=witness;self.departure_hold=candidate
+                else:
+                    self.last_diagnostics['departure_hold_unavailable']=witness
+            else:self.last_diagnostics['departure_hold_unavailable']={'available':False,
+                'reason':'complete_staging_geometry_or_unique_source_chart_unavailable'}
+            status=current_departure_hold(self,scene,self.departure_hold)
+        if status is None:
+            # A current SDK-confirmed unused cancellation proves there WAS a
+            # complete admitted geometry. If even the old necessary 4m gate
+            # is now lost, do not invent a new feasible line behind the body.
+            reg=native.get('registration',{})
+            source=self._source(scene)
+            terminal_time=native.get('completion_time');registered_time=reg.get('source_time')
+            terminal_bound=(isinstance(terminal_time,(int,float)) and not isinstance(terminal_time,bool)
+                and isinstance(registered_time,(int,float)) and not isinstance(registered_time,bool)
+                and math.isfinite(terminal_time) and math.isfinite(registered_time)
+                and registered_time<=terminal_time<=scene.time)
+            if (native.get('phase')=='cancelled' and native.get('active') is False
+                    and native.get('cancelled_before_borrow') is True
+                    and native.get('observed_return_complete') is False
+                    and terminal_bound and reg.get('schema')==SCHEMA
+                    and isinstance(reg.get('maneuver_id'),str) and reg['maneuver_id']
+                    and reg.get('source_anchor_lane_id')==scene.ego.lane_id
+                    and source is not None and reg.get('source_lane_ids')==source[2]
+                    and covers_at_coordinate_precision(source[3].intersection(scene.drivable),Polygon(
+                        rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width)))):
+                route=np.asarray(scene.route,float);s=project_polyline(scene.ego.position,route,heading=scene.ego.heading)[0]
+                rows=self._obstacles(scene,route,float(s))
+                group=[row for row in rows if row['actor'].id in reg.get('obstacle_ids',[])]
+                if group and len(group)==len(reg.get('obstacle_ids',[])):
+                    before=min(row['s']-row['along'] for row in group)-scene.ego.length/2-self.p['body_clearance_m']
+                    if before-s<4.:
+                        status=dict(schema='interplan-source-departure-hold-1',frame_id=scene.frame_id,time=float(scene.time),
+                            source_lane_id=scene.ego.lane_id,source_lane_ids=reg['source_lane_ids'],
+                            obstacle_ids=reg['obstacle_ids'],past_holding_gate=True,
+                            reason='cancelled_departure_has_lost_even_necessary_initial_space',
+                            available_outgoing_m=float(before-s),temporary_permission=False)
+        if status is None:return None
+        suspended=bool(suspended or (native.get('active') is True and native.get('committed') is True))
+        return dict(schema='interplan-source-approach-1',frame_id=scene.frame_id,time=float(scene.time),
+            phase='staging_budget' if suspended else 'approach',available=False,active=False,
+            gap_accepted=False,execution_admitted=False,permission='none',
+            source_anchor_lane_id=status['source_lane_id'],source_lane_ids=status['source_lane_ids'],
+            obstacle_ids=status['obstacle_ids'],departure_hold=status,holding_gate_suspended=suspended,
+            departure_hold_binding=deepcopy(self.departure_hold),
+            policy='preserve_verified_departure_geometry_space_on_source_only')
 
     def _traversal_floor(self,proposal,cap):
         """A numerical re-anchor cannot tighten the selected maneuver's floor."""
@@ -550,6 +622,8 @@ class BorrowingManager:
         # Numerical selection may overwrite the mutable candidate diagnostics,
         # but it cannot become evidence of an already selected/executed plan.
         native=deepcopy(observed['state'])
+        holding=self._departure_hold_summary(scene)
+        if holding is not None:scene.diagnostics['interplan_borrowing_approach']=holding
         current_id=(self.state or {}).get('registration',{}).get('maneuver_id')
         native_id=native.get('registration',{}).get('maneuver_id') if isinstance(native,dict) else None
         if current_id is not None and native_id==current_id:
@@ -1893,6 +1967,9 @@ class BorrowingManager:
             return None
         proposal = self.prepare(scene) if proposal is None else deepcopy(proposal)
         if proposal is None:
+            holding=self._departure_hold_summary(scene)
+            if holding is not None:scene.diagnostics['interplan_borrowing_approach']=holding
+            else:scene.diagnostics.pop('interplan_borrowing_approach',None)
             return None
         proposal['speed_cap_mps']=float(proposal.get('nominal_speed_cap_mps',proposal['registration'].get('speed_cap_mps',proposal['speed_cap_mps'])))
         proposal['minimum_traversal_speed_mps']=self._traversal_floor(proposal,proposal['speed_cap_mps'])
@@ -1946,10 +2023,15 @@ class BorrowingManager:
             alternative=self._alternative_admission(scene,predictions,proposal)
             if alternative is not None:
                 proposal=alternative;accepted=True;gap=proposal['gap']
-        if (not accepted and not already
+        distance_approach=(not accepted and not already
                 and gap.get('timing_failure')=='distance_not_reached_within_window'
                 and self._gap_rejection_kinds
-                and all(reason=='distance_not_reached_within_window' for reason in self._gap_rejection_kinds)):
+                and all(reason=='distance_not_reached_within_window' for reason in self._gap_rejection_kinds))
+        holding=(self._departure_hold_summary(scene,proposal,
+                arm=bool(accepted or (not distance_approach and gap.get('timing_failure') is None)),suspended=accepted)
+            if not already else self._departure_hold_summary(scene,suspended=True))
+        if holding is not None:scene.diagnostics['interplan_borrowing_approach']=holding
+        if distance_approach:
             source=self._source(scene)
             body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
             if source is not None and source[3].intersection(scene.drivable).buffer(.001).covers(body):
@@ -1960,6 +2042,7 @@ class BorrowingManager:
                     timing_failure=gap['timing_failure'],timing_review=deepcopy(gap['timing_review']),
                     policy='ordinary_source_progress_rules_following_and_current_collision_constraints',
                     alternative_admission=deepcopy(proposal.get('alternative_admission')))
+                if holding is not None:summary.update(departure_hold=holding['departure_hold'],holding_gate_suspended=False)
                 self._selected_key,self._selected=cache_key,None
                 return ordinary_approach(summary)
         if not accepted and already:
@@ -2047,6 +2130,7 @@ class BorrowingManager:
         if not contract or contract.get('maneuver_id') != (self.pending or {}).get('maneuver_id'):
             return None
         if contract.get('completed'):
+            self.departure_hold=None
             self.state = self.pending = None
             self._prepared_key = self._prepared = None
             self._revision += 1
