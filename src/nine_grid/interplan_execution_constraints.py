@@ -151,15 +151,22 @@ def verified_native_source_following_chart(scene,reference,origin,angle,context=
         borrowing=scene.diagnostics.get(key)
         if isinstance(borrowing,dict) and (borrowing.get('registration') or borrowing.get('available') or borrowing.get('active')):
             registration=borrowing.get('registration')
-            # The SDK retains the completed registration for audit. It is not
-            # an active following chart; only its current physical completion
-            # observation can release this marker, never future model intent.
+            # The SDK retains terminal registrations for audit. A completed
+            # return and an observed cancellation BEFORE physical borrowing
+            # are distinct terminal proofs, never an active following chart.
             if (key=='interplan_borrowing' and not proposal_active
-                    and borrowing.get('phase')=='completed' and borrowing.get('active') is False
+                    and borrowing.get('active') is False
                     and not borrowing.get('available')
-                    and borrowing.get('observed_return_complete') is True
-                    and isinstance(native,dict) and native.get('phase')=='completed'
-                    and native.get('active') is False and native.get('observed_return_complete') is True
+                    and isinstance(native,dict) and native.get('active') is False
+                    and native.get('phase')==borrowing.get('phase')
+                    and ((borrowing.get('phase')=='completed'
+                          and borrowing.get('observed_return_complete') is True
+                          and native.get('observed_return_complete') is True)
+                         or (borrowing.get('phase')=='cancelled'
+                          and borrowing.get('cancelled_before_borrow') is True
+                          and native.get('cancelled_before_borrow') is True
+                          and borrowing.get('observed_return_complete') is False
+                          and native.get('observed_return_complete') is False))
                     and isinstance(registration,dict)
                     and registration.get('schema')=='interplan-temporary-borrowing-1'
                     and isinstance(registration.get('maneuver_id'),str) and registration['maneuver_id']
