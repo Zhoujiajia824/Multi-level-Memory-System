@@ -1035,7 +1035,58 @@ class BorrowingManager:
         return dict(lower_stations=low if identical else np.interp(low,clock_station[left:right+1],arc[left:right+1]),
             upper_stations=high if identical else np.interp(high,clock_station[left:right+1],arc[left:right+1]),
             path=path,arc=arc,clock_geometry=chart,samples=samples,source_only_extension=geometry['source_only_extension'],
+            clock_stations=clock_station,clock_chart_identical=identical,clock_high_station_s=needed_high,
             mapping='identical_path' if identical else 'verified_forward_clock_station_to_current_arc')
+
+    def _source_stop_candidates(self,scene,proposal,band,headings):
+        """Additional holding occupancy on this admitted guide, not a shortcut.
+
+        These are geometrically legal source poses in the already reviewed
+        fast interval. They are not observations, a new return trajectory, or
+        a claim that an arbitrary braking controller can reach every pose.
+        In particular, projecting them onto a source centreline would invent
+        a lateral jump while the actual guide is still passing the blocker.
+        """
+        path,arc=band['path'],band['arc'];end=float(np.max(band['upper_stations']))
+        actual=np.r_[scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)][None,:]
+        source=timing_return_geometry(scene,actual,np.zeros(1),proposal,self.config)
+        bounded=proposal.get('normal_through_allowed') is False
+        if bounded:
+            begin=max(0.,float(source['release_station_s']))
+        else:
+            completion=float(source['completion_station_s']);high=float(band['clock_high_station_s'])
+            if high<completion:return np.empty(0),[]
+            mapping=np.asarray(band['clock_stations'])
+            if band['clock_chart_identical']:
+                begin=completion
+            else:
+                # Holding can lie behind the old slow bound after return.
+                # Validate that ADDITIONAL span too; never independently
+                # project poses onto a parallel/reversing chart or clamp a
+                # missing original completion to the new guide's endpoint.
+                edges=np.flatnonzero((np.minimum(mapping[:-1],mapping[1:])<=high)
+                    &(np.maximum(mapping[:-1],mapping[1:])>=completion))
+                if not len(edges):raise TimingCoverageError('Source-stop guide has no original completion coverage')
+                left,right=int(edges[0]),int(edges[-1])+1
+                if (np.any(np.diff(mapping[left:right+1])<=0.) or completion<mapping[left]
+                        or high>mapping[right]):
+                    raise TimingCoverageError('Source-stop guide lacks a forward one-to-one completion-to-fast mapping')
+                begin=float(np.interp(completion,mapping[left:right+1],arc[left:right+1]))
+        if end<begin:return np.empty(0),[]
+        stations=(np.unique([begin,end]) if end-begin<=.5 else spatial_samples(begin,end,.5,
+            anchors=arc[(arc>begin)&(arc<end)]))
+        points=sample_polyline(path,stations)
+        yaw=np.interp(stations,arc,np.unwrap(headings))
+        rows=np.c_[points,yaw,np.zeros(len(stations))]
+        geometry=timing_return_geometry(scene,rows,np.zeros(len(rows)),proposal,self.config)
+        if bounded:
+            # Bounded return retains its existing current-chart finish-.1
+            # release. No normal .3s observation hold is imposed here.
+            legal=np.asarray(geometry['released'])&(stations>=geometry['release_station_s'])
+        else:
+            legal=np.asarray(geometry['basic'])
+        return stations[legal],[Polygon(rectangle_corners(point,heading,scene.ego.length,scene.ego.width))
+            for point,heading in zip(points[legal],yaw[legal])]
 
     def _gap(self, scene, predictions, proposal):
         if isinstance(proposal.get('registration'),dict):
@@ -1129,48 +1180,22 @@ class BorrowingManager:
             post_deadline=np.zeros(len(extended),dtype=bool)
         body_yaw,_,_=self._body_geometry(scene,path)
         own=[];return_rows=[];return_times=[];source_stop_branch=False
-        source_route=np.asarray(proposal['source_route_points'],float)
-        source_arc=polyline_lengths(source_route)
-        source_yaw=None
+        stop_stations=np.empty(0);stop_bodies=[]
         if isinstance(proposal.get('timing_clock'),dict):
-            source_yaw,_,_=self._body_geometry(scene,source_route)
-            source_finish=float(proposal.get('early_return_end_s',proposal['pass_s']))
-            if bounded:
-                finish_row=np.r_[proposal['gap_review_end_world'],scene.ego.heading,0.][None,:]
-                release=timing_return_geometry(scene,finish_row,np.zeros(1),proposal,self.config)['release_station_s']
-                release_world=sample_polyline(np.asarray(proposal['bounded_return_timing']['path_points']),release)
-                source_finish=float(project_polyline(release_world,source_route)[0])
-            finish_world=sample_polyline(source_route,source_finish)
-            finish_clock=float(project_polyline(finish_world,band['clock_geometry'])[0])
+            try:
+                stop_stations,stop_bodies=self._source_stop_candidates(scene,proposal,band,body_yaw)
+            except TimingCoverageError as exc:
+                return False,dict(reason='source_stop_guide_mapping_unavailable',
+                    timing_failure='source_stop_guide_mapping_unavailable',detail=str(exc))
         for index,(low,high) in enumerate(zip(lower_s,faster_s)):
             stations=np.linspace(min(low,high),max(low,high),max(2,int(abs(high-low)/.5)+2))
             swept_points=sample_polyline(path,stations)
             swept_yaw=np.interp(stations,path_arc,np.unwrap(body_yaw))
             own.append(unary_union([Polygon(rectangle_corners(point,heading,scene.ego.length,scene.ego.width))
                 for point,heading in zip(swept_points,swept_yaw)]))
-            if source_yaw is not None:
-                high_clock=(proposal['bounded_return_timing']['station_anchor_s'] if bounded
-                    else proposal['timing_clock']['station_anchor_s'])+band['samples']['upper_s'][index]
-                if bounded:high_clock=float(faster_s[index])
-                if high_clock>=finish_clock:
-                    high_world=sample_polyline(band['clock_geometry'],high_clock)
-                    high_source=float(project_polyline(high_world,source_route,previous_s=source_finish,window=120.)[0])
-                    if high_source>=source_finish:
-                        source_s=(np.unique([source_finish,high_source]) if high_source-source_finish<=.5
-                            else spatial_samples(source_finish,high_source,.5))
-                        source_points=sample_polyline(source_route,source_s)
-                        source_heading=np.interp(source_s,source_arc,np.unwrap(source_yaw))
-                        rows=np.c_[source_points,source_heading,np.zeros(len(source_s))]
-                        source_geometry=timing_return_geometry(scene,rows,np.zeros(len(rows)),proposal,self.config)
-                        legal=source_geometry['basic']
-                        if np.any(legal):
-                            # This source-only branch conservatively includes
-                            # legitimate braking/holding AFTER return. Zero is
-                            # a geometry placeholder, not an instantaneous
-                            # stop command or a new through-speed allowance.
-                            bodies=[Polygon(rectangle_corners(p,h,scene.ego.length,scene.ego.width))
-                                for p,h in zip(source_points[legal],source_heading[legal])]
-                            own[index]=unary_union([own[index],*bodies]);source_stop_branch=True
+            covered=[body for station,body in zip(stop_stations,stop_bodies) if station<=float(high)]
+            if covered:
+                own[index]=unary_union([own[index],*covered]);source_stop_branch=True
             if post_deadline[index]:
                 return_rows.append(np.c_[swept_points,swept_yaw,np.full(len(stations),band['samples']['lower_v'][index])])
                 return_times.extend([float(extended[index])]*len(stations))
@@ -1265,7 +1290,7 @@ class BorrowingManager:
             acceleration_bound_mps2=float(self.p['oncoming_acceleration_bound_mps2']),
             ego_schedule='full_path_footprint_union_between_causal_slow_floor_and_fast_cap',
             verified_source_stop_branch=source_stop_branch,
-            source_stop_occupancy_policy='conservative_source_body_pose_superset_after_native_return_geometry;not_a_control_reachability_certificate',
+            source_stop_occupancy_policy='current_admitted_guide_source_body_poses_after_original_completion_and_within_fast_interval;not_a_control_reachability_certificate',
             clearance_roundoff_qualifications=clearance_roundoff,
             minimum_traversal_speed_mps=float(proposal.get('minimum_traversal_speed_mps',.8*proposal['speed_cap_mps'])),
             observed_actor_radius_m=scene.diagnostics.get('observed_actor_radius_m'),

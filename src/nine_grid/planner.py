@@ -1821,6 +1821,28 @@ class Planner:
             if candidate['valid'] and preference(candidate)<preference(nominal):
                 nominal,nominal_source=candidate,'registered_borrowing_timing_upper_seed'
                 controls=nominal['controls'];registered_borrowing_initialization['selected']=True
+            if not nominal['safety_feasible']:
+                # The fixed official preview can undershoot the slow ramp or
+                # slightly overshoot a cap-following seed. Compare a finite
+                # set inside the SAME current reachable acceleration envelope;
+                # none of these numerical guesses changes the frozen clock,
+                # registered map area, objective, or execution constraints.
+                extra=[]
+                for fraction,label in ((0.,'lower'),(.5,'midpoint'),(.75,'three_quarter')):
+                    profile=((1.-fraction)*np.asarray(borrowing_seed_timing['lower_a'],float)
+                        +fraction*np.asarray(borrowing_seed_timing['upper_a'],float))
+                    candidate=terms(project(seed(acceleration_profile=profile)))
+                    source='registered_borrowing_timing_'+label+'_seed'
+                    record_initial(candidate,source)
+                    extra.append(dict(source=source,upper_fraction=fraction,valid=bool(candidate['valid']),
+                        safety_feasible=bool(candidate['safety_feasible']),maneuver_feasible=bool(candidate['maneuver_feasible']),
+                        minimum_by_group=candidate['minima'],cost=candidate['objective']))
+                    if candidate['valid'] and preference(candidate)<preference(nominal):
+                        nominal,nominal_source=candidate,source
+                        controls=nominal['controls'];registered_borrowing_initialization['selected']=True
+                registered_borrowing_initialization.update(additional_candidates=extra,
+                    selected_initialization_source=nominal_source,
+                    additional_policy='finite_lower_midpoint_three_quarter_current_envelope;all_original_terms_and_budget')
         initial_reselection={'evaluated':False,'selected':False}
         if not nominal['valid'] or (not audit_only and not nominal['safety_feasible']):
             initial_reselection.update(evaluated=True,original_violation=nominal['violation'])
