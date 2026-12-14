@@ -20,14 +20,31 @@ from .realtime_solver import circle_gap,rectangle_gap
 from .tracking_reserve import signed_body_road_clearance
 
 
+def native_observed_moving_overlap(scene,actor,world_reference,*,clearance_m=0.,low_speed_mps=.3):
+    """Current observed moving-lead obligation, never a future lane handoff."""
+    from .geometry import sample_polyline
+    route=np.asarray(world_reference,float)
+    source_s,source_d,source_heading=project_polyline(scene.ego.position,route,heading=scene.ego.heading)
+    station,offset,heading=project_polyline(actor.position,route,heading=actor.heading)
+    speed=float(np.linalg.norm(actor.velocity));phi=float(actor.heading-heading)
+    if (actor.kind=='static_obstacle' or speed<=low_speed_mps or station<=source_s
+            or speed*math.cos(phi)<=abs(speed*math.sin(phi))):return False
+    end=float(polyline_lengths(route)[-1]);residual=actor.position-sample_polyline(route,station)
+    if station>=end-1e-7 and float(residual@np.array([math.cos(heading),math.sin(heading)]))>1e-7:return False
+    own_phi=float(scene.ego.heading-source_heading)
+    own_across=.5*(scene.ego.length*abs(math.sin(own_phi))+scene.ego.width*abs(math.cos(own_phi)))
+    across=(actor.radius or actor.width/2) if actor.kind=='pedestrian' else .5*(actor.length*abs(math.sin(phi))+actor.width*abs(math.cos(phi)))
+    return bool(abs(float(offset-source_d))<=across+own_across+float(clearance_m))
+
+
 def native_candidate_following_candidates(states,ego_s,ego_d,reference_tangent,
         ego_length,ego_width,candidates,*,source_s,clearance_m=0.):
     """Admit candidate-body overlap without mutating source/cache evidence.
 
     This only supplements a verified native hard-following table. The source
     front and motion qualifications stay mandatory. Original eligible moving
-    leads remain eligible when a candidate moves away; stationary release is
-    still performed by candidate_following_leads using its source evidence.
+    leads and actual-source moving-body overlaps stay eligible when a future
+    candidate moves away; stationary release is still performed separately.
     Endpoint-uncovered actors cannot acquire a fabricated lead position: they
     enter only the separate conservative coverage obligation.
     """
@@ -50,6 +67,10 @@ def native_candidate_following_candidates(states,ego_s,ego_d,reference_tangent,
             raise ValueError('Native following current_front must be source-bound boolean evidence')
         lateral_overlap=np.abs(np.asarray(candidate['actor_d'])-offset)<=np.asarray(candidate['across'])+own_across+float(clearance_m)
         extra=bool(current_front)&(np.asarray(candidate['actor_s'])>float(source_s))&motion&lateral_overlap
+        observed_moving=candidate.get('observed_moving_overlap',False)
+        if not isinstance(observed_moving,(bool,np.bool_)):
+            raise ValueError('Native observed moving overlap must be source-bound boolean evidence')
+        if observed_moving:extra|=bool(current_front)&(np.asarray(candidate['actor_s'])>float(source_s))&motion
         row=dict(candidate,eligible=eligible|(extra&covered))
         if 'coverage_eligible' in candidate:row['coverage_eligible']=flags('coverage_eligible')|extra
         result.append(row)
@@ -103,21 +124,20 @@ def verified_return_following_chart(scene):
 
 
 def verified_native_source_following_chart(scene,reference,origin,angle,context=None):
-    """A source-bound hard-following ruler for explicit ordinary lane keeping.
+    """A source-bound physical following ruler, independent of future intent.
 
     Only the named public native chain is used. In particular an uncovered
-    public-route tail is not extrapolated, and an actual lane-change reference
-    cannot be replaced by a source-lane ruler. This never changes a soft cost,
-    tracking reference, map domain, target or permission.
+    public-route tail is not extrapolated. A future semantic path or a partly
+    straddling body cannot erase a currently overlapping native lead channel.
+    This changes no soft cost, tracking reference, map domain, target or lane
+    permission; stationary release still uses each candidate's whole body.
     """
     evidence=dict(policy='original_tracking_chart',native_source_verified=False)
-    if scene.scenario!='interplan' or not isinstance(context,dict) or context.get('keeping_source_lane') is not True:
-        return None,dict(evidence,reason='not_explicit_source_lane_keeping')
+    if scene.scenario!='interplan' or not isinstance(context,dict):
+        return None,dict(evidence,reason='current_native_source_context_missing')
     if (context.get('frame_id')!=scene.frame_id or context.get('time')!=scene.time
             or context.get('source_lane_id')!=scene.ego.lane_id):
         return None,dict(evidence,reason='source_lane_follow_context_not_current')
-    if type(context.get('active_goal_present')) is not bool:
-        return None,dict(evidence,reason='source_lane_follow_goal_identity_missing')
     for key in ('interplan_borrowing','interplan_borrowing_proposal'):
         borrowing=scene.diagnostics.get(key)
         if isinstance(borrowing,dict) and (borrowing.get('registration') or borrowing.get('available') or borrowing.get('active')):
@@ -126,9 +146,6 @@ def verified_native_source_following_chart(scene,reference,origin,angle,context=
     if (not isinstance(ids,list) or not ids or len(set(ids))!=len(ids)
             or scene.ego.lane_id not in ids or any(key not in lanes for key in ids)):
         return None,dict(evidence,reason='public_native_source_chain_unavailable')
-    target=(context.get('goal_target_lane_id') if context['active_goal_present'] else scene.ego.lane_id)
-    if not isinstance(target,str) or target not in ids[ids.index(scene.ego.lane_id):]:
-        return None,dict(evidence,reason='goal_not_on_current_native_forward_chain')
     for first,second in zip(ids,ids[1:]):
         if (second not in lanes[first].successors
                 or np.linalg.norm(lanes[first].center[-1]-lanes[second].center[0])>2.):
@@ -146,17 +163,21 @@ def verified_native_source_following_chart(scene,reference,origin,angle,context=
         return None,dict(evidence,reason='native_source_chart_repeats_or_intersects')
     if not covers_at_coordinate_precision(source,native_line):
         return None,dict(evidence,reason='native_source_chart_not_covered')
-    if not covers_at_coordinate_precision(source,LineString(ego_to_world(reference,origin,angle))):
-        return None,dict(evidence,reason='tracking_leaves_native_source_faces')
+    if not covers_at_coordinate_precision(Polygon(lanes[scene.ego.lane_id].polygon),Point(scene.ego.position)):
+        return None,dict(evidence,reason='actual_center_not_in_current_native_source_face')
     body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
-    if not covers_at_coordinate_precision(source,body):
-        return None,dict(evidence,reason='actual_body_not_in_native_source_faces')
+    if not body.intersects(source) or body.intersection(source).area<=0.:
+        return None,dict(evidence,reason='actual_body_not_overlapping_native_source_faces')
     _,_,heading=project_polyline(scene.ego.position,route,heading=scene.ego.heading)
     if math.cos(float(heading-scene.ego.heading))<=0.:
         return None,dict(evidence,reason='actual_heading_not_native_source_direction')
     return route,dict(policy='verified_current_native_source_lane_chart',native_source_verified=True,
         source_frame_id=scene.frame_id,source_time=float(scene.time),source_lane_id=scene.ego.lane_id,
-        source_lane_ids=list(ids),goal_target_lane_id=target,source='named_public_native_centrelines_only',
+        source_lane_ids=list(ids),goal_target_lane_id=context.get('goal_target_lane_id'),source='named_public_native_centrelines_only',
+        current_body_wholly_in_source=covers_at_coordinate_precision(source,body),
+        tracking_source_covered=covers_at_coordinate_precision(source,LineString(ego_to_world(reference,origin,angle))),
+        authority='current_native_association_and_body_overlap;not_future_goal_or_tracking',
+        actual_body_overlap_is_not_lane_change_or_opposing_permission=True,
         tracking_soft_cost_or_permission_changed=False,public_route_tail_not_extrapolated=True)
 
 
@@ -447,7 +468,10 @@ class ExecutionResponseConstraints:
                     eligible=eligible,stationary=stationary,speed=np.maximum(0.,longitudinal),
                     current_front=bool(current_front),motion_eligible=motion_eligible,chart_covered=~forward_uncovered,
                     forward_uncovered=forward_uncovered,coverage_eligible=coverage_eligible,
-                    coverage_rear_lower_bound=np.minimum(station-along,chart_end)))
+                    coverage_rear_lower_bound=np.minimum(station-along,chart_end),
+                    observed_moving_overlap=(native_observed_moving_overlap(self.scene,actor,
+                        ego_to_world(self.reference,self.origin,self.angle),clearance_m=self.clearance,low_speed_mps=low_speed)
+                        if self.following_chart_evidence.get('native_source_verified') is True else False)))
             if len(self.follow_cache)>=8:self.follow_cache.pop(next(iter(self.follow_cache)))
             self.follow_cache[key]=candidates
         if self.following_chart_evidence.get('native_source_verified') is True:

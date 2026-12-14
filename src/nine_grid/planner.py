@@ -12,7 +12,7 @@ from .planning_objects import planning_view, road_rule_observations
 from .local_reference import LocalReferenceManager, LocalReferenceResult
 from .goals import GoalManager, goal_seed_path, first_arrival_residual
 from .lane_potential import LanePotentialGeometry
-from .potential_domain import build_lane_potential_domain
+from .potential_domain import build_lane_potential_domain,build_lane_execution_domain
 from .following_channel import candidate_following_leads
 from .borrowing_timing import maneuver_timing
 from .navigation_connections import confirmed_navigation_connections
@@ -675,8 +675,19 @@ class Planner:
         reach=speed*horizon+.5*max(0.,float(p.get('acceleration_max_mps2',3.)))*horizon**2+np.hypot(scene.ego.length,scene.ego.width)/2+.01
         from .borrowing_contract import borrowing_geometry
         authorized_borrowing=borrowing_geometry(scene)
-        execution_road=(scene.drivable if authorized_borrowing is None
-            else scene.drivable.intersection(authorized_borrowing['corridor']))
+        if authorized_borrowing is not None:
+            execution_road=scene.drivable.intersection(authorized_borrowing['corridor'])
+            execution_domain_evidence=dict(policy='reviewed_temporary_borrowing_corridor',
+                lane_ids=authorized_borrowing['source_lane_ids']+authorized_borrowing['allowed_added_lane_ids'],
+                maneuver_id=authorized_borrowing['registration']['maneuver_id'],
+                temporary_borrowing_permission=True,
+                sdk_installation='only_after_final_selected_safe_and_admitted_plan')
+        elif self.config.get('platform')=='interplan':
+            execution_road,execution_domain_evidence=build_lane_execution_domain(
+                scene,front_m=max(120.,reach),rear_m=20.)
+        else:
+            execution_road=scene.drivable
+            execution_domain_evidence=dict(policy='platform_physical_drivable',temporary_borrowing_permission=False)
         if approach_road is not None:
             execution_road=execution_road.intersection(approach_road)
         if _brake_only:
@@ -686,6 +697,14 @@ class Planner:
                 source_faces=[shapely.Polygon(lane.polygon) for lane in scene.lanes if lane.id in ids]
                 if source_faces:
                     execution_road=execution_road.intersection(shapely.union_all(source_faces))
+        # Physical pavement and permission are distinct facts. An already
+        # straddling source remains available for minimum-risk auditing, but
+        # its actual body never expands the ordinary lane permission.
+        initial_world_body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
+        execution_domain_evidence.update(source_frame_id=scene.frame_id,source_time=float(scene.time),
+            physical_drivable_covers_initial_body=bool(scene.drivable.covers(initial_world_body)),
+            execution_permission_covers_initial_body=bool(execution_road.covers(initial_world_body)),
+            initial_body_expands_permission=False)
         local_world=execution_road.intersection(shapely.box(origin[0]-reach,origin[1]-reach,origin[0]+reach,origin[1]+reach))
         if local_world.is_empty:
             # 已离开局部地图时仍向真实道路计算软距离，不能构造空边界后返回空轨迹。
@@ -864,7 +883,7 @@ class Planner:
         hard_follow_chart_evidence={'policy':'original_tracking_chart','native_source_verified':False}
         if candidate_following:
             from .interplan_execution_constraints import (verified_native_source_following_chart,
-                native_candidate_following_candidates)
+                native_candidate_following_candidates,native_observed_moving_overlap)
             following_context=dict(frame_id=scene.frame_id,time=float(scene.time),source_lane_id=scene.ego.lane_id,
                 keeping_source_lane=bool(borrowing_selection is None and not required_navigation
                     and not selection.diagnostics.get('maneuver_active',False)),
@@ -945,6 +964,8 @@ class Planner:
                     along=along,across=across,eligible=spatial&(stationary|(longitudinal_speed>np.abs(lateral_speed)))&chart_covered,
                     stationary=stationary,speed=np.maximum(0.,longitudinal_speed),
                     motion_eligible=stationary|(longitudinal_speed>np.abs(lateral_speed)),
+                    observed_moving_overlap=native_observed_moving_overlap(scene,actor,hard_follow_world,
+                        clearance_m=actor_clearance,low_speed_mps=stationary_speed),
                     current_front=True,chart_covered=chart_covered))
         def following_speed(ss, indices, candidate_rear=lead_rear, candidate_speed=lead_speed):
             net_gap=candidate_rear[indices]-np.asarray(ss)-scene.ego.length/2
@@ -2226,6 +2247,7 @@ class Planner:
             'braking_reference_source':'public_navigation' if navsim else 'navigation_consistent_current_lane',
             'execution_constraints':accepted.get('execution_constraints'),
             'interplan_actuator_projection':initial_actuator_projection,
+            'execution_road_domain':execution_domain_evidence,
             'interplan_execution_response':(accepted['interplan_execution_candidate'].diagnostics()
                 if accepted.get('interplan_execution_candidate') is not None
                 else None if execution_engine is None else execution_engine.status),

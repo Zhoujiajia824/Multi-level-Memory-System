@@ -1,6 +1,7 @@
 """势场只定义在导航一致的当前车道及可跨越邻道，不把整个路口当作走廊。"""
 from __future__ import annotations
 
+import numpy as np
 import shapely
 
 from .object_scope import lane_role_geometry
@@ -87,6 +88,56 @@ def _clip_lane_domain(parts, drivable):
                       subset_verification=verification,
                       tolerance_basis='2*grid_m*(corridor_perimeter_m+drivable_perimeter_m)+8*grid_m^2')
     return domain, intersection_type, repair
+
+
+def build_lane_execution_domain(scene, front_m=120., rear_m=20.):
+    """Normal full-body road permission from existing native lane roles.
+
+    Native lane faces and the role's independently confirmed directed
+    connections are physical permission. The centreline half-width bands used
+    by the APF are not a substitute for those complete vehicle-body areas.
+    This function grants no temporary opposing-lane permission.
+    """
+    from .geometry import rectangle_corners
+    from .navigation_connections import confirmed_navigation_connections
+    traces,permissions,_=lane_role_geometry(scene,front_m=front_m,rear_m=rear_m)
+    verified=confirmed_navigation_connections(scene)
+    parts=[];selected=set();connections=set();body_envelopes=[]
+    for trace in traces.values():
+        if trace is None or trace.get('shape') is None:
+            continue
+        parts.append(trace['shape']);selected.update(trace['lane_ids'])
+        for link in trace.get('navigation_connections',[]):
+            pair=link['from_lane_id'],link['to_lane_id']
+            if pair in connections:continue
+            connections.add(pair)
+            connection=verified.get(pair)
+            if connection is not None:
+                # Only this independently confirmed public link supplies the
+                # body yaw and vehicle-specific poses. Join each adjacent pair
+                # locally, rather than leaving sampled-footprint sawtooth gaps
+                # or taking a hull across the whole turn. This is an execution
+                # geometry envelope, not a certificate for arbitrary motion;
+                # every candidate body still needs the usual road checks.
+                corners=np.asarray([rectangle_corners(point,heading,scene.ego.length,scene.ego.width)
+                    for point,heading in zip(connection['points'],connection['headings'])])
+                adjacent=np.concatenate((corners[:-1],corners[1:]),axis=1)
+                envelope=shapely.union_all(shapely.convex_hull(shapely.multipoints(adjacent)))
+                parts.append(envelope);body_envelopes.append(pair)
+    if not parts:
+        raise ValueError('普通执行缺少已确认的当前原生车道面，不能以全局可行驶地图授予路权')
+    domain,kind,overlay=_clip_lane_domain(parts,scene.drivable)
+    return domain,dict(version='native-lane-execution-domain-1',
+        policy='ordinary_native_lane_faces_and_confirmed_directed_connections',
+        lane_ids=sorted(selected),chains={side:None if trace is None else list(trace['lane_ids'])
+                                        for side,trace in traces.items()},
+        adjacent_permissions=permissions,
+        navigation_connections=[dict(from_lane_id=a,to_lane_id=b) for a,b in sorted(connections)],
+        verified_connection_body_envelopes=[dict(from_lane_id=a,to_lane_id=b) for a,b in body_envelopes],
+        geometry='union(permitted_role_native_faces;confirmed_connection_band_and_local_adjacent_verified_body_pose_hulls) intersect physical_drivable',
+        intersection_type=kind,numeric_overlay=overlay,temporary_borrowing_permission=False,
+        map_extension_front_m=float(front_m),map_extension_rear_m=float(rear_m),
+        domain_registration_is_vehicle_safety_certificate=False)
 
 
 def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
