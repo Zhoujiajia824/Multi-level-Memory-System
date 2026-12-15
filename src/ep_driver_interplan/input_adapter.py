@@ -918,7 +918,19 @@ class InterplanInputAdapter:
                     and Polygon(first.polygon).covers(Point(before))
                     and Polygon(last.polygon).covers(Point(ego.position))
                     and abs(_wrap(ego.heading-prefix_heading))<=.35)
-                if prefix_case or overlap_case:
+                # The same early polygon handoff can occur close enough to
+                # the successor baseline that the older far-prefix test is
+                # false. Both observations must then remain on the verified
+                # predecessor's local arc, not its still-untravelled tail.
+                near_prefix_case=bool(target_index == self.route_cursor+1
+                    and groups[first.id] == self.public_order[self.route_cursor]
+                    and groups[last.id] == self.public_order[target_index]
+                    and prefix_s <= 1e-7 and prefix_offset < -1e-7
+                    and prefix_residual <= last.width/2+.3
+                    and Polygon(first.polygon).covers(Point(before))
+                    and Polygon(last.polygon).covers(Point(ego.position))
+                    and abs(_wrap(ego.heading-prefix_heading))<=.35)
+                if prefix_case or overlap_case or near_prefix_case:
                     chart = _clean(np.vstack([first.center, last.center]))
                     start, start_residual, _ = project(chart, before)
                     finish, finish_residual, tangent = project(chart, ego.position)
@@ -935,12 +947,17 @@ class InterplanInputAdapter:
                         native_chart_covered=bool(chart_line.is_simple and not chart_line.is_ring
                             and start>first_length and finish>start
                             and covers_at_coordinate_precision(native,substring(chart_line,start,finish)))
+                    elif near_prefix_case:
+                        native_chart_covered=bool(chart_line.is_simple and not chart_line.is_ring
+                            and 0 < start < finish < first_length
+                            and covers_at_coordinate_precision(native,substring(chart_line,start,finish)))
                     accepted = bool(covered and native_chart_covered and 0 < observed_distance <= upper and displacement <= upper
                         and start_residual <= first.width / 2 + .3
                         and finish_residual <= first.width / 2 + .3
                         and abs(_wrap(ego.heading - tangent)) <= .35)
                     review = dict(valid=accepted,
                         policy=("observed_direct_native_overlap_common_chart;unchanged_travel_bound" if overlap_case else
+                            "observed_direct_native_near_prefix_common_chart;unchanged_travel_bound" if near_prefix_case else
                             "observed_direct_native_prefix_common_chart;unchanged_travel_bound"),
                         lane_path=list(path), previous_chart_s_m=start, current_chart_s_m=finish,
                         previous_residual_m=start_residual, current_residual_m=finish_residual,
@@ -956,7 +973,12 @@ class InterplanInputAdapter:
                             previous_baseline_forward_endpoint_offset_m=previous_end_offset,
                             previous_successor_s_m=successor_before_s,native_common_chart_span_covered=native_chart_covered)
                         overlap_bridge=review
-                    else:prefix_bridge=review
+                    else:
+                        if near_prefix_case:
+                            review.update(previous_baseline_s_m=previous_s,
+                                native_common_chart_span_covered=native_chart_covered,
+                                predecessor_baseline_length_m=first_length)
+                        prefix_bridge=review
                     if accepted:
                         distance = observed_distance
             evidence["observed_motion"] = dict(dt_s=dt, native_path_distance_m=distance,
