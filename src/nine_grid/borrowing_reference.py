@@ -121,6 +121,49 @@ def _offset_world(route, ss, dd):
     return base+normal*np.asarray(dd)[:,None]
 
 
+def c2_source_tail_paths(route,path,source_stations,return_s,amplitude):
+    """Two pure reference hypotheses; no permission, traffic or clock state.
+
+    Stations are the original generated samples, never a nearest projection
+    onto a potentially repeated route. The unchanged endpoint and prefix are
+    copied exactly; only the interior of the existing 25m tail is displaced.
+    """
+    path=np.asarray(path);route=np.asarray(route,float)
+    if (not isinstance(source_stations,_GeneratedPathStations)
+            or source_stations.path_key!=(path.shape,path.dtype.str,path.tobytes())):
+        raise ValueError('Source tail needs matching generated path stations')
+    stations=source_stations.stations
+    if (stations.shape!=(len(path),) or not np.isfinite(stations).all()
+            or np.any(np.diff(stations)<=0.)
+            or isinstance(return_s,(bool,np.bool_)) or not isinstance(return_s,(int,float))
+            or not math.isfinite(return_s) or not stations[0]<=return_s<stations[-1]
+            or isinstance(amplitude,(bool,np.bool_)) or not isinstance(amplitude,(int,float))
+            or not math.isfinite(amplitude) or amplitude<=0.):
+        raise ValueError('Source tail requires finite generated coverage and positive amplitude')
+    # A partial bump would change the terminal boundary rather than connect
+    # the existing tail. Missing original source-route coverage is rejected.
+    if stations[-1]<return_s+25.:
+        return
+    # The generated station selects its directed occurrence even when the
+    # source route crosses or repeats a world position. Do not recover a
+    # tangent by a global nearest-point projection of sampled coordinates.
+    route=clean_polyline(route);arc=polyline_lengths(route)
+    if not np.isfinite(route).all() or stations[0]<0. or stations[-1]>arc[-1]:
+        raise ValueError('Source tail stations exceed the original route coverage')
+    segment=np.clip(np.searchsorted(arc,stations,side='right')-1,0,len(route)-2)
+    delta=np.diff(route,axis=0)[segment]
+    heading=np.arctan2(delta[:,1],delta[:,0])
+    normal=np.c_[-np.sin(heading),np.cos(heading)]
+    u=np.clip((stations-return_s)/25.,0.,1.)
+    weight=64.*u**3*(1.-u)**3
+    interior=(stations>return_s)&(stations<return_s+25.)
+    for signed in (float(amplitude),-float(amplitude)):
+        candidate=path.copy()
+        candidate[interior]+=signed*weight[interior,None]*normal[interior]
+        support=_GeneratedPathStations((candidate.shape,candidate.dtype.str,candidate.tobytes()),stations)
+        yield signed,candidate,support
+
+
 class BorrowingManager:
     """Keep one causal out/pass/return intent across ordinary semantic requests."""
 
@@ -180,6 +223,85 @@ class BorrowingManager:
     def is_active(self):
         return self.state is not None and not self.state.get('completed', False)
 
+    def _release_moving_departure_hold(self,scene,value):
+        """Release an obsolete budget only from current forward-motion facts."""
+        if not self.enabled or self.state is not None or not isinstance(value,dict):return False
+        observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        if (not isinstance(observed,dict) or observed.get('frame_id')!=scene.frame_id
+                or isinstance(observed.get('time'),(bool,np.bool_)) or observed.get('time')!=scene.time
+                or not isinstance(observed.get('state'),dict)
+                or any(observed['state'].get(name) is not None and observed['state'].get(name) is not False
+                    for name in ('active','committed','already_committed'))):return False
+        status=registered_contract_status(scene)
+        if not status['source_bound'] or status['normal_execution_forbidden']:return False
+        original=value.get('blockers')
+        if not isinstance(original,list) or not original:return False
+        identities=[row.get('id') for row in original if isinstance(row,dict)]
+        if (len(identities)!=len(original)
+                or any(not isinstance(identity,str) or not identity for identity in identities)
+                or len(set(identities))!=len(identities)):return False
+        actors={actor.id:actor for actor in scene.actors}
+        # Absence, low speed, insufficient stationary history and static
+        # construction objects cannot be interpreted as observed clearance.
+        for identity in identities:
+            actor=actors.get(identity)
+            if (actor is None or actor.visible is not True or actor.kind not in ('vehicle','bicycle')
+                    or np.asarray(actor.velocity).shape!=(2,) or not np.isfinite(actor.velocity).all()
+                    or np.linalg.norm(actor.velocity)<=self.p['blocker_speed_mps']):return False
+        from .departure_hold import qualified_hold_chart
+        chart=qualified_hold_chart(scene,value)
+        model=scene.diagnostics.get('interplan_execution_model',{})
+        profile_hash=model.get('profile_sha256') if isinstance(model,dict) else None
+        if (chart is None or not isinstance(profile_hash,str) or len(profile_hash)!=64
+                or chart.get('qualification_evidence',{}).get('profile_sha256')!=profile_hash):return False
+        source=self._source(scene)
+        if source is None or source[2]!=value.get('source_lane_ids'):return False
+        road=source[3].intersection(scene.drivable);route=clean_polyline(scene.route);arc=polyline_lengths(route)
+        anchor=float(chart['ego_global_s']);window=float(self.p['lookahead_m'])+20.
+        segments=np.diff(route,axis=0);lengths=np.diff(arc)
+        used=np.flatnonzero((arc[:-1]<=anchor+window)&(arc[1:]>=anchor-window))
+        if not len(used):return False
+        evidence=[]
+        for identity in identities:
+            actor=actors[identity];lane=source[0].get(actor.lane_id)
+            if lane is None or actor.lane_id not in source[2]:return False
+            body=Polygon(rectangle_corners(actor.position,actor.heading,actor.length,actor.width))
+            if not covers_at_coordinate_precision(road,body):return False
+            # Use the current original route's bounded occurrence window at
+            # the actor, never the short holding chart's clamped endpoint.
+            delta=segments[used];size=lengths[used]
+            fraction=np.clip(np.einsum('ij,ij->i',actor.position-route[used],delta)/size**2,0.,1.)
+            feet=route[used]+fraction[:,None]*delta
+            distance=np.linalg.norm(feet-actor.position,axis=1)
+            best=int(np.argmin(distance));station=arc[used]+fraction*size
+            precision=16.*float(np.spacing(max(1.,float(np.max(np.abs(np.r_[route.ravel(),actor.position]))))))
+            tied=np.abs(distance-distance[best])<=precision
+            if (np.ptp(station[tied])>precision or not anchor-window<station[best]<anchor+window
+                    or not 0.<station[best]<arc[-1]):return False
+            foot=feet[best];native=_polygon(lane)
+            if not covers_at_coordinate_precision(native,Point(foot)):return False
+            center=clean_polyline(lane.center)
+            if not LineString(center).is_simple or LineString(center).is_ring:return False
+            native_s,_,native_heading=project_polyline(actor.position,center)
+            if not 0.<native_s<polyline_lengths(center)[-1]:return False
+            tangent=delta[best]/size[best]
+            if float(tangent@np.array([math.cos(native_heading),math.sin(native_heading)]))<=0.:return False
+            forward=float(actor.velocity@tangent);lateral=float(actor.velocity@np.array([-tangent[1],tangent[0]]))
+            if forward<=self.p['blocker_speed_mps'] or forward<=abs(lateral):return False
+            evidence.append(dict(actor_id=identity,native_lane_id=actor.lane_id,source_station_s=float(station[best]),
+                velocity_world_mps=actor.velocity.tolist(),forward_mps=forward,lateral_mps=lateral,
+                source_heading_rad=float(math.atan2(tangent[1],tangent[0])),body_and_foot_on_original_source=True))
+        if self._obstacles(scene,route,anchor):return False
+        scene.diagnostics['interplan_departure_hold_release']=dict(frame_id=scene.frame_id,time=float(scene.time),
+            clear_reason='all_original_blockers_observed_forward_moving_no_stationary_source_blocker',
+            holding_front_world=deepcopy(value['holding_front_world']),
+            holding_center_reference_world=deepcopy(value['holding_center_reference_world']),
+            binding_sha256=hashlib.sha256(json.dumps(value,sort_keys=True,allow_nan=False).encode()).hexdigest(),
+            binding_digest=value.get('chart_binding',{}).get('geometry_digest'),
+            obstacle_ids=identities,current_motion_evidence=evidence,temporary_permission=False)
+        self.departure_hold=None
+        return True
+
     def _departure_hold_summary(self,scene,proposal=None,*,arm=False,suspended=False):
         if not self.enabled or scene.scenario!='interplan':
             self.departure_hold=None;return None
@@ -194,10 +316,17 @@ class BorrowingManager:
                 and shared.get('frame_id')==scene.frame_id and shared.get('time')==scene.time
                 and isinstance(shared.get('departure_hold_binding'),dict)):
             candidate=shared['departure_hold_binding']
-            if current_departure_hold(self,scene,candidate) is not None:
-                self.departure_hold=deepcopy(candidate)
+            # Carry the existence of the shared fixed budget even if its
+            # renewed qualification fails. It must not become a new gate.
+            self.departure_hold=deepcopy(candidate)
         status=current_departure_hold(self,scene,self.departure_hold)
-        if status is None:self.departure_hold=None
+        if status is None and self.departure_hold is not None:
+            if self._release_moving_departure_hold(scene,self.departure_hold):return None
+            # Losing a fixed opportunity budget is not permission to move
+            # its world cross-section forward or pretend none was bound.
+            self.last_diagnostics['departure_hold_unavailable']={'available':False,
+                'reason':'previously_bound_departure_hold_no_longer_qualified'}
+            return None
         if self.departure_hold is None and arm and proposal is not None:
             candidate=build_departure_hold(self,scene,proposal)
             if candidate is not None:
@@ -1938,6 +2067,163 @@ class BorrowingManager:
                 return trial
         return None
 
+    def _source_tail_admission(self,scene,predictions,proposal,rejection,*,source_stations=None):
+        """Recheck two fixed tails only after a fresh source-return rejection."""
+        if not self.enabled or scene.scenario!='interplan':return None
+        if rejection.get('timing_failure')!='post_deadline_source_geometry':return None
+        if (getattr(predictions,'frame_id',None)!=scene.frame_id
+                or isinstance(getattr(predictions,'time',None),(bool,np.bool_))
+                or getattr(predictions,'time',None)!=scene.time):
+            return None
+        if (self.state is not None or any(proposal.get(name) for name in
+                ('active','already_committed','committed','early_return','recovery_only','cancelled','completed'))
+                or proposal.get('normal_through_allowed') is False
+                or proposal.get('phase') in ('return','returning','early_return','recovery','complete','completed','cancelled')
+                or proposal.get('registration_confirmed_by_sdk') is True
+                or proposal.get('request_phase')=='registered_previous_plan'):
+            return None
+        observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        if (not isinstance(observed,dict) or observed.get('frame_id')!=scene.frame_id
+                or isinstance(observed.get('time'),(bool,np.bool_)) or observed.get('time')!=scene.time
+                or not isinstance(observed.get('state'),dict)
+                or any(observed['state'].get(name) is not None and observed['state'].get(name) is not False for name in
+                    ('active','committed','already_committed'))):
+            return None
+        registration=proposal['registration']
+        if (registration.get('source_frame_id')!=scene.frame_id
+                or isinstance(registration.get('source_time'),(bool,np.bool_))
+                or registration.get('source_time')!=scene.time
+                or registration.get('maneuver_id')!=proposal['maneuver_id']
+                or any(registration.get(name)!=proposal.get(name) for name in ('out_end_s','pass_s','return_s'))):
+            return None
+        diagnostic=dict(policy='two_fixed_C2_source_tail_hypotheses',
+            original_rejection=rejection['timing_failure'],variant_limit=2,attempts=[],execution_certificate=False)
+        proposal['source_tail_connection']=diagnostic
+        route=np.asarray(registration['source_route_points'],float)
+        path=np.asarray(proposal['traversal_points'],float)
+        if source_stations is None:
+            generated,source_stations=self._path(scene,route,proposal['out_end_s'],proposal['pass_s'],
+                proposal['return_s'],proposal['offset_m'],with_source_stations=True)
+            if (generated.shape!=path.shape or generated.dtype!=path.dtype or generated.tobytes()!=path.tobytes()):
+                diagnostic['status']='original_generated_station_binding_unavailable'
+                return None
+        amplitude=self.config.get('risk',{}).get('body_clearance_margin_m',.05)
+        obstacles=self._obstacles(scene,route,float(proposal['entry_s']))
+        for signed,candidate,support in c2_source_tail_paths(route,path,source_stations,proposal['return_s'],amplitude):
+            attempt=dict(amplitude_m=signed);diagnostic['attempts'].append(attempt)
+            cap=self._speed_cap(scene,candidate)
+            if cap is None or cap<float(proposal['speed_cap_mps']):
+                attempt['rejection']='original_speed_cap_not_supported';continue
+            try:
+                narrowed,corridor,borrow=self._narrow_registration(scene,registration,candidate,proposal['offset_m'])
+            except ValueError:
+                attempt['rejection']='native_registration_unavailable';continue
+            # This reference repair cannot acquire another face, lateral
+            # extent, speed policy, or any new registered maneuver boundary.
+            if narrowed!=registration:
+                attempt['rejection']='tail_requires_different_registration';continue
+            if not self._geometry_ok(scene,candidate,corridor,obstacles):
+                attempt['rejection']=self._geometry_failure.get('reason','full_path_geometry');continue
+            trial=deepcopy(proposal)
+            for name in ('timing_clock','bounded_return_timing','motion_witness','execution_admission',
+                    'gap','source_tail_connection','stop_world','stop_policy','stop_reference','complete_since',
+                    'maneuver_completion','execution_validation','safety_feasible','physical_feasible_without_registered_contract'):
+                trial.pop(name,None)
+            digest=hashlib.sha256(candidate.astype('<f8').tobytes()).hexdigest()
+            identity=dict(parent=proposal['maneuver_id'],frame_id=scene.frame_id,time=float(scene.time),
+                out_end_s=proposal['out_end_s'],offset_m=proposal['offset_m'],path_sha256=digest)
+            identity='borrow_'+hashlib.sha256(json.dumps(identity,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
+            narrowed['maneuver_id']=identity
+            trial.update(maneuver_id=identity,registration=narrowed,traversal_points=candidate.tolist(),
+                world_path=candidate.tolist(),corridor_wkt=corridor.wkt,borrow_corridor_wkt=borrow.wkt,
+                active=False,gap_accepted=False,execution_admitted=False,request_phase='proposal')
+            permission_end=min(float(polyline_lengths(route)[-1]),
+                float(proposal['return_s'])+float(registration.get('body_margin_m',0.)))
+            trial['prepare_geometry_scope']=self._prepare_geometry_scope(support,permission_end)
+            trial['observation']=self._observation(scene,trial)
+            trial['hazard_actor_ids']=list(trial['observation']['hazard_actor_ids'])
+            missing=sorted(set(trial['hazard_actor_ids'])-(set(predictions.actors)&set(predictions.trajectories)))
+            if missing:
+                attempt['rejection']='source_tail_prediction_scope_not_covered'
+                if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append(attempt['rejection'])
+                continue
+            accepted,gap=self._gap(scene,predictions,trial)
+            attempt.update(gap_accepted=bool(accepted),rejection=None if accepted else gap.get('reason',
+                'observed_traffic_blocks_full_return_window' if gap.get('conflicts') else 'traffic_gap_rejected'),
+                timing_failure=gap.get('timing_failure'),conflict_count=len(gap.get('conflicts',[])),
+                clearance_min_m=gap.get('clearance_min_m'))
+            if accepted:
+                diagnostic.update(status='selected',selected_amplitude_m=signed,path_sha256=digest,
+                    prefix_XY_unchanged=True,full_path_geometry_checked=True,original_speed_policy_unchanged=True)
+                trial.update(gap_accepted=True,gap=gap,source_tail_connection=deepcopy(diagnostic))
+                return trial
+        diagnostic['status']='no_admissible_source_tail_connection'
+        return None
+
+    def _fresh_staging_source(self,scene,predictions,proposal):
+        """A source-only opportunity cannot revive any installed maneuver."""
+        if (not self.enabled or scene.scenario!='interplan' or self.state is not None
+                or getattr(predictions,'frame_id',None)!=scene.frame_id
+                or isinstance(getattr(predictions,'time',None),(bool,np.bool_))
+                or getattr(predictions,'time',None)!=scene.time
+                or any(proposal.get(name) for name in ('active','already_committed','committed',
+                    'early_return','recovery_only','cancelled','completed'))
+                or proposal.get('registration_confirmed_by_sdk') is True
+                or proposal.get('request_phase')=='registered_previous_plan'
+                or proposal.get('normal_through_allowed') is False):return False
+        observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        registration=proposal.get('registration',{})
+        return bool(isinstance(registration,dict) and registration.get('schema')==SCHEMA
+            and isinstance(proposal.get('maneuver_id'),str) and bool(proposal['maneuver_id'])
+            and isinstance(observed,dict) and observed.get('frame_id')==scene.frame_id
+            and not isinstance(observed.get('time'),(bool,np.bool_)) and observed.get('time')==scene.time
+            and isinstance(observed.get('state'),dict)
+            and all(observed['state'].get(name) is None or observed['state'].get(name) is False
+                for name in ('active','committed','already_committed'))
+            and registration.get('source_frame_id')==scene.frame_id
+            and not isinstance(registration.get('source_time'),(bool,np.bool_))
+            and registration.get('source_time')==scene.time
+            and registration.get('maneuver_id')==proposal.get('maneuver_id'))
+
+    def _staging_approach_summary(self,scene,predictions,proposal,gap,holding):
+        if not self._fresh_staging_source(scene,predictions,proposal):return None
+        if (not isinstance(holding,dict) or holding.get('frame_id')!=scene.frame_id
+                or isinstance(holding.get('time'),(bool,np.bool_))
+                or holding.get('time')!=scene.time or holding.get('holding_gate_suspended')):return None
+        status=holding.get('departure_hold',{})
+        if not isinstance(status,dict):return None
+        binding=holding.get('departure_hold_binding')
+        witness=status.get('current_stopping_witness',{})
+        model=scene.diagnostics.get('interplan_execution_model',{})
+        profile_hash=model.get('profile_sha256') if isinstance(model,dict) else None
+        if (not isinstance(binding,dict) or binding!=self.departure_hold or not isinstance(witness,dict)
+                or status.get('frame_id')!=scene.frame_id or isinstance(status.get('time'),(bool,np.bool_))
+                or status.get('time')!=scene.time
+                or status.get('usable_for_staging') is not True or status.get('source_near_gate') is not False
+                or status.get('past_holding_gate') is not False or witness.get('available') is not True
+                or witness.get('source_frame_id')!=scene.frame_id
+                or isinstance(witness.get('source_time'),(bool,np.bool_))
+                or witness.get('source_time')!=scene.time
+                or not isinstance(profile_hash,str) or len(profile_hash)!=64
+                or witness.get('execution_profile_sha256')!=profile_hash):return None
+        from .departure_hold import qualified_hold_chart
+        if qualified_hold_chart(scene,binding) is None:return None
+        source=self._source(scene)
+        body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
+        if (source is None or source[1]!=proposal['registration'].get('source_anchor_lane_id')
+                or source[2]!=proposal['registration'].get('source_lane_ids')
+                or not covers_at_coordinate_precision(source[3].intersection(scene.drivable),body)):return None
+        return dict(holding,schema='interplan-source-approach-1',phase='approach',
+            available=False,active=False,gap_accepted=False,execution_admitted=False,permission='none',
+            source_only_staging=True,source_anchor_lane_id=source[1],source_lane_ids=list(source[2]),
+            obstacle_ids=list(proposal['obstacle_ids']),hazard_actor_ids=list(proposal['hazard_actor_ids']),
+            rejection=gap.get('reason','observed_traffic_blocks_full_return_window'),
+            timing_failure=gap.get('timing_failure'),borrowing_gap_rejection=deepcopy(gap),
+            prediction_frame_id=predictions.frame_id,prediction_time=float(predictions.time),
+            alternative_admission=deepcopy(proposal.get('alternative_admission')),
+            source_tail_connection=deepcopy(proposal.get('source_tail_connection')),
+            policy='ordinary_source_progress_before_fixed_qualified_staging_gate;no_temporary_permission')
+
     def _alternative_admission(self,scene,predictions,proposal):
         """Review finite unregistered outgoing families before waiting."""
         from .borrowing_contract import native_borrowing_corridor
@@ -2068,6 +2354,13 @@ class BorrowingManager:
                     continue
                 family['traffic_reviews']+=1
                 accepted,gap=self._gap(scene,predictions,trial)
+                if not accepted:
+                    connected=self._source_tail_admission(scene,predictions,trial,gap,source_stations=support)
+                    if connected is not None:
+                        trial=connected;accepted=True;gap=trial['gap']
+                    if trial.get('source_tail_connection') is not None:
+                        family.setdefault('source_tail_reviews',[]).append(dict(index=index,
+                            review=deepcopy(trial['source_tail_connection'])))
                 if accepted:
                     trial.update(gap_accepted=True,gap=gap,alternative_selected=True,alternative_index=index)
                     trial['alternative_admission']=deepcopy(diagnostic)
@@ -2094,6 +2387,16 @@ class BorrowingManager:
         if proposal is None:
             holding=self._departure_hold_summary(scene)
             if holding is not None:scene.diagnostics['interplan_borrowing_approach']=holding
+            elif self.departure_hold is not None:
+                # None means no reference candidate, not proof that an
+                # existing fixed source opportunity budget disappeared.
+                unavailable=dict(schema='interplan-source-approach-1',frame_id=scene.frame_id,time=float(scene.time),
+                    phase='approach',permission='none',available=False,active=False,gap_accepted=False,
+                    execution_admitted=False,source_staging_unavailable=True,
+                    departure_hold_binding=deepcopy(self.departure_hold),
+                    qualification_rejection='previously_bound_departure_hold_no_longer_qualified')
+                scene.diagnostics['interplan_borrowing_approach']=unavailable
+                self.last_diagnostics=deepcopy(unavailable)
             else:scene.diagnostics.pop('interplan_borrowing_approach',None)
             return None
         proposal['speed_cap_mps']=float(proposal.get('nominal_speed_cap_mps',proposal['registration'].get('speed_cap_mps',proposal['speed_cap_mps'])))
@@ -2109,6 +2412,11 @@ class BorrowingManager:
         fingerprint.update(self._native_geometry_fingerprint(scene))
         fingerprint.update(json.dumps(proposal.get('motion_witness'),sort_keys=True).encode())
         fingerprint.update(json.dumps(proposal.get('timing_clock'),sort_keys=True).encode())
+        fingerprint.update(str(self.config.get('risk',{}).get('body_clearance_margin_m',.05)).encode())
+        shared_approach=scene.diagnostics.get('interplan_borrowing_approach',{})
+        shared_binding=(shared_approach.get('departure_hold_binding') if isinstance(shared_approach,dict)
+            and shared_approach.get('frame_id')==scene.frame_id and shared_approach.get('time')==scene.time else None)
+        fingerprint.update(json.dumps([self.departure_hold,shared_binding],sort_keys=True).encode())
         for identity in sorted(proposal['hazard_actor_ids']):
             actor=next((a for a in scene.actors if a.id==identity),None)
             if actor is not None:
@@ -2122,8 +2430,16 @@ class BorrowingManager:
         cache_key=fingerprint.hexdigest()
         if cache_key==self._selected_key:
             if self._selected is None and self.last_diagnostics.get('phase')=='approach':
-                return ordinary_approach(self.last_diagnostics)
-            return deepcopy(self._selected)
+                if (self.last_diagnostics.get('source_only_staging') or self.departure_hold is not None
+                        or shared_binding is not None):
+                    holding=self._departure_hold_summary(scene)
+                    summary=self._staging_approach_summary(scene,predictions,proposal,
+                        self.last_diagnostics.get('borrowing_gap_rejection',{}),holding)
+                    if summary is not None:return ordinary_approach(summary)
+                    # Recompute the original wait/brake result, retaining the
+                    # fixed but unusable binding. Never use stale staging.
+                else:return ordinary_approach(self.last_diagnostics)
+            else:return deepcopy(self._selected)
         scene.diagnostics.pop('interplan_borrowing_approach',None)
         route = np.asarray(proposal['source_route_points'], float)
         s, d, heading = project_polyline(scene.ego.position, route,
@@ -2144,6 +2460,10 @@ class BorrowingManager:
                     reference_gap_rejection=deepcopy(proposal.get('reference_gap_rejection')))
         else:
             accepted, gap = self._gap(scene, predictions, proposal)
+            if not accepted:
+                connected=self._source_tail_admission(scene,predictions,proposal,gap)
+                if connected is not None:
+                    proposal=connected;accepted=True;gap=proposal['gap']
         if not accepted and not already:
             alternative=self._alternative_admission(scene,predictions,proposal)
             if alternative is not None:
@@ -2152,11 +2472,18 @@ class BorrowingManager:
                 and gap.get('timing_failure')=='distance_not_reached_within_window'
                 and self._gap_rejection_kinds
                 and all(reason=='distance_not_reached_within_window' for reason in self._gap_rejection_kinds))
+        fresh_staging=self._fresh_staging_source(scene,predictions,proposal)
+        had_bound_hold=bool(self.departure_hold is not None or shared_binding is not None)
         holding=(self._departure_hold_summary(scene,proposal,
-                arm=bool(accepted or (not distance_approach and gap.get('timing_failure') is None)),suspended=accepted)
+                arm=bool(accepted or fresh_staging),suspended=accepted)
             if not already else self._departure_hold_summary(scene,suspended=True))
         if holding is not None:scene.diagnostics['interplan_borrowing_approach']=holding
-        if distance_approach:
+        if not accepted:
+            summary=self._staging_approach_summary(scene,predictions,proposal,gap,holding)
+            if summary is not None:
+                self._selected_key,self._selected=cache_key,None
+                return ordinary_approach(summary)
+        if distance_approach and not (had_bound_hold or holding is not None or self.departure_hold is not None):
             source=self._source(scene)
             body=Polygon(rectangle_corners(scene.ego.position,scene.ego.heading,scene.ego.length,scene.ego.width))
             if source is not None and source[3].intersection(scene.drivable).buffer(.001).covers(body):
