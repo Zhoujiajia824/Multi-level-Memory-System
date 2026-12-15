@@ -5,7 +5,7 @@ A terminal braking reference is a modelled contingency, not observed future.
 """
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy,deepcopy
 from dataclasses import replace
 import math
 import numpy as np
@@ -738,17 +738,60 @@ class ExecutionResponseConstraints:
         return dict(minima=minima,forecast=forecast,reference=reference,reserve=reserve,policy=policy,
             horizon_steps=len(reference['rear_states'])-1,offset_s=offset,future_collision_evidence=diagnostic)
 
+    def after_first_control(self,candidate):
+        """Independent modelled evaluator; original observation/P stay bound."""
+        if hasattr(self,'modelled_start') or getattr(self,'evaluation_time_offset_s',0.)!=0.:
+            raise ValueError('First-control contingency is a single layer')
+        if candidate.engine is not self or not candidate.valid:
+            raise ValueError('First-control contingency requires this source candidate')
+        forecast=candidate.forecast
+        if (forecast.get('source_frame_id')!=self.scene.frame_id
+                or forecast.get('source_time')!=self.scene.time or len(forecast['rear_states'])<2):
+            raise ValueError('First-control contingency source mismatch')
+        offset=float(forecast['times'][1])
+        if offset!=self.dt or self.borrowing is not None or self.registered_execution_forbidden:
+            raise ValueError('First-control contingency is limited to the bound ordinary source')
+        if float(self.predictions.times[-1])<offset+self.nominal_horizon:
+            return None
+        rear=np.asarray(forecast['rear_states'][1],float)
+        omega=float(forecast['angular_velocity'][1]);alpha=float(forecast['angular_acceleration'][1])
+        vehicle=self.vehicle;radius=float(vehicle['rear_axle_to_center_m']);yaw=float(rear[2])
+        c,s=math.cos(yaw),math.sin(yaw)
+        rotation=np.asarray([[c,s],[-s,c]])
+        velocity=(np.asarray([rear[3],0.])+[0.,radius*omega])@rotation
+        acceleration=(np.asarray([rear[4],0.])+[-radius*omega**2,radius*alpha])@rotation
+        center=rear[:2]+radius*np.array([c,s])
+        previous=np.array([float(np.dot(acceleration,[c,s])),rear[5]])
+        value=copy(self);value.sample_cache={};value.follow_cache={}
+        value.modelled_start=self._modelled_state(rear,omega,alpha)
+        value.evaluation_time_offset_s=offset
+        value.status=dict(self.status,modelled_start_offset_s=offset,actual_future_claim=False,
+            scope='single_first_control_publishable_braking_contingency;not_observed_future')
+        return value,dict(position=center,velocity=velocity,acceleration=acceleration,heading=yaw,
+            previous_control=previous,source_offset_s=offset,state_origin='modelled_controlled_node1')
+
     def evaluate(self,nominal_local,*,is_brake=False):
         if not self.enabled:return None
         if self.departure_center_local is not None and not self.departure_center_chart_supported:
             return _UnavailableExecutionCandidate(self,'source_departure_navigation_chart_not_unambiguous',len(nominal_local))
         world=np.asarray(nominal_local).copy();world[:,:2]=ego_to_world(world[:,:2],self.origin,self.angle);world[:,2]+=self.angle
-        self.nominal_horizon=float((len(world)-1)*self.dt)
+        offset=getattr(self,'evaluation_time_offset_s',0.)
+        self.nominal_horizon=float((len(world)-1)*self.dt)+offset
         from .interplan_execution import ExecutionCandidateError
-        try:forecast=self.forecast(self.scene,world,self.config,self.dt)
+        try:
+            if not hasattr(self,'modelled_start'):
+                forecast=self.forecast(self.scene,world,self.config,self.dt)
+            else:
+                poses=world[:,:3].copy();radius=float(self.vehicle['rear_axle_to_center_m'])
+                poses[:,:2]-=radius*np.c_[np.cos(poses[:,2]),np.sin(poses[:,2])]
+                forecast=self.preview(self.modelled_start,poses,self.profile,control_dt_s=self.dt)
+                if np.max(np.abs(forecast['states_world'][0]-world[0]))>1e-6:
+                    raise ExecutionCandidateError('Modelled braking reference starts at another state')
+                forecast.update(source_frame_id=self.scene.frame_id,source_time=self.scene.time,
+                    modelled_start_offset_s=offset,actual_future_claim=False)
         except ExecutionCandidateError as error:
             return _UnavailableExecutionCandidate(self,type(error).__name__+':'+str(error),len(world))
-        states,times=self._dense(forecast)
+        states,times=self._dense(forecast,offset) if offset else self._dense(forecast)
         departure_diagnostic={} if self.departure_center_local is not None else None
         geometry=self._geometry(states[1:],times[1:],follow_terminal_only=True,diagnostic=departure_diagnostic)
         return_brackets={}
