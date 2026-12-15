@@ -16,7 +16,7 @@ from dataclasses import replace
 
 import numpy as np
 from shapely.geometry import LineString, Point, Polygon
-from shapely.ops import unary_union
+from shapely.ops import unary_union, substring
 
 from nine_grid.contracts import Actor, Lane, SceneSnapshot, plain
 from nine_grid.geometry import covers_at_coordinate_precision
@@ -870,7 +870,7 @@ class InterplanInputAdapter:
                 evidence["motion_check"] = "no_previous_snapshot_anchor_for_direct_adapter_call"
                 return True
             dt = float(self._failure_context["time"] - observed["time"])
-            previous_s, _, _ = project(lanes[path[0]].center, np.asarray(observed["position"]))
+            previous_s, previous_residual, _ = project(lanes[path[0]].center, np.asarray(observed["position"]))
             current_s, _, _ = project(lanes[path[-1]].center, ego.position)
             distance = float(LineString(lanes[path[0]].center).length) - previous_s + current_s
             distance += sum(float(LineString(lanes[key].center).length) for key in path[1:-1])
@@ -885,6 +885,7 @@ class InterplanInputAdapter:
             upper = max(initial_speed, current_speed) * dt + .5 * acceleration * dt ** 2 + tolerance
             endpoint_distance = distance
             prefix_bridge = None
+            overlap_bridge = None
             if dt > 0 and distance > upper and len(path) == 2:
                 # A successor's polygon may begin well before its baseline.
                 # Changing native polygon membership there does not mean that
@@ -897,11 +898,27 @@ class InterplanInputAdapter:
                 prefix_offset = float(np.dot(ego.position - last.center[0],
                     [math.cos(prefix_heading), math.sin(prefix_heading)]))
                 native = unary_union([Polygon(first.polygon), Polygon(last.polygon)])
-                if (prefix_s <= 1e-7 and prefix_offset < -1e-7
+                prefix_case = (prefix_s <= 1e-7 and prefix_offset < -1e-7
                         and prefix_residual > last.width / 2 + .3
                         and Polygon(first.polygon).covers(Point(before))
                         and Polygon(last.polygon).covers(Point(ego.position))
-                        and abs(_wrap(ego.heading - prefix_heading)) <= .35):
+                        and abs(_wrap(ego.heading - prefix_heading)) <= .35)
+                # Native polygons may hand off AFTER their common baseline
+                # endpoint. The previous pose then already has positive arc
+                # on this direct successor although its polygon is still the
+                # predecessor's. Charging that arc again invents travel.
+                first_length=float(LineString(first.center).length)
+                last_length=float(LineString(last.center).length)
+                end_tangent=first.center[-1]-first.center[-2]
+                end_tangent=end_tangent/float(np.linalg.norm(end_tangent))
+                previous_end_offset=float(np.dot(before-first.center[-1],end_tangent))
+                successor_before_s, _, _ = project(last.center,before)
+                overlap_case=bool(previous_s >= first_length-1e-7 and previous_end_offset>1e-7
+                    and 1e-7 < successor_before_s < prefix_s < last_length-1e-7
+                    and Polygon(first.polygon).covers(Point(before))
+                    and Polygon(last.polygon).covers(Point(ego.position))
+                    and abs(_wrap(ego.heading-prefix_heading))<=.35)
+                if prefix_case or overlap_case:
                     chart = _clean(np.vstack([first.center, last.center]))
                     start, start_residual, _ = project(chart, before)
                     finish, finish_residual, tangent = project(chart, ego.position)
@@ -912,12 +929,19 @@ class InterplanInputAdapter:
                     observed_bridge = LineString([before, ego.position])
                     strict_covered = bool(native.covers(observed_bridge))
                     covered = bool(strict_covered or covers_at_coordinate_precision(native, observed_bridge))
-                    accepted = bool(covered and 0 < observed_distance <= upper and displacement <= upper
+                    chart_line=LineString(chart)
+                    native_chart_covered=True
+                    if overlap_case:
+                        native_chart_covered=bool(chart_line.is_simple and not chart_line.is_ring
+                            and start>first_length and finish>start
+                            and covers_at_coordinate_precision(native,substring(chart_line,start,finish)))
+                    accepted = bool(covered and native_chart_covered and 0 < observed_distance <= upper and displacement <= upper
                         and start_residual <= first.width / 2 + .3
                         and finish_residual <= first.width / 2 + .3
                         and abs(_wrap(ego.heading - tangent)) <= .35)
-                    prefix_bridge = dict(valid=accepted,
-                        policy="observed_direct_native_prefix_common_chart;unchanged_travel_bound",
+                    review = dict(valid=accepted,
+                        policy=("observed_direct_native_overlap_common_chart;unchanged_travel_bound" if overlap_case else
+                            "observed_direct_native_prefix_common_chart;unchanged_travel_bound"),
                         lane_path=list(path), previous_chart_s_m=start, current_chart_s_m=finish,
                         previous_residual_m=start_residual, current_residual_m=finish_residual,
                         current_baseline_residual_m=prefix_residual,
@@ -927,6 +951,12 @@ class InterplanInputAdapter:
                         observed_position_bridge_strict_native_covers=strict_covered,
                         observed_position_bridge_roundoff_qualified=bool(covered and not strict_covered),
                         native_union_coverage_policy='strict_covers_or_bounded_float64_coordinate_roundoff')
+                    if overlap_case:
+                        review.update(previous_baseline_s_m=previous_s,previous_baseline_residual_m=previous_residual,
+                            previous_baseline_forward_endpoint_offset_m=previous_end_offset,
+                            previous_successor_s_m=successor_before_s,native_common_chart_span_covered=native_chart_covered)
+                        overlap_bridge=review
+                    else:prefix_bridge=review
                     if accepted:
                         distance = observed_distance
             evidence["observed_motion"] = dict(dt_s=dt, native_path_distance_m=distance,
@@ -937,6 +967,9 @@ class InterplanInputAdapter:
             if prefix_bridge is not None:
                 evidence["observed_motion"].update(baseline_endpoint_distance_m=endpoint_distance,
                     native_prefix_bridge=prefix_bridge)
+            if overlap_bridge is not None:
+                evidence["observed_motion"].update(baseline_endpoint_distance_m=endpoint_distance,
+                    native_overlap_bridge=overlap_bridge)
             return dt > 0 and distance <= upper
         if self.previous_lane_id is None:
             evidence.update(valid=True, reason="initial_observed_pose_earliest_matching_occurrence")
