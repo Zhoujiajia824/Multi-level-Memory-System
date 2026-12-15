@@ -1963,6 +1963,45 @@ class Planner:
                 registered_borrowing_initialization.update(additional_candidates=extra,
                     selected_initialization_source=nominal_source,
                     additional_policy='finite_lower_midpoint_three_quarter_current_envelope;all_original_terms_and_budget')
+        warm_navigation_recovery=None;warm_navigation_candidate=None
+        if self.config.get('platform')=='interplan':
+            bound_execution=bool(execution_engine is not None and execution_engine.enabled)
+            ordinary_warm=bool(bound_execution and warm and nominal_source=='shifted_previous' and not _brake_only
+                and borrowing_contract is None and not source_contract_status['retain_registered_geometry']
+                and mandatory_selection is None and not selection.diagnostics.get('maneuver_active')
+                and stop_local is None and departure_center_local is None
+                and not scene.rules.get('must_wait',False)
+                and nominal['valid'] and nominal['safety_feasible'])
+            terminal_speed=None;forward_target=None;eligible=False
+            if ordinary_warm:
+                terminal_speed=float(nominal['states'][-1,3])
+                if terminal_speed<=speed:
+                    current_follow_speed=float(following_speed(np.array([local_s0]),np.array([0]))[0][0])
+                    forward_target=min(max_speed,float(np.interp(local_s0,reference_arc,speed_profile)),current_follow_speed)
+                    eligible=bool(forward_target>speed)
+            warm_navigation_recovery=dict(eligible=eligible,evaluated=False,selected=False,
+                policy='single_fixed_quarter_navigation_control_seed_same_objective_and_all_constraints',
+                mix_fraction=.25,shares_original_wall_budget=True,
+                official_execution_bound=bound_execution,reference_speed_mps=forward_target,
+                observed_speed_mps=float(speed),warm_terminal_speed_mps=terminal_speed)
+            if eligible:
+                # A safe braking warm start must not be the sole numerical
+                # guess when the unchanged reference still requests forward
+                # travel. Raw navigation is only a control-seed direction;
+                # this one conservative blend is freshly rolled out and
+                # reviewed by the same nominal/official-response/stop-tail
+                # constraints. No old safety certificate is reused.
+                navigation_controls=project(seed())
+                warm_navigation_candidate=terms(project(.75*nominal['controls']+.25*navigation_controls))
+                candidate=warm_navigation_candidate
+                record_initial(candidate,'interplan_forward_warm_mix_seed')
+                warm_navigation_recovery.update(evaluated=True,warm_cost=nominal['objective'],
+                    candidate_cost=candidate['objective'],candidate_valid=bool(candidate['valid']),
+                    candidate_safety_feasible=bool(candidate['safety_feasible']))
+                if (candidate['valid'] and candidate['safety_feasible']
+                        and candidate['objective']<nominal['objective']):
+                    nominal,nominal_source=candidate,'interplan_forward_warm_mix_seed'
+                    controls=nominal['controls'];warm_navigation_recovery['selected']=True
         initial_reselection={'evaluated':False,'selected':False}
         if not nominal['valid'] or (not audit_only and not nominal['safety_feasible']):
             initial_reselection.update(evaluated=True,original_violation=nominal['violation'])
@@ -2500,6 +2539,8 @@ class Planner:
             elif response is not None:
                 failed['controlled_prefix_unavailable']=response.diagnostics()
             registered_borrowing_initialization['failed_candidate']=failed
+        if warm_navigation_recovery is not None:
+            diagnostics['interplan_warm_navigation_recovery']=warm_navigation_recovery
         states=accepted['states'].copy();controls=accepted['controls'].copy()
         states[:,:2]=ego_to_world(states[:,:2],origin,angle);states[:,2]+=angle;self.previous=controls.copy();self.previous_time=scene.time
         self.previous_reference_revision=selection.revision
