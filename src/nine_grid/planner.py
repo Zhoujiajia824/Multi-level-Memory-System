@@ -2602,6 +2602,11 @@ class Planner:
                     evidence['offroad_samples']+evidence['line_violation_samples'],evidence['stop_line_passed'],
                     round(travel,3),round(braking_metrics['terminal_speed_mps'],3),
                     braking_metrics['navigation_lateral_rms_m'],braking_metrics['navigation_direction_rms_rad'],risk_violation)
+                if first_control_scope:
+                    # Full certificate first; if none passes, keep the original
+                    # current-physical priority before the old risk sequence.
+                    risk_order=(not value['safety_feasible'],
+                        not value.get('physical_safety_for_minimum_risk',value['safety_feasible']),*risk_order[1:])
                 emergency_candidates.append((risk_order,value))
             if not emergency_candidates:
                 raise RuntimeError('当前状态不能形成有限有界制动控制，拒绝伪造有效轨迹')
@@ -2752,6 +2757,8 @@ class Planner:
                               for identity,info in predictions.diagnostics.items()
                               if identity in predictions.actors and isinstance(info,dict) and info.get('valid') is False],
             'last_optimizer_constraints':None if last is None else {'minimum_by_group':last['minima'],'cost':last['objective']}}
+        if first_control_scope:
+            diagnostics['braking_risk_order_fields'].insert(1,'not_current_physical_safety_for_minimum_risk')
         if accepted.get('first_control_contingency') is not None:
             diagnostics['first_control_contingency']=accepted['first_control_contingency']
         if normal_first_control_check is not None and not normal_first_control_check['available']:
