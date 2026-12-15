@@ -23,6 +23,7 @@ from .quintic_reference import frame_geometry, initial_lateral_state, quintic_of
 from .borrowing_timing import (make_timing_clock,validate_timing_clock,sample_timing_clock,
     timing_source_status,timing_clock_completion,timing_return_geometry,timing_clock_geometry,
     sample_bounded_return_timing,bounded_return_geometry,TimingCoverageError,TimingActuatorError)
+from .interplan_contract_status import registered_contract_status
 
 
 SCHEMA = 'interplan-temporary-borrowing-1'
@@ -608,6 +609,10 @@ class BorrowingManager:
     def prepare(self, scene):
         if not self.enabled or scene.scenario != 'interplan':
             return None
+        if self.config.get('interplan',{}).get('require_execution_model') is True:
+            # A formal SDK observation must exist before the legacy standalone
+            # fallback can label mutable numerical diagnostics as current.
+            registered_contract_status(scene,require_source_bound=True)
         observed=scene.diagnostics.get('interplan_borrowing_observed_state')
         same_source=(isinstance(observed,dict) and observed.get('frame_id')==scene.frame_id
             and isinstance(observed.get('time'),(int,float)) and not isinstance(observed.get('time'),bool)

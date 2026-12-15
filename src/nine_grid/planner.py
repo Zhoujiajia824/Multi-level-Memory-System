@@ -15,11 +15,21 @@ from .lane_potential import LanePotentialGeometry
 from .potential_domain import build_lane_potential_domain,build_lane_execution_domain
 from .following_channel import candidate_following_leads
 from .borrowing_timing import maneuver_timing
+from .interplan_contract_status import registered_contract_status
 from .navigation_connections import confirmed_navigation_connections
 from .realtime_solver import Dynamics, QuadraticSolver, rectangle_gap, circle_gap, bicycle_geometry
 from .stop_control import brake_acceleration_limit, jerk_limited_speed_transition
 from .geometry import (clean_polyline, ego_to_world, world_to_ego,
                        rectangle_corners, polyline_lengths, project_polyline, sample_polyline, wrap_angle)
+
+
+def _registered_source_status(scene,config):
+    formal=config.get('interplan',{})
+    strict=(formal.get('require_execution_model') is True
+        and formal.get('temporary_oncoming_borrowing',{}).get('enabled') is True
+        or 'interplan_borrowing_observed_state' in scene.diagnostics)
+    return registered_contract_status(scene,
+        contract=scene.diagnostics.get('interplan_borrowing'),require_source_bound=bool(strict))
 
 
 def _borrowing_attempt_candidate(value,origin,angle,source=None):
@@ -396,6 +406,14 @@ class Planner:
     def emergency_brake(self,scene,predictions,reason,answer=None):
         """执行前重审失败时，从当前物理状态单独生成制动，不借用旧控制。"""
         from dataclasses import replace
+        source_status=_registered_source_status(scene,self.config)
+        if source_status['normal_execution_forbidden'] and source_status['retain_registered_geometry']:
+            # The immutable current SDK registration supplies only the original
+            # physical recovery area. It cannot renew its expired permission.
+            diagnostics=deepcopy(scene.diagnostics)
+            diagnostics['interplan_borrowing']=deepcopy(
+                diagnostics['interplan_borrowing_observed_state']['state'])
+            scene=replace(scene,diagnostics=diagnostics)
         contract=scene.diagnostics.get('interplan_borrowing')
         if isinstance(contract,dict):
             # Braking never certifies a through/return schedule. A new proposal
@@ -404,6 +422,10 @@ class Planner:
             # admitted; an existing borrower retains its bounded map area.
             diagnostics=deepcopy(scene.diagnostics)
             diagnostics['interplan_borrowing']=dict(contract,execution_admitted=False)
+            # A prior selected motion witness binds a different control suffix.
+            # Fresh braking retains the frozen registration, not that witness.
+            diagnostics['interplan_borrowing'].pop('motion_witness',None)
+            contract=diagnostics['interplan_borrowing']
             if not contract.get('already_committed',False):
                 diagnostics['interplan_borrowing'].update(active=False,gap_accepted=False,
                     request_phase='proposal',phase='wait')
@@ -416,6 +438,9 @@ class Planner:
         result=braking_planner.solve(scoped,scoped_predictions,None,_brake_only=True)
         result.diagnostics['emergency_request_reason']=str(reason)
         result.diagnostics['emergency_generation']='fresh_current_state_braking'
+        if source_status['normal_execution_forbidden'] and isinstance(contract,dict):
+            result.diagnostics['interplan_borrowing']=dict(contract,execution_admitted=False)
+            result.diagnostics['maneuver_completion_feasible']=False
         return result
 
     def solve(self,scene,predictions,answer=None,*,_brake_only=False):
@@ -440,6 +465,7 @@ class Planner:
             raise ValueError('道路执行跟踪裕量必须是有限非负米数')
         original_scene,original_predictions=scene,predictions
         _validate_prediction_input(scene,predictions,n*dt)
+        source_contract_status=_registered_source_status(scene,self.config)
         if self.config.get('platform')=='interplan':
             required=self.config.get('interplan',{}).get('require_execution_model',False)
             if type(required) is not bool:raise ValueError('require_execution_model must be boolean')
@@ -450,6 +476,13 @@ class Planner:
                 from .interplan_execution import forecast_from_reference
                 initial_world=np.r_[scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)]
                 forecast_from_reference(scene,np.repeat(initial_world[None,:],4,axis=0),self.config,dt)
+        registered_execution_forbidden=source_contract_status['normal_execution_forbidden']
+        if registered_execution_forbidden and not _brake_only:
+            result=self.emergency_brake(scene,predictions,
+                source_contract_status['reason'],answer)
+            result.diagnostics['maneuver_completion_feasible']=False
+            self.previous=None
+            return result
         borrowing_selection=None
         if self.borrowing is not None and not _brake_only:
             borrowing_selection=self.borrowing.select(scene,predictions,
@@ -709,6 +742,10 @@ class Planner:
                 maneuver_id=authorized_borrowing['registration']['maneuver_id'],
                 temporary_borrowing_permission=True,
                 sdk_installation='only_after_final_selected_safe_and_admitted_plan')
+            if registered_execution_forbidden:
+                execution_domain_evidence.update(policy='registered_geometry_for_minimum_risk_only',
+                    temporary_borrowing_permission=False,geometry_for_minimum_risk_only=True,
+                    sdk_installation='none;original_registration_not_extended')
         elif self.config.get('platform')=='interplan':
             execution_road,execution_domain_evidence=build_lane_execution_domain(
                 scene,front_m=max(120.,reach),rear_m=20.)
@@ -1632,6 +1669,12 @@ class Planner:
                     return (-front_partial[-1]@c['sens'][-1]-current[-1,3]/terminal_braking*c['sens'][-1,3])[None,:]
                 penalty('terminal_stopping',np.array([terminal_gap]),terminal_line_jac)
                 terminal_margins.append(terminal_gap)
+            if registered_execution_forbidden:
+                # Source authority is independent of a particular rollout and
+                # still fails when the official-response model is unavailable.
+                hard_row_minima['registered_return_contract']=-1.
+                rows.append(lambda c:np.zeros((1,n*2)))
+                lower.append(np.array([1.]));upper.append(np.array([np.inf]))
             execution_response=execution_engine.evaluate(states,is_brake=is_brake) if execution_engine is not None else None
             if execution_response is not None:
                 # The reference still satisfies its original physical rows.
@@ -1679,11 +1722,14 @@ class Planner:
             dense=dense_check(controls,dense_states)
             constrained_minima={key:value for key,value in metrics.items()
                 if key!='tracking_corridor' or (not is_brake and not soft_tracking)}
-            safety_feasible=(all(initial_safety.values()) and all(value>=-(0. if key=='borrowing_source_return_deadline' else speed_tolerance if key in ('speed_limit','navigation_preparation_speed','borrowing_speed_lower','borrowing_speed_upper') else tolerance) for key,value in constrained_minima.items())
+            physical_minima={key:value for key,value in constrained_minima.items()
+                if key not in ('registered_return_contract','interplan_execution_registered_return_contract')}
+            physical_safety=(all(initial_safety.values()) and all(value>=-(0. if key=='borrowing_source_return_deadline' else speed_tolerance if key in ('speed_limit','navigation_preparation_speed','borrowing_speed_lower','borrowing_speed_upper') else tolerance) for key,value in physical_minima.items())
                              and dense['valid']
                              and bool(domain_inside.all()) and field_invalid==0
                              and (goal_evidence is None or goal_evidence['potential_valid'])
                              and bool(np.all(shapely.covers(accepted_road,polygons))))
+            safety_feasible=bool(physical_safety and not registered_execution_forbidden)
             if execution_response is not None:safety_feasible=bool(safety_feasible and execution_response.feasible)
             lower_values=np.concatenate(lower);upper_values=np.concatenate(upper)
             hard_bounds_satisfied=bool(np.all(lower_values<=tolerance) and np.all(upper_values>=-tolerance))
@@ -1712,6 +1758,15 @@ class Planner:
                 interplan_execution_candidate=execution_response,
                 violation=max(0.,-min(constrained_minima.values()),-control_margin),goal_evidence=goal_evidence,
                 potential_invalid_samples=field_invalid)
+            if registered_execution_forbidden:
+                response_physical=(execution_response.physical_feasible_without_registered_contract
+                    if execution_response is not None else True)
+                response_deficit=(execution_response.physical_violation_without_registered_contract
+                    if execution_response is not None else 0.)
+                result.update(physical_safety_for_minimum_risk=bool(physical_safety and response_physical),
+                    minimum_risk_response_available=response_deficit is not None,
+                    physical_violation_for_minimum_risk=max(0.,-min(physical_minima.values()),-control_margin,
+                        *([] if response_deficit is None else [response_deficit])))
             def linearize():
                 linearization_started=time.perf_counter();evaluations['linearizations']+=1
                 sensitivity=self.dynamics.sensitivity(controls,initial)
@@ -2238,6 +2293,8 @@ class Planner:
                 value=terms(braking_controls,is_brake=True)
                 value['braking_release_conflicts']=release_conflicts
                 if release_conflicts:value['safety_feasible']=False
+                if release_conflicts and registered_execution_forbidden:
+                    value['physical_safety_for_minimum_risk']=False
                 if not value['valid']:continue
                 value['initialization_source']=label;value['candidate_source']='current_state_braking'
                 evidence=value['dense_validation'];contacts=evidence['predicted_contacts']
@@ -2269,12 +2326,16 @@ class Planner:
                 value['braking_risk_metrics']=braking_metrics
                 # 仅有限制动集合内排序：物理危险优先，再比较停车能力，
                 # 同级才保持导航；不让毫米以下积分噪声压过转向连续性。
-                risk_order=(not value['safety_feasible'],len(contacts)>0,
+                risk_safety=(value['physical_safety_for_minimum_risk'] if registered_execution_forbidden
+                    else value['safety_feasible'])
+                risk_violation=(value['physical_violation_for_minimum_risk'] if registered_execution_forbidden
+                    else value['violation'])
+                risk_order=(not risk_safety,len(contacts)>0,
                     max([row['closing_speed_mps'] for row in contacts],default=0.),
                     -min([row['time_s'] for row in contacts],default=n*dt),
                     evidence['offroad_samples']+evidence['line_violation_samples'],evidence['stop_line_passed'],
                     round(travel,3),round(braking_metrics['terminal_speed_mps'],3),
-                    braking_metrics['navigation_lateral_rms_m'],braking_metrics['navigation_direction_rms_rad'],value['violation'])
+                    braking_metrics['navigation_lateral_rms_m'],braking_metrics['navigation_direction_rms_rad'],risk_violation)
                 emergency_candidates.append((risk_order,value))
             if not emergency_candidates:
                 raise RuntimeError('当前状态不能形成有限有界制动控制，拒绝伪造有效轨迹')
@@ -2475,6 +2536,18 @@ class Planner:
             soft_constraint_violations={key:max(0.,-value) for key,value in accepted['minima'].items()
                                         if key not in ('nonnegative_speed','control_box')},
             geometry_progress='closest_point_eliminated_free_progress')
+        if source_contract_status['maneuver_id'] or registered_execution_forbidden:
+            diagnostics['registered_source_contract']=deepcopy(source_contract_status)
+        if registered_execution_forbidden:
+            diagnostics['hard_constraint_groups'].append('registered_return_contract')
+            diagnostics['minimum_risk_physical_feasibility']=dict(
+                feasible=accepted['physical_safety_for_minimum_risk'],
+                response_available=accepted['minimum_risk_response_available'],
+                violation=(accepted['physical_violation_for_minimum_risk']
+                    if accepted['minimum_risk_response_available'] else None),
+                scope='original_physical_constraints_excluding_registration_status_only;not_execution_permission')
+            diagnostics['braking_risk_order_fields'][0]='not_physical_safety_excluding_registration_status'
+            diagnostics['braking_risk_order_fields'][-1]='physical_constraint_deficit_excluding_registration_status'
         if borrowing_contract is not None:
             contract=deepcopy(borrowing_contract)
             contract['execution_admitted']=bool(accepted['safety_feasible'] and not accepted['is_brake']

@@ -375,12 +375,25 @@ class ExecutionResponseConstraints:
             self.departure_center_chart_supported=bool(LineString(chart).is_simple)
         required=config.get('interplan',{}).get('require_execution_model',False)
         if type(required) is not bool:raise ValueError('require_execution_model must be boolean')
+        from .interplan_contract_status import registered_contract_status
+        contract=borrowing.get('contract') if isinstance(borrowing,dict) else None
+        def registration_hint(value):
+            return isinstance(value,dict) and (bool(value.get('registration')) or any(
+                value.get(key) is True for key in ('active','committed','already_committed','available')))
+        hinted=any(registration_hint(value) for value in (contract,
+            scene.diagnostics.get('interplan_borrowing'),scene.diagnostics.get('interplan_borrowing_proposal')))
+        strict=(required and config.get('interplan',{}).get('temporary_oncoming_borrowing',{}).get('enabled') is True
+            or 'interplan_borrowing_observed_state' in scene.diagnostics or hinted)
+        self.source_contract_status=registered_contract_status(scene,contract=contract,require_source_bound=bool(strict))
+        self.registered_execution_forbidden=self.source_contract_status['normal_execution_forbidden']
+        self._registered_contract_evidence=bool(self.source_contract_status['maneuver_id'] or self.registered_execution_forbidden)
         model=scene.diagnostics.get('interplan_execution_model')
         self.enabled=model is not None
         if not self.enabled:
             if required:raise ValueError('Official interPlan execution model is required for this source')
             self.status=dict(enabled=False,status='not_bound',official_execution_validated=False,
                 reason='independent_core_input_not_bound_to_official_controller')
+            if self._registered_contract_evidence:self.status['source_contract_status']=deepcopy(self.source_contract_status)
             return
         from .interplan_execution import forecast_from_reference,forecast_rear_reference,validate_execution_profile
         self.forecast=forecast_from_reference;self.preview=forecast_rear_reference
@@ -404,6 +417,7 @@ class ExecutionResponseConstraints:
         self.status=dict(enabled=True,status='source_bound',official_execution_validated=False,
             source_frame_id=scene.frame_id,source_time=float(scene.time),
             scope='conditional_controller_forecast_and_terminal_braking_contingency;not_observed_future')
+        if self._registered_contract_evidence:self.status['source_contract_status']=deepcopy(self.source_contract_status)
 
     @staticmethod
     def _known_stationary(actor):
@@ -575,6 +589,10 @@ class ExecutionResponseConstraints:
         polygons=shapely.polygons(self.vertices(states,length,width));samples=self._samples(times)
         groups=dict(road=signed_body_road_clearance(polygons,self.road,self.boundary),
             domain=self.potential.domain_clearance(states[:,:2])[0]-body_extra)
+        if self.registered_execution_forbidden:
+            # Expiry cannot certify execution, even when the physical response
+            # is useful for minimum-risk braking inside the retained corridor.
+            groups['registered_return_contract']=np.full(len(states),-1.)
         if self.departure_center_local is not None:
             raw,coverage=self._departure_center_margins(states,body_extra)
             tolerance=float(self.mpc.get('body_constraint_tolerance_m',.001))
@@ -753,8 +771,11 @@ class ExecutionResponseConstraints:
                     candidates.append(dict(minima={'stop_tail_certification':-1.},forecast=None,reference=None,
                         reserve={'supported':False,'reason':'candidate_stop_reference_not_supported:'+type(exc).__name__},
                         policy=policy,horizon_steps=None,offset_s=float(times[-1]),future_collision_evidence={}))
-            tail=min(candidates,key=lambda value:(min(value['minima'].values())< -float(self.mpc.get('body_constraint_tolerance_m',.001)),
-                max(0.,-min(value['minima'].values())),value['policy']))
+            def tail_rank(value):
+                physical=[margin for key,margin in value['minima'].items() if key!='registered_return_contract']
+                return (min(physical)<-float(self.mpc.get('body_constraint_tolerance_m',.001)),
+                    max(0.,-min(physical)),value['policy'])
+            tail=min(candidates,key=tail_rank)
             for key,value in tail['minima'].items():minima[key]=min(minima.get(key,1e6),value)
         candidate=_ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing,return_brackets)
         if departure_diagnostic is not None:
@@ -768,6 +789,9 @@ class ExecutionResponseConstraints:
                 evidence['analytic_remaining_displacement_bound_m']=tail_evidence['analytic_remaining_displacement_bound_m']
             candidate.departure_center_evidence=evidence
             candidate.feasible=bool(candidate.feasible and evidence['raw_minimum_m']>=0.
+                and evidence['reference_coverage_minimum_m']>=0.)
+            candidate.physical_feasible_without_registered_contract=bool(
+                candidate.physical_feasible_without_registered_contract and evidence['raw_minimum_m']>=0.
                 and evidence['reference_coverage_minimum_m']>=0.)
         return candidate
 
@@ -783,11 +807,15 @@ class _ExecutionCandidate:
         self.valid=bool(np.isfinite(self.values).all() and np.min(forecast['rear_states'][:,3])>=-1e-8
             and (tail is None or tail['forecast'] is None or np.min(tail['forecast']['rear_states'][:,3])>=-1e-8))
         tolerances=np.asarray([self.constraint_tolerance(name) for name in self.names])
-        self.feasible=bool(self.valid and np.all(self.values>=-tolerances)
-            and np.all(engine.potential.domain_contains(states[1:,:2])))
+        domain_valid=bool(np.all(engine.potential.domain_contains(states[1:,:2])))
+        self.feasible=bool(self.valid and np.all(self.values>=-tolerances) and domain_valid)
+        physical=np.asarray([name!='registered_return_contract' for name in self.names])
+        self.physical_feasible_without_registered_contract=bool(self.valid
+            and np.all(self.values[physical]>=-tolerances[physical]) and domain_valid)
+        self.physical_violation_without_registered_contract=float(max(0.,-float(np.min(self.values[physical]))))
 
     def constraint_tolerance(self,name):
-        if name=='borrowing_source_return_deadline':return 0.
+        if name in ('borrowing_source_return_deadline','registered_return_contract'):return 0.
         key=('speed_numerical_tolerance_mps' if name in ('speed_limit','borrowing_speed_lower','borrowing_speed_upper')
              else 'body_constraint_tolerance_m')
         return float(self.engine.mpc.get(key,.0001 if key=='speed_numerical_tolerance_mps' else .001))
@@ -829,6 +857,10 @@ class _ExecutionCandidate:
             actual_future_claim=False,official_controller_modified=False)
         if hasattr(self,'departure_center_evidence'):
             result['source_departure_center']=self.departure_center_evidence
+        if self.engine._registered_contract_evidence:
+            result.update(physical_feasible_without_registered_contract=self.physical_feasible_without_registered_contract,
+                physical_violation_without_registered_contract=self.physical_violation_without_registered_contract,
+                physical_scope='existing_controller_response_constraints_excluding_registration_status_only;not_borrowing_legality')
         return result
 
     def validation(self):
@@ -988,10 +1020,17 @@ class _UnavailableExecutionCandidate:
         self.engine=engine;self.reason=reason;self.count=count
         self.names=['forecast_supported'];self.values=np.array([-1.])
         self.minima={'forecast_supported':-1.};self.feasible=False;self.valid=False
+        self.physical_feasible_without_registered_contract=False
+        self.physical_violation_without_registered_contract=None
 
     def diagnostics(self):
-        return dict(self.engine.status,status='candidate_infeasible',official_execution_validated=False,
+        result=dict(self.engine.status,status='candidate_infeasible',official_execution_validated=False,
             reason=self.reason,minimum_by_group=self.minima,actual_future_claim=False)
+        if self.engine._registered_contract_evidence:
+            result.update(physical_feasible_without_registered_contract=False,
+                physical_violation_without_registered_contract=None,
+                physical_scope='controller_response_unavailable;no_physical_or_registration_certificate')
+        return result
 
     def linearize(self,nominal_local_sensitivity):
         return np.zeros((1,np.asarray(nominal_local_sensitivity).shape[-1]))
