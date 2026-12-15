@@ -79,6 +79,12 @@ class BorrowingResult:
     revision: int = 0
 
 
+@dataclass(frozen=True)
+class _GeneratedPathStations:
+    path_key: tuple
+    stations: np.ndarray
+
+
 def _polygon(lane):
     return Polygon(np.asarray(lane.polygon, float))
 
@@ -300,12 +306,15 @@ class BorrowingManager:
             result.append(dict(actor=actor, s=float(s), d=float(d), along=float(along), across=float(across)))
         return sorted(result, key=lambda row: row['s']-row['along'])
 
-    def _path(self, scene, route, out_end, pass_end, return_end, offset):
+    def _path(self, scene, route, out_end, pass_end, return_end, offset, *, with_source_stations=False):
         ego_s, d0, heading = project_polyline(scene.ego.position, route, heading=scene.ego.heading)
         start = initial_lateral_state(scene, route, ego_s, d0, heading)
-        return self._path_from_boundary(route,ego_s,start,out_end,pass_end,return_end,offset)
+        if not with_source_stations:
+            return self._path_from_boundary(route,ego_s,start,out_end,pass_end,return_end,offset)
+        return self._path_from_boundary(route,ego_s,start,out_end,pass_end,return_end,offset,
+            with_source_stations=True)
 
-    def _path_from_boundary(self,route,ego_s,start,out_end,pass_end,return_end,offset):
+    def _path_from_boundary(self,route,ego_s,start,out_end,pass_end,return_end,offset, *, with_source_stations=False):
         """Pure geometry for an actual or explicitly modelled boundary."""
         total = polyline_lengths(route)[-1]
         ss = spatial_samples(max(0., ego_s-10.), min(total, return_end+25.), .35,
@@ -320,27 +329,57 @@ class BorrowingManager:
         returning = (ss >= pass_end)&(ss <= return_end)
         dd[returning] = quintic_offsets(ss[returning]-pass_end, return_end-pass_end,
             (offset, 0., 0.), (0., 0., 0.))
-        return clean_polyline(_offset_world(route, ss, dd))
+        raw=_offset_world(route, ss, dd)
+        path=clean_polyline(raw)
+        if not with_source_stations:return path
+        kept=np.r_[True,np.linalg.norm(np.diff(raw,axis=0),axis=1)>1e-7]
+        stations=ss[kept].copy();stations.setflags(write=False)
+        return path,_GeneratedPathStations((path.shape,path.dtype.str,path.tobytes()),stations)
 
-    def _geometry_ok(self, scene, path, allowed, obstacles):
+    def _geometry_ok(self, scene, path, allowed, obstacles, *, source_stations=None, permission_end_s=None):
         headings,_,_=self._body_geometry(scene,path)
         es = project_polyline(scene.ego.position, path)[0]
         arc = polyline_lengths(path)
         indices = np.flatnonzero(arc >= es-1e-5)
+        permission_indices=indices
+        if source_stations is not None or permission_end_s is not None:
+            if (not isinstance(source_stations,_GeneratedPathStations)
+                    or source_stations.path_key!=(path.shape,path.dtype.str,path.tobytes())
+                    or isinstance(permission_end_s,(bool,np.bool_))
+                    or not isinstance(permission_end_s,(int,float)) or not math.isfinite(permission_end_s)):
+                raise ValueError('Prepare permission cutoff needs matching generated path stations')
+            stations=source_stations.stations
+            if (stations.shape!=(len(path),) or not np.isfinite(stations).all()
+                    or np.any(np.diff(stations)<=0.) or not stations[0]<=permission_end_s<=stations[-1]):
+                raise ValueError('Prepare permission cutoff has no generated source coverage')
+            # Include the first node beyond the exact cutoff: no unsampled
+            # permission seam is admitted between two original path nodes.
+            last=min(len(path)-1,int(np.searchsorted(stations,permission_end_s,side='left')))
+            permission_indices=indices[indices<=last]
         bodies = [Polygon(rectangle_corners(path[i], headings[i], scene.ego.length, scene.ego.width)) for i in indices]
         native_road=allowed.intersection(scene.drivable)
-        if any(not covers_at_coordinate_precision(native_road,Point(path[i])) for i in indices):
+        if any(not covers_at_coordinate_precision(native_road,Point(path[i])) for i in permission_indices):
             self._geometry_failure=dict(reason='reference_centre_outside_native_permission')
             return False
         road = native_road.buffer(.001)
+        if source_stations is not None:
+            if any(not covers_at_coordinate_precision(scene.drivable,Point(path[i])) for i in indices):
+                self._geometry_failure=dict(reason='reference_centre_outside_physical_road')
+                return False
+            physical_road=scene.drivable.buffer(.001)
+        permission_set=set(permission_indices)
         # An explicitly noncrossable physical marking cannot be overridden by
         # an interPlan virtual/unknown divider permission.
         lines = [LineString(edge['points']) for lane in scene.lanes for edge in lane.boundaries
             if not edge.get('crossable', True) and edge.get('kind') not in ('virtual_lane_boundary','virtual_connection')
             and len(edge.get('points', [])) >= 2]
         blockers = [actor_shape(row['actor']).buffer(self.p['body_clearance_m']) for row in obstacles]
-        for body in bodies:
-            if not road.covers(body):
+        for i,body in zip(indices,bodies):
+            if source_stations is not None and not physical_road.covers(body):
+                self._geometry_failure=dict(reason='physical_road',outside_area=float(body.difference(physical_road).area),
+                    body=list(body.exterior.coords))
+                return False
+            if i in permission_set and not road.covers(body):
                 self._geometry_failure=dict(reason='road',outside_area=float(body.difference(road).area),
                     body=list(body.exterior.coords))
                 return False
@@ -348,6 +387,15 @@ class BorrowingManager:
                 self._geometry_failure=dict(reason='line_or_blocker',body=list(body.exterior.coords))
                 return False
         return True
+
+    def _prepare_geometry_scope(self,source_stations,permission_end_s):
+        stations=source_stations.stations
+        return dict(permission_check_end_source_s=float(permission_end_s),
+            last_permission_sample_source_s=float(stations[min(len(stations)-1,
+                int(np.searchsorted(stations,permission_end_s,side='left')))]),
+            full_path_physical_road_checked=True,full_path_noncrossable_lines_checked=True,
+            full_path_blocker_clearance_m=float(self.p['body_clearance_m']),
+            full_path_speed_cap_checked=True,post_return_tail='guidance_only',execution_certificate=False)
 
     def _body_geometry(self,scene,path,*,boundary_position=None,boundary_heading=None):
         """Integrate body yaw along a centre path; course is not body heading."""
@@ -800,6 +848,7 @@ class BorrowingManager:
                     continue
                 if not registration['borrowed_lane_ids'] and not registration['additional_same_direction_lane_ids']:
                     continue
+            permission_end_s=min(float(polyline_lengths(route)[-1]),return_s+registration['body_margin_m'])
             # Narrowing below selects only the faces needed by one path.
             # Alternative paths may use the validated pool, never the original
             # coarse opposing/same-direction search that contained rejections.
@@ -807,11 +856,13 @@ class BorrowingManager:
             candidate_same_direction=list(registration['additional_same_direction_lane_ids'])
             for offset in offsets:
                 try:
-                    path = self._path(scene, route, out_end, pass_s, return_s, float(offset))
+                    path,source_stations = self._path(scene, route, out_end, pass_s, return_s, float(offset),
+                        with_source_stations=True)
                     cap = self._speed_cap(scene, path)
                 except (ValueError, FloatingPointError):
                     continue
-                if cap is None or not self._geometry_ok(scene, path, corridor, group):
+                if cap is None or not self._geometry_ok(scene, path, corridor, group,
+                        source_stations=source_stations,permission_end_s=permission_end_s):
                     continue
                 # In-lane always wins. A borrowing path must actually occupy
                 # the named opposite lane, not merely a broader map union.
@@ -819,7 +870,8 @@ class BorrowingManager:
                     continue
                 try:
                     narrowed,chosen_corridor,chosen_borrow=self._narrow_registration(scene,registration,path,float(offset))
-                    if not self._geometry_ok(scene,path,chosen_corridor,group):continue
+                    if not self._geometry_ok(scene,path,chosen_corridor,group,
+                            source_stations=source_stations,permission_end_s=permission_end_s):continue
                 except ValueError:continue
                 identity = hashlib.sha256(json.dumps(dict(frame=scene.frame_id, anchor=anchor,
                     ids=[row['actor'].id for row in group], offset=float(offset)), sort_keys=True).encode()).hexdigest()[:20]
@@ -840,6 +892,7 @@ class BorrowingManager:
                         original_outgoing_distance_m=float(original_outgoing),
                         selected_outgoing_distance_m=float(outgoing_distance),
                         completion_extension_m=float(outgoing_distance-original_outgoing)),
+                    prepare_geometry_scope=self._prepare_geometry_scope(source_stations,permission_end_s),
                     candidate_borrowed_lane_ids=candidate_borrowed,
                     candidate_same_direction_lane_ids=candidate_same_direction,
                     candidate_lane_rejections=candidate_rejections,
@@ -1886,9 +1939,21 @@ class BorrowingManager:
         return None
 
     def _alternative_admission(self,scene,predictions,proposal):
-        """Try both sides inside the same permission before waiting for traffic."""
+        """Review finite unregistered outgoing families before waiting."""
         from .borrowing_contract import native_borrowing_corridor
+        if (self.state is not None or proposal.get('already_committed') or proposal.get('committed')
+                or proposal.get('registration_confirmed_by_sdk') is True
+                or proposal.get('request_phase')=='registered_previous_plan'):
+            return None
+        observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        if (isinstance(observed,dict) and observed.get('frame_id')==scene.frame_id
+                and observed.get('time')==scene.time and isinstance(observed.get('state'),dict)
+                and any(observed['state'].get(name) is True for name in ('active','committed','already_committed'))):
+            return None
         registration=proposal['registration']
+        if (registration.get('source_frame_id')!=scene.frame_id
+                or registration.get('source_time')!=scene.time):
+            raise ValueError('Alternative entry geometry must use its current source observation')
         # The actual proposal remains strict. Only optional alternative faces
         # may be discarded; a corrupt selected/source contract is not hidden.
         native_borrowing_corridor(scene.lanes,scene.drivable,registration)
@@ -1903,6 +1968,22 @@ class BorrowingManager:
         route=np.asarray(registration['source_route_points'],float)
         es=project_polyline(scene.ego.position,route)[0]
         obstacles=self._obstacles(scene,route,float(es))
+        entry=float(proposal['entry_s']);current_out=float(proposal['out_end_s'])
+        search=proposal.get('outgoing_geometry_search',{})
+        original_distance=float(search.get('original_outgoing_distance_m',current_out-entry))
+        # Preserve the original offset alternatives first. Only after their
+        # traffic rejection visit the same two vehicle-length extensions that
+        # prepare already reviews, without changing entry/pass/return bounds.
+        outgoing=[current_out]
+        for distance in (min(30.,original_distance+scene.ego.length/2),
+                         min(30.,original_distance+scene.ego.length)):
+            end=entry+distance
+            if end>current_out+1e-7 and end<float(proposal['pass_s']) and end not in outgoing:
+                outgoing.append(end)
+        permission_end=min(float(polyline_lengths(route)[-1]),
+            float(proposal['return_s'])+float(registration.get('body_margin_m',0.)))
+        diagnostic.update(geometry_variant_limit_per_family=6,geometry_variant_limit_total=18,
+            outgoing_family_order_s=list(outgoing),families=[],geometry_variants=0)
         geometry_registration={key:value for key,value in candidate_registration.items()
             if key not in ('maneuver_id','source_frame_id','source_time','phase')}
         key=hashlib.sha256(np.asarray(proposal['traversal_points'],float).tobytes()+
@@ -1911,50 +1992,89 @@ class BorrowingManager:
                  scene.diagnostics.get('previous_control'),scene.rules.get('speed_limit'),
                  [(row['actor'].id,row['actor'].position.tolist(),row['actor'].heading,
                    row['actor'].length,row['actor'].width) for row in obstacles])).encode()+
+            str(('finite_outgoing_families_1',outgoing,self.p['maximum_offset_m'],permission_end)).encode()+
             json.dumps(geometry_registration,sort_keys=True).encode()+
             self._native_geometry_fingerprint(scene)).hexdigest()
         if key!=self._alternative_key:
-            variants=[]
-            offsets=sorted(np.r_[np.arange(-.5,-self.p['maximum_offset_m']-.01,-.25),
-                np.arange(.5,self.p['maximum_offset_m']+.01,.25)],key=abs)
-            for offset in offsets:
-                if abs(offset-proposal['offset_m'])<1e-7:continue
+            self._alternative_key,self._alternative_geometry=key,{}
+        offsets=sorted(np.r_[np.arange(-.5,-self.p['maximum_offset_m']-.01,-.25),
+            np.arange(.5,self.p['maximum_offset_m']+.01,.25)],key=abs)
+        total_index=0
+        for family_index,out_end in enumerate(outgoing):
+            if out_end not in self._alternative_geometry:
+                variants=[]
+                for offset in offsets:
+                    if family_index==0 and abs(offset-proposal['offset_m'])<1e-7:continue
+                    try:
+                        path,support=self._path(scene,route,out_end,proposal['pass_s'],proposal['return_s'],float(offset),
+                            with_source_stations=True)
+                        cap=self._speed_cap(scene,path)
+                    except (ValueError,FloatingPointError):continue
+                    if cap is None or not self._geometry_ok(scene,path,corridor,obstacles,
+                            source_stations=support,permission_end_s=permission_end):continue
+                    variants.append(dict(offset_m=float(offset),out_end_s=float(out_end),
+                        traversal_points=path.tolist(),speed_cap_mps=float(cap),_source_stations=support))
+                    if len(variants)>=6:break
+                self._alternative_geometry[out_end]=variants
+            variants=self._alternative_geometry[out_end]
+            family=dict(out_end_s=float(out_end),geometry_variants=len(variants),traffic_reviews=0)
+            diagnostic['families'].append(family)
+            diagnostic['geometry_variants']+=len(variants)
+            for variant in variants:
+                index=total_index;total_index+=1
+                trial=deepcopy(proposal)
+                # Generated sampling evidence stays in the private geometry
+                # cache. Only plain selected-reference fields enter the RPC.
+                trial.update({name:deepcopy(variant[name]) for name in
+                    ('offset_m','out_end_s','traversal_points','speed_cap_mps')})
+                trial['world_path']=trial['traversal_points']
+                trial['nominal_speed_cap_mps']=trial['speed_cap_mps']
+                trial['minimum_traversal_speed_mps']=self.p['traversal_speed_fraction']*trial['speed_cap_mps']
+                trial['side']='left' if trial['offset_m']>0. else 'right'
+                support=variant['_source_stations']
+                trial['prepare_geometry_scope']=self._prepare_geometry_scope(support,permission_end)
+                trial['outgoing_geometry_search']=dict(search,
+                    policy='finite_original_outgoing_family_after_traffic_rejection',
+                    original_outgoing_distance_m=original_distance,
+                    selected_outgoing_distance_m=float(out_end-entry),
+                    completion_extension_m=float(out_end-entry-original_distance))
                 try:
-                    path=self._path(scene,route,proposal['out_end_s'],proposal['pass_s'],proposal['return_s'],float(offset))
-                    cap=self._speed_cap(scene,path)
-                except (ValueError,FloatingPointError):continue
-                if cap is None or not self._geometry_ok(scene,path,corridor,obstacles):continue
-                variants.append(dict(offset_m=float(offset),traversal_points=path.tolist(),speed_cap_mps=float(cap)))
-                if len(variants)>=6:break
-            self._alternative_key,self._alternative_geometry=key,variants
-        diagnostic['geometry_variants']=len(self._alternative_geometry)
-        for index,variant in enumerate(self._alternative_geometry):
-            trial=deepcopy(proposal);trial.update(deepcopy(variant))
-            trial['world_path']=trial['traversal_points']
-            trial['nominal_speed_cap_mps']=trial['speed_cap_mps']
-            trial['minimum_traversal_speed_mps']=self.p['traversal_speed_fraction']*trial['speed_cap_mps']
-            trial['side']='left' if trial['offset_m']>0. else 'right'
-            try:
-                original=deepcopy(candidate_registration)
-                registration,corridor,borrow=self._narrow_registration(scene,original,np.asarray(trial['traversal_points']),trial['offset_m'])
-            except ValueError:continue
-            trial['registration']=registration
-            trial['borrowed_lane_ids']=registration['borrowed_lane_ids']
-            trial['additional_same_direction_lane_ids']=registration.get('additional_same_direction_lane_ids',[])
-            trial['kind']=('temporary_oncoming_borrow' if trial['borrowed_lane_ids'] else
-                'same_direction_bypass' if trial['additional_same_direction_lane_ids'] else 'inlane_nudge')
-            trial['corridor_wkt']=corridor.wkt;trial['borrow_corridor_wkt']=borrow.wkt
-            if not self._geometry_ok(scene,np.asarray(trial['traversal_points']),corridor,self._obstacles(scene,route,
-                    float(project_polyline(scene.ego.position,route)[0]))):continue
-            identity='borrow_'+hashlib.sha256((proposal['maneuver_id']+str(trial['offset_m'])).encode()).hexdigest()[:20]
-            trial['maneuver_id']=identity;trial['registration']['maneuver_id']=identity
-            trial['registration']['speed_cap_mps']=trial['speed_cap_mps']
-            accepted,gap=self._gap(scene,predictions,trial)
-            if accepted:
-                trial.update(gap_accepted=True,gap=gap,alternative_selected=True,alternative_index=index)
-                trial['alternative_admission'].update(status='selected',selected_index=index)
-                return trial
-        diagnostic['status']=('no_traffic_admissible_alternative' if self._alternative_geometry
+                    original=deepcopy(candidate_registration)
+                    original.update(out_end_s=trial['out_end_s'],speed_cap_mps=trial['speed_cap_mps'])
+                    narrowed,chosen_corridor,borrow=self._narrow_registration(scene,original,
+                        np.asarray(trial['traversal_points']),trial['offset_m'])
+                except ValueError:continue
+                trial['registration']=narrowed
+                trial['borrowed_lane_ids']=narrowed['borrowed_lane_ids']
+                trial['additional_same_direction_lane_ids']=narrowed.get('additional_same_direction_lane_ids',[])
+                trial['kind']=('temporary_oncoming_borrow' if trial['borrowed_lane_ids'] else
+                    'same_direction_bypass' if trial['additional_same_direction_lane_ids'] else 'inlane_nudge')
+                trial['corridor_wkt']=chosen_corridor.wkt;trial['borrow_corridor_wkt']=borrow.wkt
+                if not self._geometry_ok(scene,np.asarray(trial['traversal_points']),chosen_corridor,obstacles,
+                        source_stations=support,permission_end_s=permission_end):continue
+                path_digest=hashlib.sha256(np.asarray(trial['traversal_points'],dtype='<f8').tobytes()).hexdigest()
+                identity=dict(parent=proposal['maneuver_id'],frame_id=scene.frame_id,time=float(scene.time),
+                    out_end_s=trial['out_end_s'],offset_m=trial['offset_m'],path_sha256=path_digest)
+                identity='borrow_'+hashlib.sha256(json.dumps(identity,sort_keys=True,allow_nan=False).encode()).hexdigest()[:20]
+                trial['maneuver_id']=identity;trial['registration']['maneuver_id']=identity
+                trial['observation']=self._observation(scene,trial)
+                trial['hazard_actor_ids']=list(trial['observation']['hazard_actor_ids'])
+                missing=sorted(set(trial['hazard_actor_ids'])-
+                    (set(predictions.actors)&set(predictions.trajectories)))
+                if missing:
+                    family.setdefault('prediction_scope_rejections',[]).append(dict(index=index,missing_actor_ids=missing))
+                    if hasattr(self,'_gap_rejection_kinds'):
+                        self._gap_rejection_kinds.append('alternative_prediction_scope_not_covered')
+                    continue
+                family['traffic_reviews']+=1
+                accepted,gap=self._gap(scene,predictions,trial)
+                if accepted:
+                    trial.update(gap_accepted=True,gap=gap,alternative_selected=True,alternative_index=index)
+                    trial['alternative_admission']=deepcopy(diagnostic)
+                    trial['alternative_admission'].update(status='selected',selected_index=index,
+                        selected_family_index=family_index,selected_out_end_s=float(out_end))
+                    return trial
+        diagnostic['status']=('no_traffic_admissible_alternative' if diagnostic['geometry_variants']
             else 'no_valid_alternative_geometry')
         return None
 
