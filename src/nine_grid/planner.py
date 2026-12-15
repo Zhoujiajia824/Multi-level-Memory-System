@@ -508,8 +508,32 @@ class Planner:
         departure_hold=(approach.get('departure_hold') if isinstance(approach,dict)
             and approach.get('frame_id')==scene.frame_id and approach.get('time')==scene.time else None)
         native_hold=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+        native_hold_bound=bool(isinstance(native_hold,dict) and native_hold.get('frame_id')==scene.frame_id
+            and not isinstance(native_hold.get('time'),(bool,np.bool_)) and native_hold.get('time')==scene.time
+            and isinstance(native_hold.get('state'),dict))
         native_hold=(native_hold.get('state',{}) if native_hold.get('frame_id')==scene.frame_id
             and native_hold.get('time')==scene.time else {})
+        fixed_hold_chart=None
+        fixed_hold_binding=(approach.get('departure_hold_binding') if isinstance(approach,dict)
+            and approach.get('schema')=='interplan-source-approach-1'
+            and approach.get('frame_id')==scene.frame_id and not isinstance(approach.get('time'),(bool,np.bool_))
+            and approach.get('time')==scene.time and approach.get('permission')=='none' else None)
+        if (self.config.get('platform')=='interplan' and self.borrowing is not None and self.borrowing.enabled
+                and self.borrowing.state is None and native_hold_bound and not registered_execution_forbidden
+                and all(native_hold.get(key) is None or native_hold.get(key) is False
+                    for key in ('active','committed','already_committed','physical_borrow_started','observed_return_complete'))
+                and isinstance(fixed_hold_binding,dict)
+                and (self.borrowing.departure_hold is None or self.borrowing.departure_hold==fixed_hold_binding)
+                and (_brake_only or borrowing_selection is None or not borrowing_selection.diagnostics.get('gap_accepted'))):
+            from .departure_hold import qualified_hold_chart
+            fixed_hold_chart=qualified_hold_chart(scene,fixed_hold_binding)
+        if fixed_hold_chart is not None and not isinstance(departure_hold,dict):
+            # Geometry for minimum-risk braking is independent of the
+            # stronger current-stop witness required for normal approach.
+            departure_hold=dict(schema='interplan-source-departure-hold-1',frame_id=scene.frame_id,time=float(scene.time),
+                holding_front_world=fixed_hold_binding['holding_front_world'],
+                holding_center_reference_world=fixed_hold_binding['holding_center_reference_world'],
+                geometry_binding_only=True)
         holding_applies=(self.borrowing is not None and self.borrowing.enabled
             and isinstance(departure_hold,dict) and departure_hold.get('schema')=='interplan-source-departure-hold-1'
             and departure_hold.get('frame_id')==scene.frame_id and departure_hold.get('time')==scene.time
@@ -530,19 +554,23 @@ class Planner:
         if (source_staging and not source_staging_unavailable and holding_applies and not departure_hold.get('past_holding_gate')
                 and departure_hold.get('usable_for_staging') is True
                 and departure_hold.get('source_near_gate') is False and staging_stop_bound):
-            from .departure_hold import qualified_hold_chart
-            source_staging_chart=qualified_hold_chart(scene,approach.get('departure_hold_binding'))
+            source_staging_chart=fixed_hold_chart
         if source_staging and source_staging_chart is None and not _brake_only:
             result=self.emergency_brake(scene,predictions,'原车道等待点缺少当前路线次序的唯一局部绑定',answer)
+            holding_evidence=dict(departure_hold or {});holding_evidence.update(result.diagnostics.get('source_departure_holding') or {})
+            holding_evidence.setdefault('virtual_line_applied',False)
+            holding_evidence.update(forward_recovery_available=False,qualification_rejection='unqualified_current_staging_chart')
             result.diagnostics.update(safety_feasible=False,execution_mode='emergency_unverified',emergency=True,
-                source_departure_holding=dict(departure_hold or {},virtual_line_applied=False,
-                    forward_recovery_available=False,qualification_rejection='unqualified_current_staging_chart'))
+                source_departure_holding=holding_evidence)
             return result
         if holding_applies and departure_hold.get('past_holding_gate') and not _brake_only:
             result=self.emergency_brake(scene,predictions,'已失去完整出道等待空间，按当前实际状态最小风险制动',answer)
-            result.diagnostics['source_departure_holding']=dict(departure_hold,virtual_line_applied=False,
-                forward_recovery_available=False)
+            holding_evidence=dict(departure_hold);holding_evidence.update(result.diagnostics.get('source_departure_holding') or {})
+            holding_evidence.setdefault('virtual_line_applied',False);holding_evidence['forward_recovery_available']=False
+            result.diagnostics['source_departure_holding']=holding_evidence
+            result.diagnostics.update(safety_feasible=False,execution_mode='emergency_unverified',emergency=True)
             return result
+        holding_chart=source_staging_chart if source_staging_chart is not None else fixed_hold_chart
         approach_road=None;approach_lane_ids=set()
         if (self.config.get('platform')=='interplan' and isinstance(approach,dict)
                 and approach.get('schema')=='interplan-source-approach-1'
@@ -587,22 +615,24 @@ class Planner:
         start_arc=max(0.,ego_s-20);end_arc=min(full_arc[-1],ego_s+max(120,speed*4))
         global_reference=clean_polyline(world_to_ego(sample_polyline(scene.route,np.linspace(start_arc,end_arc,max(2,int((end_arc-start_arc)/.5)+1))),origin,angle))
         source_staging_world_arc=None
-        if source_staging_chart is not None:
+        if holding_chart is not None:
             # The mission can visit the same native road twice. Use the
             # immutable, occurrence-qualified local chart, never a global
             # nearest projection to reattach a fixed WORLD waiting gate.
-            source_staging_world=np.asarray(source_staging_chart['route_points'],float)
+            source_staging_world=np.asarray(holding_chart['route_points'],float)
             source_staging_world_arc=polyline_lengths(source_staging_world)
             global_reference=clean_polyline(world_to_ego(source_staging_world,origin,angle))
-            start_arc=float(source_staging_chart['global_begin_s'])
+            start_arc=float(holding_chart['global_begin_s'])
             end_arc=start_arc+float(source_staging_world_arc[-1])
         global_arc=polyline_lengths(global_reference)
         if holding_applies and (not LineString(global_reference).is_simple or LineString(global_reference).is_ring):
             if source_staging and not _brake_only:
                 result=self.emergency_brake(scene,predictions,'原车道等待点的局部数值参考不唯一',answer)
+                holding_evidence=dict(departure_hold or {});holding_evidence.update(result.diagnostics.get('source_departure_holding') or {})
+                holding_evidence.setdefault('virtual_line_applied',False)
+                holding_evidence.update(forward_recovery_available=False,qualification_rejection='ambiguous_staging_navigation_chart')
                 result.diagnostics.update(safety_feasible=False,execution_mode='emergency_unverified',emergency=True,
-                    source_departure_holding=dict(departure_hold,virtual_line_applied=False,
-                        forward_recovery_available=False,qualification_rejection='ambiguous_staging_navigation_chart'))
+                    source_departure_holding=holding_evidence)
                 return result
             holding_applies=False
             scene.diagnostics['interplan_borrowing_approach']['departure_hold_qualification_rejection']='ambiguous_local_navigation_chart'
@@ -755,9 +785,9 @@ class Planner:
             speed_profile[k]=min(speed_profile[k],np.sqrt(speed_profile[k+1]**2+2*braking*(reference_arc[k+1]-reference_arc[k])))
         stop_s,wait_reason=self._rules(scene,predictions)
         rule_stop_s=stop_s
-        if holding_applies and not departure_hold.get('past_holding_gate'):
-            if source_staging_chart is not None:
-                proposed=float(source_staging_chart['front_global_s'])
+        if fixed_hold_chart is not None or (holding_applies and not departure_hold.get('past_holding_gate')):
+            if holding_chart is not None:
+                proposed=float(holding_chart['front_global_s'])
             else:
                 point=np.asarray(departure_hold['holding_front_world'],float)
                 proposed=float(project_polyline(point,scene.route,previous_s=ego_s,heading=angle)[0])
@@ -772,12 +802,12 @@ class Planner:
                 stop_s=proposed;wait_reason=borrowing_contract.get('rejection') or '等待可完成清障并归回的交通间隙'
         # 规则的弧长始终属于全局导航；不能把换道路径的弧长当成停车线坐标。
         stop_local=None if stop_s is None else stop_s-start_arc
-        if source_staging_chart is not None and stop_local is not None and 0.<=stop_local<=source_staging_world_arc[-1]:
+        if holding_chart is not None and stop_local is not None and 0.<=stop_local<=source_staging_world_arc[-1]:
             stop_local=float(np.interp(stop_local,source_staging_world_arc,global_arc))
         departure_center_local=None
-        if holding_applies and not departure_hold.get('past_holding_gate'):
-            if source_staging_chart is not None:
-                departure_center_local=float(np.interp(source_staging_chart['center_local_s'],source_staging_world_arc,global_arc))
+        if fixed_hold_chart is not None or (holding_applies and not departure_hold.get('past_holding_gate')):
+            if holding_chart is not None:
+                departure_center_local=float(np.interp(holding_chart['center_local_s'],source_staging_world_arc,global_arc))
             else:
                 centre_point=world_to_ego(np.asarray(departure_hold['holding_center_reference_world'],float),origin,angle)
                 departure_center_local=float(project_polyline(centre_point,global_reference)[0])
@@ -2351,7 +2381,7 @@ class Planner:
             brake_arc=polyline_lengths(brake_reference)
             brake_tangents=np.unwrap(np.arctan2(np.gradient(brake_reference[:,1]),np.gradient(brake_reference[:,0])))
             brake_curvature=np.gradient(brake_tangents,brake_arc+np.arange(len(brake_arc))*1e-9)
-            def brake_controls(deceleration,follow_lane):
+            def brake_controls(deceleration,follow_lane,*,constant_service=False):
                 trajectory=[];state=initial.copy();last=previous_control.copy();release_conflicts=[]
                 for step_index in range(n):
                     s,offset,_=project_polyline(state[:2],brake_reference,heading=state[2])
@@ -2361,7 +2391,8 @@ class Planner:
                     feed=np.arctan(wheelbase*kappa/np.sqrt(max(.01,1-(rear*kappa)**2)))
                     target_heading=float(np.interp(s,brake_arc,brake_tangents))-np.arctan(axle_ratio*np.tan(feed))
                     desired_steer=(feed+1.2*float(wrap_angle(target_heading-state[2]))-.3*np.arctan(offset/max(state[3],2.))) if follow_lane else 0.
-                    acceleration=-min(deceleration,1.8*max(0.,state[3]))
+                    acceleration=(-min(deceleration,-min_a) if constant_service
+                        else -min(deceleration,1.8*max(0.,state[3])))
                     release_limit=brake_acceleration_limit(max(0.,state[3]),dt,max_jerk)
                     lower=max(min_a,last[0]-max_jerk*dt,-release_limit)
                     upper=min(max_a,last[0]+max_jerk*dt)
@@ -2386,9 +2417,13 @@ class Planner:
                     commands,execution_recovery=execution_projection(commands)
                     release_conflicts.extend(execution_recovery['recovery_steps'])
                 return commands,release_conflicts
-            for label,deceleration,follow_lane in [('lane_service_brake',min(braking,-min_a),True),
-                    ('lane_maximum_brake',-min_a,True),('heading_maximum_brake',-min_a,False)]:
-                braking_controls,release_conflicts=brake_controls(deceleration,follow_lane)
+            brake_policies=[('lane_service_brake',min(braking,-min_a),True),
+                ('lane_maximum_brake',-min_a,True),('heading_maximum_brake',-min_a,False)]
+            if fixed_hold_chart is not None:
+                brake_policies.append(('fixed_hold_constant_service_brake',min(braking,-min_a),True))
+            for label,deceleration,follow_lane in brake_policies:
+                braking_controls,release_conflicts=brake_controls(deceleration,follow_lane,
+                    constant_service=label=='fixed_hold_constant_service_brake')
                 value=terms(braking_controls,is_brake=True)
                 value['braking_release_conflicts']=release_conflicts
                 if release_conflicts:value['safety_feasible']=False
@@ -2558,8 +2593,9 @@ class Planner:
             'geometry_evaluation_seconds':evaluations['geometry_seconds'],
             'cold_start':cold_start,
             'local_reference':selection.diagnostics,'navigation_goal_arbitration':navigation_goal_arbitration,
-            'source_departure_holding':(dict(departure_hold,virtual_line_applied=bool(holding_applies and not departure_hold.get('past_holding_gate')),
+            'source_departure_holding':(dict(departure_hold,virtual_line_applied=bool(fixed_hold_chart is not None or (holding_applies and not departure_hold.get('past_holding_gate'))),
                 occurrence_chart_qualified=source_staging_chart is not None,
+                fixed_braking_chart_qualified=fixed_hold_chart is not None,
                 raw_center_margin_m=accepted.get('departure_center_raw_margin_m'),
                 numerical_margin_policy='raw_entry_margin_minus_original_body_tolerance;QP_target_zero')
                 if isinstance(departure_hold,dict) else None),
