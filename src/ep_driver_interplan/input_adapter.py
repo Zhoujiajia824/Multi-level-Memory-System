@@ -1567,7 +1567,35 @@ class InterplanInputAdapter:
             assets={"camera_images": []}, diagnostics=diagnostics)
 
 
-def trajectory_rows(plan, current_state, step_s):
+def _validated_plan_stop_reference(plan, scene, step_s):
+    """Validate an explicit C4 desired reference separately from its rollout."""
+    diagnostics=getattr(plan,'diagnostics',{})
+    if not isinstance(diagnostics,dict) or 'interplan_stop_reference' not in diagnostics:
+        return None
+    payload=diagnostics['interplan_stop_reference']
+    holding=diagnostics.get('source_departure_holding')
+    if (not plan.valid or not isinstance(payload,dict) or not isinstance(holding,dict)
+            or diagnostics.get('accepted_initialization_source')!='fixed_hold_constant_service_brake'):
+        raise ValueError('Explicit stop reference must belong to the current C4 holding fallback')
+    gate=payload.get('gate_binding')
+    if not isinstance(gate,dict):
+        raise ValueError('Explicit stop reference lacks its original holding gate')
+    for key in ('holding_front_world','holding_center_reference_world','origin_frame_id','origin_time'):
+        if key not in gate or key not in holding or gate[key]!=holding[key]:
+            raise ValueError('Explicit stop reference and nominal plan holding gates differ')
+    full_chart=gate.get('chart_binding');reported_chart=holding.get('chart_binding')
+    if (not isinstance(full_chart,dict) or not isinstance(reported_chart,dict)
+            or any(key not in full_chart or key not in reported_chart or full_chart[key]!=reported_chart[key]
+                   for key in ('schema','geometry_digest'))):
+        raise ValueError('Explicit stop reference and nominal plan holding chart identities differ')
+    from nine_grid.interplan_stop_reference import validated_stop_reference
+    poses=validated_stop_reference(scene,plan.states,plan.controls,payload,step_s)
+    if poses is None:
+        raise ValueError('Explicit stop reference marker did not provide a reference')
+    return poses
+
+
+def trajectory_rows(plan, current_state, step_s, *, source_scene=None):
     """Convert centre states into exact-time rear-axle trajectory quantities.
 
     Row zero remains the actual observed nuPlan EgoState at the caller.  This
@@ -1585,6 +1613,33 @@ def trajectory_rows(plan, current_state, step_s):
             abs(_wrap(states[0, 2] - source.heading)) > 1e-3 or
             abs(states[0, 3] - np.linalg.norm(source.velocity)) > 1e-3):
         raise ValueError("MPC trajectory is not anchored to the actual current ego state")
+    diagnostics=getattr(plan,'diagnostics',{})
+    if isinstance(diagnostics,dict) and 'interplan_stop_reference' in diagnostics:
+        if source_scene is None:
+            raise ValueError('Explicit stop reference publishing requires its actual source scene')
+        poses=_validated_plan_stop_reference(plan,source_scene,step_s)
+        vehicle=current_state.car_footprint.vehicle_parameters
+        dynamic=current_state.dynamic_car_state
+        actual=dict(source_frame_id=plan.frame_id,source_time=float(plan.time),time_us=int(current_state.time_point.time_us),
+            rear_axle_pose=[float(current_state.rear_axle.x),float(current_state.rear_axle.y),float(current_state.rear_axle.heading)],
+            rear_axle_velocity=_xy(dynamic.rear_axle_velocity_2d).tolist(),
+            rear_axle_acceleration=_xy(dynamic.rear_axle_acceleration_2d).tolist(),
+            tire_steering_angle=float(current_state.tire_steering_angle),tire_steering_rate=float(dynamic.tire_steering_rate),
+            angular_velocity=float(dynamic.angular_velocity),angular_acceleration=float(dynamic.angular_acceleration),
+            vehicle=dict(wheelbase_m=float(vehicle.wheel_base),rear_axle_to_center_m=float(vehicle.rear_axle_to_center),
+                length_m=float(vehicle.length),width_m=float(vehicle.width)))
+        observed=source_scene.diagnostics.get('interplan_execution_model',{}).get('current_state')
+        if (not isinstance(observed,dict) or any(key not in observed or actual[key]!=observed[key] for key in actual)
+                or len(poses)!=len(states)):
+            raise ValueError('Explicit stop reference does not match the actual SDK source state')
+        source_us=actual['time_us'];steering=actual['tire_steering_angle']
+        # Row zero remains the caller's actual EgoState, including its actual
+        # nonzero dynamics.  These later rows are desired controller reference
+        # states; the nominal Plan.states/controls are neither moved nor snapped.
+        return [dict(time_us=source_us+int(round(index*step_s*1e6)),rear_axle_pose=pose.tolist(),
+            rear_axle_velocity=[0.,0.],rear_axle_acceleration=[0.,0.],tire_steering_angle=steering,
+            angular_velocity=0.,angular_acceleration=0.,tire_steering_rate=0.)
+            for index,pose in enumerate(poses[1:],start=1)]
     vehicle = current_state.car_footprint.vehicle_parameters
     rear, wheelbase = float(vehicle.rear_axle_to_center), float(vehicle.wheel_base)
     # State k+1 is the endpoint of control segment k.  Binding its steering

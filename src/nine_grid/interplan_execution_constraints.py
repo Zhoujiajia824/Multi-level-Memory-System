@@ -770,7 +770,7 @@ class ExecutionResponseConstraints:
         return value,dict(position=center,velocity=velocity,acceleration=acceleration,heading=yaw,
             previous_control=previous,source_offset_s=offset,state_origin='modelled_controlled_node1')
 
-    def evaluate(self,nominal_local,*,is_brake=False):
+    def evaluate(self,nominal_local,*,is_brake=False,stop_reference=None,controls=None):
         if not self.enabled:return None
         if self.departure_center_local is not None and not self.departure_center_chart_supported:
             return _UnavailableExecutionCandidate(self,'source_departure_navigation_chart_not_unambiguous',len(nominal_local))
@@ -779,7 +779,31 @@ class ExecutionResponseConstraints:
         self.nominal_horizon=float((len(world)-1)*self.dt)+offset
         from .interplan_execution import ExecutionCandidateError
         try:
-            if not hasattr(self,'modelled_start'):
+            if stop_reference is not None:
+                from .interplan_stop_reference import build_stop_reference
+                # A separate desired signal, never a replacement nominal rollout.
+                # The modelled one-step context inherits source qualification;
+                # it does not construct a future SDK observation or payload.
+                if not is_brake or self.borrowing is not None or self.registered_execution_forbidden:
+                    raise ValueError('Zero stop reference requires qualified ordinary braking')
+                if not hasattr(self,'modelled_start'):
+                    build_stop_reference(self.scene,world,controls,self.dt,stop_reference)
+                else:
+                    from .departure_hold import qualified_hold_chart
+                    if qualified_hold_chart(self.scene,stop_reference) is None:
+                        raise ValueError('Modelled stop reference lost its original fixed holding chart')
+                current=getattr(self,'modelled_start',self.actual)
+                from .interplan_execution import _current
+                rear,vehicle,*_=_current(current,self.profile)
+                reserve=zero_reference_stop_reserve(rear,vehicle,self.profile,self.dt,reference_zero_verified=True)
+                if not reserve['supported']:
+                    return _UnavailableExecutionCandidate(self,'modelled_zero_reference_stop_cone_not_supported',len(world))
+                poses=np.repeat(rear[None,:3],len(world),axis=0)
+                forecast=self.preview(current,poses,self.profile,control_dt_s=self.dt)
+                forecast.update(source_frame_id=self.scene.frame_id,source_time=self.scene.time,
+                    modelled_start_offset_s=offset,actual_future_claim=False,
+                    reference_policy='qualified_source_desired_zero_velocity_rear_pose')
+            elif not hasattr(self,'modelled_start'):
                 forecast=self.forecast(self.scene,world,self.config,self.dt)
             else:
                 poses=world[:,:3].copy();radius=float(self.vehicle['rear_axle_to_center_m'])
@@ -794,6 +818,8 @@ class ExecutionResponseConstraints:
         states,times=self._dense(forecast,offset) if offset else self._dense(forecast)
         departure_diagnostic={} if self.departure_center_local is not None else None
         geometry=self._geometry(states[1:],times[1:],follow_terminal_only=True,diagnostic=departure_diagnostic)
+        prefix_departure_evidence=(None if departure_diagnostic is None else
+            deepcopy(departure_diagnostic['source_departure_center']))
         return_brackets={}
         if not is_brake:
             returning,return_brackets=self._return_deadline_geometry(states[1:],times[1:],details=True)
@@ -820,16 +846,77 @@ class ExecutionResponseConstraints:
                     max(0.,-min(physical)),value['policy'])
             tail=min(candidates,key=tail_rank)
             for key,value in tail['minima'].items():minima[key]=min(minima.get(key,1e6),value)
+        zero_reserve=None;zero_continuation=None;zero_geometry_evidence=None;zero_remaining_evidence=None
+        if stop_reference is not None:
+            # Use exactly the already selected terminal-contingency window,
+            # now under the same zero-reference policy actually published.
+            # No extra horizon or arbitrary stop distance is introduced.
+            steps=None if tail is None else tail['horizon_steps']
+            zero_reserve=dict(supported=False,reason='original_terminal_contingency_window_unavailable')
+            if steps is not None:
+                zero_poses=np.repeat(np.asarray(forecast['rear_states'][-1,:3])[None,:],steps+1,axis=0)
+                zero_forecast=self.preview(self._modelled_state(forecast['rear_states'][-1],
+                    float(forecast['angular_velocity'][-1]),float(forecast['angular_acceleration'][-1])),
+                    zero_poses,self.profile,control_dt_s=self.dt)
+                zero_states,zero_times=self._dense(zero_forecast,float(times[-1]))
+                diagnostic={} if departure_diagnostic is not None else None
+                zero_groups=self._geometry(zero_states[1:],zero_times[1:],diagnostic=diagnostic)
+                if diagnostic is not None:zero_geometry_evidence=deepcopy(diagnostic['source_departure_center'])
+                zero_groups.update(self._actuators(zero_forecast))
+                zero_groups['zero_reference_potential_domain']=np.where(
+                    self.potential.domain_contains(zero_states[1:,:2]),0.,-1.)
+                zero_groups['zero_reference_forecast_valid']=np.asarray([
+                    0. if np.min(zero_forecast['rear_states'][:,3])>=-1e-8 else -1.])
+                for key,value in zero_groups.items():minima[key]=min(minima.get(key,1e6),float(np.min(value)))
+                if diagnostic is not None:
+                    for key in ('raw_minimum_m','reference_coverage_minimum_m'):
+                        departure_diagnostic['source_departure_center'][key]=min(
+                            departure_diagnostic['source_departure_center'][key],diagnostic['source_departure_center'][key])
+                zero_reserve=zero_reference_stop_reserve(zero_forecast['rear_states'][-1],self.vehicle,self.profile,self.dt,
+                    reference_zero_verified=True)
+                zero_continuation=dict(forecast=zero_forecast,offset_s=float(times[-1]),horizon_steps=steps,
+                    terminal_time_s=float(zero_times[-1]),reserve=zero_reserve)
+            minima['zero_reference_stop_invariant']=0. if zero_reserve['supported'] else -1.
+            if zero_reserve['supported']:
+                extra=zero_reserve['body_point_displacement_bound_m']
+                diagnostic={} if departure_diagnostic is not None else None
+                remaining=self._geometry(np.repeat(zero_states[-1:],2,axis=0),np.repeat(zero_times[-1:],2),
+                    body_extra=extra,static_only=True,diagnostic=diagnostic)
+                if diagnostic is not None:zero_remaining_evidence=deepcopy(diagnostic['source_departure_center'])
+                for key,value in remaining.items():minima[key]=min(minima.get(key,1e6),float(np.min(value)))
+                if diagnostic is not None:
+                    for key in ('raw_minimum_m','reference_coverage_minimum_m'):
+                        departure_diagnostic['source_departure_center'][key]=min(
+                            departure_diagnostic['source_departure_center'][key],diagnostic['source_departure_center'][key])
+                    departure_diagnostic['source_departure_center']['analytic_remaining_displacement_bound_m']=extra
+                bound=zero_reserve['acceleration_abs_bound_mps2']
+                minima['acceleration_min']=min(minima['acceleration_min'],-float(self.mpc.get('acceleration_min_mps2',-6.))-bound)
+                minima['acceleration_max']=min(minima['acceleration_max'],float(self.mpc.get('acceleration_max_mps2',3.))-bound)
+                minima['jerk']=min(minima['jerk'],self.dt*(float(self.mpc.get('jerk_abs_max_mps3',8.))-zero_reserve['jerk_abs_bound_mps3']))
         candidate=_ExecutionCandidate(self,world,forecast,states,times,geometry,actuators,minima,tail,timing,return_brackets)
+        if stop_reference is not None:
+            candidate.stop_reference=True;candidate.zero_reference_stop_reserve=zero_reserve
+            candidate.zero_reference_continuation=zero_continuation
+            candidate.desired_rear_poses=poses.copy()
         if departure_diagnostic is not None:
             evidence=deepcopy(departure_diagnostic['source_departure_center'])
-            evidence['prefix_raw_minimum_m']=evidence['raw_minimum_m']
+            evidence['prefix_raw_minimum_m']=prefix_departure_evidence['raw_minimum_m']
             if tail is not None and 'source_departure_center' in tail['future_collision_evidence']:
                 tail_evidence=tail['future_collision_evidence']['source_departure_center']
                 evidence['stop_tail_raw_minimum_m']=tail_evidence['raw_minimum_m']
                 for key in ('raw_minimum_m','reference_coverage_minimum_m'):
                     evidence[key]=min(evidence[key],tail_evidence[key])
                 evidence['analytic_remaining_displacement_bound_m']=tail_evidence['analytic_remaining_displacement_bound_m']
+            if stop_reference is not None:
+                evidence['stop_tail_reference_is_published_stop_policy']=False
+                if tail is not None and 'source_departure_center' in tail['future_collision_evidence']:
+                    evidence['original_terminal_contingency_analytic_remaining_displacement_bound_m']=(
+                        tail['future_collision_evidence']['source_departure_center']['analytic_remaining_displacement_bound_m'])
+                if zero_geometry_evidence is not None:
+                    evidence['zero_reference_continuation_raw_minimum_m']=zero_geometry_evidence['raw_minimum_m']
+                if zero_remaining_evidence is not None:
+                    evidence['zero_reference_remaining_reserve_raw_minimum_m']=zero_remaining_evidence['raw_minimum_m']
+                    evidence['analytic_remaining_displacement_bound_m']=zero_reserve['body_point_displacement_bound_m']
             candidate.departure_center_evidence=evidence
             candidate.feasible=bool(candidate.feasible and evidence['raw_minimum_m']>=0.
                 and evidence['reference_coverage_minimum_m']>=0.)
@@ -867,7 +954,7 @@ class _ExecutionCandidate:
         tail=self.tail
         result=dict(self.engine.status,status='feasible' if self.feasible else 'candidate_infeasible',
             official_execution_validated=self.feasible,
-            reference_is_original_nominal=True,prefix_horizon_s=float(self.times[-1]),
+            reference_is_original_nominal=not getattr(self,'stop_reference',False),prefix_horizon_s=float(self.times[-1]),
             prefix_states_world=np.asarray(self.forecast['states_world']).tolist(),
             prefix_rear_states=np.asarray(self.forecast['rear_states']).tolist(),
             prefix_branch_names=self.forecast['branch_names'],
@@ -900,6 +987,16 @@ class _ExecutionCandidate:
             actual_future_claim=False,official_controller_modified=False)
         if hasattr(self,'departure_center_evidence'):
             result['source_departure_center']=self.departure_center_evidence
+        if getattr(self,'stop_reference',False):
+            result['desired_reference_semantics']='zero_velocity_rear_pose_signal;nominal_physical_rollout_unchanged'
+            if result['contingency'] is not None:result['contingency']['reference_is_published_stop_policy']=False
+            result['zero_reference_stop_reserve']=self.zero_reference_stop_reserve
+            continuation=self.zero_reference_continuation
+            result['zero_reference_continuation']=(None if continuation is None else dict(
+                policy='same_closed_zero_reference_signal',offset_s=continuation['offset_s'],
+                horizon_steps=continuation['horizon_steps'],terminal_time_s=continuation['terminal_time_s'],
+                horizon_source='unchanged_selected_original_terminal_contingency',
+                states_world=np.asarray(continuation['forecast']['states_world']).tolist()))
         if self.engine._registered_contract_evidence:
             result.update(physical_feasible_without_registered_contract=self.physical_feasible_without_registered_contract,
                 physical_violation_without_registered_contract=self.physical_violation_without_registered_contract,
@@ -911,6 +1008,8 @@ class _ExecutionCandidate:
         forecasts=[(self.forecast,0.)]
         if self.tail is not None and self.tail['forecast'] is not None:
             forecasts.append((self.tail['forecast'],self.tail['offset_s']))
+        continuation=getattr(self,'zero_reference_continuation',None)
+        if continuation is not None:forecasts.append((continuation['forecast'],continuation['offset_s']))
         for forecast,offset in forecasts:
             states,times=engine._dense(forecast,offset);samples=engine._samples(times)
             velocities=np.column_stack([np.interp(times-offset,forecast['times'],
@@ -941,10 +1040,11 @@ class _ExecutionCandidate:
     def braking_distance(self):
         distance=float(np.linalg.norm(np.diff(self.forecast['states_world'][:,:2],axis=0),axis=1).sum())
         terminal=float(self.forecast['states_world'][-1,3])
-        if self.tail is not None and self.tail['forecast'] is not None:
-            distance+=float(np.linalg.norm(np.diff(self.tail['forecast']['states_world'][:,:2],axis=0),axis=1).sum())
-            terminal=float(self.tail['forecast']['states_world'][-1,3])
-            if self.tail['reserve']['supported']:distance+=float(self.tail['reserve']['rear_distance_bound_m'])
+        tail=getattr(self,'zero_reference_continuation',None) or self.tail
+        if tail is not None and tail['forecast'] is not None:
+            distance+=float(np.linalg.norm(np.diff(tail['forecast']['states_world'][:,:2],axis=0),axis=1).sum())
+            terminal=float(tail['forecast']['states_world'][-1,3])
+            if tail['reserve']['supported']:distance+=float(tail['reserve']['rear_distance_bound_m'])
         return distance,terminal
 
     def _dense_sensitivity(self,rear_sens,center_sens):
@@ -965,6 +1065,9 @@ class _ExecutionCandidate:
 
     def linearize(self,nominal_local_sensitivity):
         if self._matrix is not None:return self._matrix
+        if getattr(self,'stop_reference',False):
+            # The explicit desired signal is independent of nominal controls.
+            return np.zeros((len(self.names),np.asarray(nominal_local_sensitivity).shape[-1]))
         engine=self.engine
         response=engine.forecast(engine.scene,self.world,engine.config,engine.dt,with_jacobian=True)
         if not np.allclose(response['rear_states'],self.forecast['rear_states'],rtol=0.,atol=1e-8):

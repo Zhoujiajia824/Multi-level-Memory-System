@@ -1447,7 +1447,7 @@ class Planner:
                 'limitation':'物理子步离散复核，不是连续时间碰撞证明；周车未来来自预测'}
 
         actual_evaluation=dict(initial=initial,speed=speed,previous_control=previous_control,local_s0=local_s0,targets=targets,source_projections=source_projections,initial_safety=initial_safety,execution_engine=execution_engine,lead_rear=lead_rear,lead_speed=lead_speed,following_candidates=following_candidates,hard_following_candidates=hard_following_candidates,hard_s0=hard_s0)
-        def terms(controls,is_brake=False,*,evaluation=None):
+        def terms(controls,is_brake=False,*,evaluation=None,zero_stop_reference=False):
             inputs=actual_evaluation if evaluation is None else evaluation
             initial=inputs['initial']
             speed=inputs['speed']
@@ -1850,7 +1850,9 @@ class Planner:
                 hard_row_minima['registered_return_contract']=-1.
                 rows.append(lambda c:np.zeros((1,n*2)))
                 lower.append(np.array([1.]));upper.append(np.array([np.inf]))
-            execution_response=execution_engine.evaluate(states,is_brake=is_brake) if execution_engine is not None else None
+            execution_response=(execution_engine.evaluate(states,is_brake=is_brake,
+                stop_reference=fixed_hold_binding,controls=controls) if zero_stop_reference
+                else execution_engine.evaluate(states,is_brake=is_brake)) if execution_engine is not None else None
             if execution_response is not None:
                 # The reference still satisfies its original physical rows.
                 # Add the actual official-controller response to this SAME QP;
@@ -1989,6 +1991,13 @@ class Planner:
         first_control_scope=bool(fixed_hold_chart is not None and native_hold_bound
             and execution_engine is not None and execution_engine.enabled
             and execution_engine.borrowing is None and not registered_execution_forbidden)
+        def zero_stop_supported(engine):
+            if not first_control_scope or n!=30 or n*dt!=3.:return False
+            from .interplan_execution import _current
+            from .interplan_execution_constraints import zero_reference_stop_reserve
+            rear_state,vehicle,*_=_current(getattr(engine,'modelled_start',engine.actual),engine.profile)
+            return zero_reference_stop_reserve(rear_state,vehicle,engine.profile,dt,
+                reference_zero_verified=True)['supported']
         def first_control_contingency(value):
             """One postsolve publishable C4 check; no new QP row or recursion."""
             if (not first_control_scope or not value['valid'] or not value['safety_feasible']
@@ -2030,12 +2039,17 @@ class Planner:
                         min_a=min_a,max_a=max_a,max_delta=max_delta,max_jerk=max_jerk,max_rate=max_rate,
                         substeps=self.substeps,deceleration=min(braking,-min_a),follow_lane=True,constant_service=True)
                     # Calling the value function does not call this postfilter.
-                    backup=terms(commands,is_brake=True,evaluation=inputs)
+                    backup=terms(commands,is_brake=True,evaluation=inputs,
+                        zero_stop_reference=zero_stop_supported(backup_engine))
                     available=bool(not conflicts and backup['valid'] and backup['safety_feasible']
                         and backup['same_qp_hard_bounds_satisfied'] and backup['dense_validation']['valid'])
                     evidence.update(available=available,reason=None if available else 'first_control_backup_infeasible',
                         nominal_minimum_by_group=backup['minima'],
                         controlled_minimum_by_group=backup['interplan_execution_candidate'].minima,
+                        backup_controller_reference_policy=('qualified_source_desired_zero_velocity_rear_pose'
+                            if getattr(backup['interplan_execution_candidate'],'stop_reference',False)
+                            else 'original_nominal_C4_reference'),
+                        closed_zero_reference=getattr(backup['interplan_execution_candidate'],'stop_reference',False),
                         initial_source_obligations_retained=True,release_conflicts=conflicts,
                         original_prediction_horizon_s=float(predictions.times[-1]))
             checked=dict(value,first_control_contingency=evidence)
@@ -2555,7 +2569,8 @@ class Planner:
             for label,deceleration,follow_lane in brake_policies:
                 braking_controls,release_conflicts=brake_controls(deceleration,follow_lane,
                     constant_service=label=='fixed_hold_constant_service_brake')
-                value=terms(braking_controls,is_brake=True)
+                value=terms(braking_controls,is_brake=True,zero_stop_reference=bool(
+                    label=='fixed_hold_constant_service_brake' and zero_stop_supported(execution_engine)))
                 value['braking_release_conflicts']=release_conflicts
                 if release_conflicts:value['safety_feasible']=False
                 if release_conflicts and registered_execution_forbidden:
@@ -2875,6 +2890,13 @@ class Planner:
             'steering_change_rad':float(controls[0,1]-previous_control[1]),
         }
         result=PlanResult(scene.frame_id,scene.time,True,states,controls,diagnostics=diagnostics)
+        response=accepted.get('interplan_execution_candidate')
+        if getattr(response,'stop_reference',False):
+            from .interplan_stop_reference import build_stop_reference
+            payload=build_stop_reference(scene,states,controls,dt,fixed_hold_binding)
+            if not np.array_equal(np.asarray(payload['rear_poses']),response.desired_rear_poses):
+                raise ValueError('Published desired stop signal differs from the evaluated signal')
+            diagnostics['interplan_stop_reference']=payload
         diagnostics['planning_seconds']=time.perf_counter()-started
         diagnostics['deadline_missed']=diagnostics['planning_seconds']>budget
         return result

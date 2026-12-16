@@ -186,7 +186,7 @@ class EPPlanInterplanPlanner(AbstractPlanner):
         if plan.frame_id != scene.frame_id or abs(plan.time - scene.time) > 1e-8:
             raise ValueError("Numerical result belongs to a different simulation source frame")
         current_state, _ = current_input.history.current_state
-        rows = trajectory_rows(plan, current_state, float(self.config["mpc"]["step_s"]))
+        rows = trajectory_rows(plan, current_state, float(self.config["mpc"]["step_s"]), source_scene=scene)
         states = [current_state]
         vehicle = current_state.car_footprint.vehicle_parameters
         for row in rows:

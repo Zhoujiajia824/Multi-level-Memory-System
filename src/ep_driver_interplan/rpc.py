@@ -97,10 +97,17 @@ def plan_from_packet(value, scene):
     coordinates = value.get("coordinates", "states:world_xy_m;controls:acceleration_mps2_steering_rad")
     if coordinates != "states:world_xy_m;controls:acceleration_mps2_steering_rad":
         raise ValueError("Numerical plan coordinates differ from the scene contract")
-    return PlanResult(frame_id=scene.frame_id, time=scene.time, valid=value["valid"],
-                      states=states, controls=controls, reason=str(value.get("reason", "")),
-                      diagnostics=value.get("diagnostics", {}), version=scene.version,
-                      coordinates=coordinates)
+    plan=PlanResult(frame_id=scene.frame_id, time=scene.time, valid=value["valid"],
+                    states=states, controls=controls, reason=str(value.get("reason", "")),
+                    diagnostics=value.get("diagnostics", {}), version=scene.version,
+                    coordinates=coordinates)
+    if 'interplan_stop_reference' in plan.diagnostics:
+        from .input_adapter import _validated_plan_stop_reference
+        bundle=scene.diagnostics.get('interplan_execution_model')
+        if not isinstance(bundle,dict) or not isinstance(bundle.get('profile'),dict):
+            raise ValueError('Explicit stop reference requires the actual official execution profile')
+        _validated_plan_stop_reference(plan,scene,bundle['profile'].get('control_step_s'))
+    return plan
 
 
 class RpcPipelineClient:
