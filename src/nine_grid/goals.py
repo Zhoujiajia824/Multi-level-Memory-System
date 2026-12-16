@@ -394,7 +394,7 @@ def validate_local_goal(scene, reference, value):
                 continue
         corners = rectangle_corners(world, tangent, scene.ego.length, scene.ego.width)
         body=Polygon(corners)
-        if not (_covers_at_coordinate_precision(scene.drivable,body) if added_native else scene.drivable.covers(body)):
+        if not _covers_at_coordinate_precision(scene.drivable,body):
             continue
         if added_native and not _covers_at_coordinate_precision(borrowing['corridor'],body):
             rejected_reasons.append('目标完整车体超出已登记临时借道与归回走廊')
