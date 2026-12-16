@@ -571,8 +571,10 @@ class Planner:
             # Geometry for minimum-risk braking is independent of the
             # stronger current-stop witness required for normal approach.
             departure_hold=dict(schema='interplan-source-departure-hold-1',frame_id=scene.frame_id,time=float(scene.time),
+                origin_frame_id=fixed_hold_binding['origin_frame_id'],origin_time=fixed_hold_binding['origin_time'],
                 holding_front_world=fixed_hold_binding['holding_front_world'],
                 holding_center_reference_world=fixed_hold_binding['holding_center_reference_world'],
+                chart_binding={key:fixed_hold_binding['chart_binding'][key] for key in ('schema','geometry_digest')},
                 geometry_binding_only=True)
         holding_applies=(self.borrowing is not None and self.borrowing.enabled
             and isinstance(departure_hold,dict) and departure_hold.get('schema')=='interplan-source-departure-hold-1'
