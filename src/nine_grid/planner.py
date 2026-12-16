@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from copy import deepcopy
+from dataclasses import dataclass, replace
 import numpy as np
 import shapely
 from shapely.geometry import Polygon
@@ -285,6 +286,17 @@ def _brake_controls(initial,previous_control,brake_reference,brake_arc,brake_tan
     return commands,release_conflicts
 
 
+@dataclass(frozen=True)
+class _PreparedSourceRole:
+    """Private single-call handoff; never serialized, stored, or shared."""
+    owner: object
+    source: object
+    scene: object
+    predictions: object
+    selection: object
+    brake_only: bool
+
+
 class Planner:
     def __init__(self,config:dict):
         self.config=config
@@ -443,9 +455,62 @@ class Planner:
                     stop_s=proposed;reason=f"向可见高优先级交通对象 {identity} 让行（公开通路首次入口）"
         return stop_s,reason
 
-    def emergency_brake(self,scene,predictions,reason,answer=None):
+    def _source_context_result(self,result,context,source_context):
+        """Return the actual role view used by this solve, before MPC filtering."""
+        if set(context) != {'scene','predictions'}:
+            raise RuntimeError('完整原帧规划没有返回其实际角色感知上下文')
+        source_context.validate(context['scene'])
+        _validate_prediction_input(context['scene'],context['predictions'],self.n*self.dt)
+        return result,context['scene'],context['predictions']
+
+    def solve_with_source(self,scene,predictions,answer=None,*,source_context):
+        """Plan from an explicit complete observation and return its role context."""
+        from .planning_context import prepare_planning_context
+        started=time.perf_counter()
+        # Scope/traffic preparation is the same upstream stage that the
+        # pipeline previously ran before solve(). It must not consume or
+        # enlarge the existing numerical optimizer wall budget.
+        scene=source_context.rebind(scene,reset_borrowing=True)
+        selection=None
+        status=_registered_source_status(scene,self.config)
+        if self.borrowing is not None and not status['normal_execution_forbidden']:
+            proposal=self.borrowing.prepare(scene)
+            if proposal is not None:
+                scene.diagnostics['interplan_borrowing_proposal']=proposal
+                scene.diagnostics['interplan_borrowing_observation']=proposal['observation']
+                scene,predictions=prepare_planning_context(scene,self.config,answer,
+                    existing=predictions,source_context=source_context)
+            selection=self.borrowing.select(scene,predictions,
+                proposal=scene.diagnostics.get('interplan_borrowing_proposal'))
+            if selection is not None:
+                scene.diagnostics['interplan_borrowing']=selection.diagnostics
+        # The final role, rather than its proposal, owns the perception scope.
+        scene,predictions=prepare_planning_context(scene,self.config,answer,
+            existing=predictions,source_context=source_context)
+        preparation=time.perf_counter()-started
+        prepared=_PreparedSourceRole(self,source_context,scene,predictions,selection,False)
+        context={}
+        result=self.solve(scene,predictions,answer,source_context=source_context,
+            _context_out=context,_source_prepared=prepared)
+        resolved=self._source_context_result(result,context,source_context)
+        result.diagnostics['source_role_preparation_seconds']=preparation
+        result.diagnostics['planning_total_with_source_seconds']=time.perf_counter()-started
+        return resolved
+
+    def emergency_brake_with_source(self,scene,predictions,reason,answer=None,*,source_context):
+        started=time.perf_counter()
+        context={}
+        result=self.emergency_brake(scene,predictions,reason,answer,
+            source_context=source_context,_context_out=context)
+        resolved=self._source_context_result(result,context,source_context)
+        result.diagnostics['planning_total_with_source_seconds']=time.perf_counter()-started
+        return resolved
+
+    def emergency_brake(self,scene,predictions,reason,answer=None,*,source_context=None,_context_out=None):
         """执行前重审失败时，从当前物理状态单独生成制动，不借用旧控制。"""
         from dataclasses import replace
+        if source_context is not None:
+            scene=source_context.rebind(scene)
         source_status=_registered_source_status(scene,self.config)
         if source_status['normal_execution_forbidden'] and source_status['retain_registered_geometry']:
             # The immutable current SDK registration supplies only the original
@@ -474,8 +539,17 @@ class Planner:
             scene=replace(scene,diagnostics=diagnostics)
         braking_planner=Planner(self.config)
         # 保留本帧关注带来的实体约束，但制动实例不激活模型目标。
-        scoped, scoped_predictions, _ = planning_view(scene,predictions,self.config,answer)
-        result=braking_planner.solve(scoped,scoped_predictions,None,_brake_only=True)
+        if source_context is None:
+            scoped, scoped_predictions, _ = planning_view(scene,predictions,self.config,answer)
+            prepared=None
+        else:
+            from .planning_context import prepare_planning_context
+            scoped,scoped_predictions=prepare_planning_context(scene,self.config,answer,
+                existing=predictions,source_context=source_context)
+            prepared=_PreparedSourceRole(braking_planner,source_context,scoped,scoped_predictions,None,True)
+        result=braking_planner.solve(scoped,scoped_predictions,None,_brake_only=True,
+            source_context=source_context,_context_out=_context_out,_source_prepared=prepared,
+            _attention_answer=answer if source_context is not None else None)
         result.diagnostics['emergency_request_reason']=str(reason)
         result.diagnostics['emergency_generation']='fresh_current_state_braking'
         if source_status['normal_execution_forbidden'] and isinstance(contract,dict):
@@ -483,8 +557,27 @@ class Planner:
             result.diagnostics['maneuver_completion_feasible']=False
         return result
 
-    def solve(self,scene,predictions,answer=None,*,_brake_only=False):
+    def solve(self,scene,predictions,answer=None,*,_brake_only=False,source_context=None,
+            _context_out=None,_source_prepared=None,_attention_answer=None):
+        if source_context is not None and _source_prepared is None and not _brake_only:
+            result,used_scene,used_predictions=self.solve_with_source(
+                scene,predictions,answer,source_context=source_context)
+            if _context_out is not None:
+                _context_out.clear()
+                _context_out.update(scene=used_scene,predictions=used_predictions)
+            return result
+        if _source_prepared is not None and (
+                type(_source_prepared) is not _PreparedSourceRole
+                or _source_prepared.owner is not self or _source_prepared.source is not source_context
+                or _source_prepared.scene is not scene or _source_prepared.predictions is not predictions
+                or _source_prepared.brake_only is not _brake_only):
+            raise ValueError('完整原帧角色准备结果不属于本次规划调用')
         started=time.perf_counter();p=self.p;n=self.n;dt=self.dt
+        if source_context is not None:
+            # The immutable full observation is owned by the pipeline. Each
+            # planner role has its own diagnostics and final borrowing choice.
+            source_context.validate(scene)
+            scene=replace(scene,diagnostics=deepcopy(scene.diagnostics))
         navsim=self.config.get('platform')=='navsim'
         execution_policy=self.config.get('navsim_execution',{}) if navsim else {}
         postsolve_policy=execution_policy.get('postsolve_safety_policy','enforce')
@@ -519,14 +612,16 @@ class Planner:
         registered_execution_forbidden=source_contract_status['normal_execution_forbidden']
         if registered_execution_forbidden and not _brake_only:
             result=self.emergency_brake(scene,predictions,
-                source_contract_status['reason'],answer)
+                source_contract_status['reason'],answer,
+                source_context=source_context,_context_out=_context_out)
             result.diagnostics['maneuver_completion_feasible']=False
             self.previous=None
             return result
         borrowing_selection=None
         if self.borrowing is not None and not _brake_only:
-            borrowing_selection=self.borrowing.select(scene,predictions,
-                proposal=scene.diagnostics.get('interplan_borrowing_proposal'))
+            borrowing_selection=(_source_prepared.selection if _source_prepared is not None else
+                self.borrowing.select(scene,predictions,
+                    proposal=scene.diagnostics.get('interplan_borrowing_proposal')))
             if borrowing_selection is not None:
                 scene.diagnostics['interplan_borrowing']=borrowing_selection.diagnostics
                 contract=borrowing_selection.diagnostics
@@ -537,13 +632,27 @@ class Planner:
                     # may already be behind the actual borrower. Generate and
                     # audit fresh braking on its existing bounded corridor.
                     result=self.emergency_brake(scene,predictions,
-                        '借道中完整归回间隙失效且无可执行提前归回，重算当前状态制动',answer)
+                        '借道中完整归回间隙失效且无可执行提前归回，重算当前状态制动',answer,
+                        source_context=source_context,_context_out=_context_out)
                     result.diagnostics['interplan_borrowing']=dict(contract,execution_admitted=False)
                     result.diagnostics['maneuver_completion_feasible']=False
                     self.previous=None
                     return result
+        if source_context is not None:
+            from .planning_context import prepare_planning_context
+            # select() can change the authority (including observed completion).
+            # Rebind from the full same-frame source after that final decision;
+            # the normal scope guard remains strict for every filtered input.
+            if _source_prepared is None:
+                scene,predictions=prepare_planning_context(scene,self.config,answer,
+                    existing=predictions,source_context=source_context)
+            _validate_prediction_input(scene,predictions,n*dt)
+            if _context_out is not None:
+                _context_out.clear()
+                _context_out.update(scene=scene,predictions=predictions)
         # 完整输入必须先验明；局部MPC视图不污染模型、检索、反思和独立审计。
-        scene,predictions,object_selection=planning_view(scene,predictions,self.config,answer)
+        scene,predictions,object_selection=planning_view(scene,predictions,self.config,
+            _attention_answer if _brake_only and _attention_answer is not None else answer)
         approach=scene.diagnostics.get('interplan_borrowing_approach')
         departure_hold=(approach.get('departure_hold') if isinstance(approach,dict)
             and approach.get('frame_id')==scene.frame_id and approach.get('time')==scene.time else None)
@@ -598,7 +707,7 @@ class Planner:
                 and departure_hold.get('source_near_gate') is False and staging_stop_bound):
             source_staging_chart=fixed_hold_chart
         if source_staging and source_staging_chart is None and not _brake_only:
-            result=self.emergency_brake(scene,predictions,'原车道等待点缺少当前路线次序的唯一局部绑定',answer)
+            result=self.emergency_brake(scene,predictions,'原车道等待点缺少当前路线次序的唯一局部绑定',answer, source_context=source_context,_context_out=_context_out)
             holding_evidence=dict(departure_hold or {});holding_evidence.update(result.diagnostics.get('source_departure_holding') or {})
             holding_evidence.setdefault('virtual_line_applied',False)
             holding_evidence.update(forward_recovery_available=False,qualification_rejection='unqualified_current_staging_chart')
@@ -606,7 +715,7 @@ class Planner:
                 source_departure_holding=holding_evidence)
             return result
         if holding_applies and departure_hold.get('past_holding_gate') and not _brake_only:
-            result=self.emergency_brake(scene,predictions,'已失去完整出道等待空间，按当前实际状态最小风险制动',answer)
+            result=self.emergency_brake(scene,predictions,'已失去完整出道等待空间，按当前实际状态最小风险制动',answer, source_context=source_context,_context_out=_context_out)
             holding_evidence=dict(departure_hold);holding_evidence.update(result.diagnostics.get('source_departure_holding') or {})
             holding_evidence.setdefault('virtual_line_applied',False);holding_evidence['forward_recovery_available']=False
             result.diagnostics['source_departure_holding']=holding_evidence
@@ -669,7 +778,7 @@ class Planner:
         global_arc=polyline_lengths(global_reference)
         if holding_applies and (not LineString(global_reference).is_simple or LineString(global_reference).is_ring):
             if source_staging and not _brake_only:
-                result=self.emergency_brake(scene,predictions,'原车道等待点的局部数值参考不唯一',answer)
+                result=self.emergency_brake(scene,predictions,'原车道等待点的局部数值参考不唯一',answer, source_context=source_context,_context_out=_context_out)
                 holding_evidence=dict(departure_hold or {});holding_evidence.update(result.diagnostics.get('source_departure_holding') or {})
                 holding_evidence.setdefault('virtual_line_applied',False)
                 holding_evidence.update(forward_recovery_available=False,qualification_rejection='ambiguous_staging_navigation_chart')
@@ -763,7 +872,7 @@ class Planner:
                     self._has_solved=not cold_start
                     # No answer and no active goal make this retry terminal with
                     # respect to semantic fallback; numerical errors still fail.
-                    result=self.solve(original_scene,original_predictions,None)
+                    result=self.solve(original_scene,original_predictions,None, source_context=source_context,_context_out=_context_out)
                     self.goals.events=goal_evidence['events']+self.goals.events
                     result.diagnostics.update(goal_state=self.goals.diagnostics(),goal_events=self.goals.events,
                         semantic_enabled=False,active_goal=False,
@@ -774,7 +883,7 @@ class Planner:
                     result.diagnostics['planning_seconds']=time.perf_counter()-started
                     result.diagnostics['deadline_missed']=result.diagnostics['planning_seconds']>result.diagnostics['deadline_budget_seconds']
                     return result
-                result=self.emergency_brake(scene,predictions,'目标几何连接失效：'+str(error))
+                result=self.emergency_brake(scene,predictions,'目标几何连接失效：'+str(error), source_context=source_context,_context_out=_context_out)
                 result.diagnostics['goal_state']=self.goals.diagnostics()
                 result.diagnostics['goal_events']=self.goals.events
                 return result
@@ -999,7 +1108,7 @@ class Planner:
                 progress_jerk=float(borrowing_contract.get('traversal_jerk_mps3',3.5)))
             if not borrowing_seed_timing['feasible']:
                 result=self.emergency_brake(original_scene,original_predictions,
-                    '通过时序与当前执行状态不可达：'+str(borrowing_seed_timing['reason']),answer)
+                    '通过时序与当前执行状态不可达：'+str(borrowing_seed_timing['reason']),answer, source_context=source_context,_context_out=_context_out)
                 result.diagnostics['borrowing_timing']=borrowing_seed_timing
                 return result
             from .borrowing_timing import (validate_timing_clock,sample_timing_clock,timing_source_status,
@@ -1012,7 +1121,7 @@ class Planner:
                     chart=bounded_return_geometry(return_wrapper,borrowing_clock,borrowing_contract['registration'],scene,self.config,
                         borrowing_timing['station_anchor_s']+max(borrowing_timing['upper_s']))
                 except TimingCoverageError as error:
-                    result=self.emergency_brake(original_scene,original_predictions,'有界归回缺少合法源车道尾覆盖：'+str(error),answer)
+                    result=self.emergency_brake(original_scene,original_predictions,'有界归回缺少合法源车道尾覆盖：'+str(error),answer, source_context=source_context,_context_out=_context_out)
                     self.previous=None
                     return result
                 borrowing_timing_points=world_to_ego(chart['points'],origin,angle)
@@ -1020,7 +1129,7 @@ class Planner:
                 clock_status=timing_source_status(borrowing_clock,scene,self.config,borrowing_contract['registration'])
                 if not clock_status['valid']:
                     result=self.emergency_brake(original_scene,original_predictions,
-                        '当前实际状态已超出首次准入时序：'+str(clock_status['reason']),answer)
+                        '当前实际状态已超出首次准入时序：'+str(clock_status['reason']),answer, source_context=source_context,_context_out=_context_out)
                     result.diagnostics['borrowing_timing_source_status']=clock_status
                     self.previous=None
                     return result
@@ -1030,7 +1139,7 @@ class Planner:
                     chart=timing_clock_geometry(borrowing_clock,borrowing_contract['registration'],scene,self.config,
                         borrowing_clock['station_anchor_s']+max(borrowing_timing['upper_s']))
                 except TimingCoverageError as error:
-                    result=self.emergency_brake(original_scene,original_predictions,'首次准入时序缺少合法源车道尾覆盖：'+str(error),answer)
+                    result=self.emergency_brake(original_scene,original_predictions,'首次准入时序缺少合法源车道尾覆盖：'+str(error),answer, source_context=source_context,_context_out=_context_out)
                     self.previous=None
                     return result
                 borrowing_timing_points=world_to_ego(chart['points'],origin,angle)
@@ -1047,7 +1156,7 @@ class Planner:
                 # An already infeasible actuator state is not a reason to
                 # terminate the official scenario or fabricate a speed jump.
                 result=self.emergency_brake(original_scene,original_predictions,
-                    '公开归道准备的制动释放不可达：'+str(error),answer)
+                    '公开归道准备的制动释放不可达：'+str(error),answer, source_context=source_context,_context_out=_context_out)
                 result.diagnostics['navigation_preparation']=dict(feasible=False,error=str(error),
                     policy='fresh_minimum_risk_braking_on_infeasible_observed_state',budget=navigation_budget)
                 self.previous=None
@@ -2876,7 +2985,7 @@ class Planner:
                         'planning_seconds','solver_seconds','qp_seconds','sqp_iterations',
                         'last_qp_residuals','qp_cache_builds','qp_cache_hits')})
                 braking_result=self.emergency_brake(original_scene,original_predictions,
-                    '尚未接纳的清障时序不可执行，保持原车道制动',answer)
+                    '尚未接纳的清障时序不可执行，保持原车道制动',answer, source_context=source_context,_context_out=_context_out)
                 braking_result.diagnostics['rejected_borrowing_candidate']=dict(
                     maneuver_id=contract.get('maneuver_id'),execution_admitted=False,
                     constraint_minima=accepted['minima'],gap=contract.get('gap'),

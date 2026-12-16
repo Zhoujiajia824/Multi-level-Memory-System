@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import time
+from dataclasses import replace
 
 import numpy as np
 
@@ -22,6 +23,7 @@ from nine_grid.models import build_prompt, model_image_paths, parse_answer
 from nine_grid.perception_scope import perception_scene
 from nine_grid.planner_factory import create_planner
 from nine_grid.planning_context import prepare_planning_context
+from nine_grid.planning_source import FrozenPlanningSource
 from nine_grid.prediction import Predictor
 from nine_grid.quality import evaluate
 from nine_grid.representations import DINOExtractor, NineGridBuilder, build_representations, render_goal_overlay
@@ -95,6 +97,51 @@ def _snapshot_signature(scene):
                    interplan_execution_model=scene.diagnostics.get('interplan_execution_model'))
     return hashlib.sha256(json.dumps(plain(payload), sort_keys=True, ensure_ascii=False,
                                      allow_nan=False).encode('utf-8')).hexdigest()
+
+
+def _numeric_prediction_record(predictions):
+    """Replayable numeric evidence without repeated perception/map geometry."""
+    return plain(dict(frame_id=predictions.frame_id,time=predictions.time,
+        version=predictions.version,coordinates=predictions.coordinates,times=predictions.times,
+        actors=predictions.actors,trajectories=predictions.trajectories,
+        diagnostics={key:predictions.diagnostics[key] for key in predictions.actors
+                     if key in predictions.diagnostics},
+        source_frame_extension=predictions.diagnostics.get('source_frame_extension')))
+
+
+def _prediction_context_audit(selected,roles):
+    """Keep selected P compatible; store other numeric bundles only on change."""
+    def digest(value):
+        return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,
+            separators=(',',':'),allow_nan=False).encode('utf-8')).hexdigest()
+    base=digest(_numeric_prediction_record(selected))
+    audit=dict(schema='same-source-role-predictions-1',base='predictions',
+               selected_numeric_sha256=base,roles={},numeric_bundles={})
+    for role,predictions in roles.items():
+        if predictions is None:
+            audit['roles'][role]=dict(available=False)
+            continue
+        if (predictions.frame_id!=selected.frame_id or predictions.time!=selected.time
+                or predictions.version!=selected.version or predictions.coordinates!=selected.coordinates
+                or predictions.diagnostics.get('planning_source_signature')!=
+                   selected.diagnostics.get('planning_source_signature')):
+            raise ValueError('规划角色的预测记录必须绑定同一完整原帧')
+        scope=predictions.diagnostics.get('perception_scope',{})
+        numeric=_numeric_prediction_record(predictions)
+        identity=digest(numeric)
+        audit['roles'][role]=dict(available=True,frame_id=predictions.frame_id,
+            time=predictions.time,version=predictions.version,coordinates=predictions.coordinates,
+            source_signature=predictions.diagnostics.get('planning_source_signature'),
+            source_input_count=predictions.diagnostics.get('planning_source_input_count'),
+            actor_ids=sorted(predictions.actors),numeric_sha256=identity,
+            numeric_reference='selected' if identity==base else identity,
+            perception_scope=dict(selected_input_signature=scope.get('selected_input_signature'),
+                borrowing_scope_authority=scope.get('borrowing_scope_authority'),
+                selected_ids=scope.get('selected_ids'),purpose=scope.get('purpose'),
+                borrowing_hazard_ids=scope.get('borrowing_hazard_ids')))
+        if identity!=base and identity not in audit['numeric_bundles']:
+            audit['numeric_bundles'][identity]=numeric
+    return audit
 
 
 class InterplanPipeline:
@@ -293,6 +340,34 @@ class InterplanPipeline:
         self._append('model_requests', event)
         return answer
 
+    def _planning_context(self,source_context,scene,answer=None,**options):
+        # Keep injected offline dependencies compatible with their original
+        # interface. Formal evaluation uses the source-aware implementation.
+        if self.context_builder is prepare_planning_context:
+            options['source_context']=source_context
+        return self.context_builder(scene,self.config,answer,**options)
+
+    def _role_input(self,planner,source_context,scene,answer=None,*,existing=None,predictor=None):
+        if hasattr(planner,'solve_with_source') and existing is not None:
+            # The source-aware solver prepares its own final role before MPC.
+            # Do not first build another role view merely to discard it there.
+            return scene,existing
+        return self._planning_context(source_context,scene,answer,
+            existing=existing,predictor=predictor)
+
+    @staticmethod
+    def _solve_role(planner,source_context,scene,predictions,answer=None):
+        if hasattr(planner,'solve_with_source'):
+            return planner.solve_with_source(scene,predictions,answer,source_context=source_context)
+        return planner.solve(scene,predictions,answer),scene,predictions
+
+    @staticmethod
+    def _brake_role(planner,source_context,scene,predictions,reason,answer=None):
+        if hasattr(planner,'emergency_brake_with_source'):
+            return planner.emergency_brake_with_source(scene,predictions,reason,answer,
+                source_context=source_context)
+        return planner.emergency_brake(scene,predictions,reason,answer),scene,predictions
+
     def step(self, scene):
         if self.closed:
             raise RuntimeError('interPlan pipeline is closed')
@@ -310,7 +385,9 @@ class InterplanPipeline:
         if self.previous_time is not None and scene.time <= self.previous_time:
             raise ValueError('interPlan source observations must advance in simulation time')
         started = time.perf_counter()
-        timings = {}
+        source_context=FrozenPlanningSource(scene)
+        scene=replace(scene,diagnostics=copy.deepcopy(scene.diagnostics),assets=dict(scene.assets))
+        timings = {'source_freeze_s':time.perf_counter()-started}
         current_index = self.counts['planning_steps']
         capture = Path('captures')/f'{current_index:06d}'
         prepared_predictions=None
@@ -321,7 +398,7 @@ class InterplanPipeline:
             if proposal is not None:
                 scene.diagnostics['interplan_borrowing_proposal']=proposal
                 scene.diagnostics['interplan_borrowing_observation']=proposal['observation']
-                _,prepared_predictions=self.context_builder(scene,self.config,predictor=self.predictor)
+                _,prepared_predictions=self._planning_context(source_context,scene,predictor=self.predictor)
                 selection=borrowing.select(scene,prepared_predictions,proposal=proposal)
                 if selection is not None:
                     scene.diagnostics['interplan_borrowing']=selection.diagnostics
@@ -359,29 +436,33 @@ class InterplanPipeline:
             if self.active_answer is None:
                 self.planner.clear_semantic_guidance()
         tick = time.perf_counter()
-        scoped, predictions = self.context_builder(scene, self.config, self.active_answer,
+        scoped,predictions=self._role_input(self.planner,source_context,scene,self.active_answer,
             predictor=self.predictor,existing=prepared_predictions)
         timings['prediction_s'] = time.perf_counter()-tick
         state_before = _planner_state(self.planner)
         tick = time.perf_counter()
-        plan = self.planner.solve(scoped, predictions, self.active_answer)
+        plan,scoped,predictions=self._solve_role(self.planner,source_context,scoped,predictions,self.active_answer)
         timings['planning_s'] = time.perf_counter()-tick
         if not _executable(plan, scene):
             self.counts['fallback_braking_steps'] += 1
-            plan = self.planner.emergency_brake(scoped, predictions,
-                reason='interPlan candidate is not executable', answer=self.active_answer)
+            plan,scoped,predictions=self._brake_role(self.planner,source_context,scoped,predictions,
+                'interPlan candidate is not executable',self.active_answer)
             if not _executable(plan, scene):
                 raise RuntimeError('interPlan planner did not produce an executable braking trajectory')
         state_after = _planner_state(self.planner)
+        initial_predictions=predictions
         tick = time.perf_counter()
-        base_scene, base_predictions = self.context_builder(scene, self.config, existing=predictions)
-        baseline = self.reference_planner.solve(base_scene, base_predictions, None)
+        base_scene,base_predictions=self._role_input(
+            self.reference_planner,source_context,scene,existing=predictions)
+        baseline,base_scene,base_predictions=self._solve_role(
+            self.reference_planner,source_context,base_scene,base_predictions)
         timings['reference_s'] = time.perf_counter()-tick
         tick = time.perf_counter()
         quality = self.evaluate(scoped, plan, baseline, predictions, self.config)
         timings['quality_s'] = time.perf_counter()-tick
         initial_plan, initial_quality = plan, quality
         reflection = dict(triggered=False, accepted=False)
+        reflection_predictions=None
         valid_score = _finite_score(quality, scene)
         self.counts['quality_invalid'] += int(not valid_score)
         if valid_score and quality.score < self.threshold:
@@ -418,9 +499,11 @@ class InterplanPipeline:
                 _restore_planner(self.planner, state_before)
                 tick = time.perf_counter()
                 try:
-                    revised_scene, revised_predictions = self.context_builder(
-                        scene, self.config, corrected, existing=predictions)
-                    revised = self.planner.solve(revised_scene, revised_predictions, corrected)
+                    revised_scene,revised_predictions=self._role_input(
+                        self.planner,source_context,scene,corrected,existing=predictions)
+                    revised,revised_scene,revised_predictions=self._solve_role(
+                        self.planner,source_context,revised_scene,revised_predictions,corrected)
+                    reflection_predictions=revised_predictions
                     revised_quality = self.evaluate(revised_scene, revised, baseline, revised_predictions, self.config)
                     reflection.update(candidate=revised, quality=revised_quality)
                     accepted = (_certified(revised, revised_quality, scene)
@@ -432,6 +515,7 @@ class InterplanPipeline:
                 timings['reflection_replanning_s'] = time.perf_counter()-tick
                 if accepted:
                     plan, quality = revised, revised_quality
+                    scoped,predictions=revised_scene,revised_predictions
                     self.active_answer = corrected
                     reflection.update(accepted=True, reason='same_frame_non_degrading_replacement')
                     self.counts['reflection_accepted'] += 1
@@ -450,10 +534,16 @@ class InterplanPipeline:
             quality=quality.score if _finite_score(quality, scene) else None,
             internal_quality_is_official_score=False, memory_snapshot_id=self.memory_snapshot_id)
         self.counts['planning_steps'] += 1
+        tick=time.perf_counter()
+        prediction_contexts=_prediction_context_audit(predictions,dict(
+            initial=initial_predictions,reference=base_predictions,
+            reflection_candidate=reflection_predictions))
+        timings['prediction_provenance_s']=time.perf_counter()-tick
         timings['total_wall_s'] = time.perf_counter()-started
         self._append('plans', dict(frame_id=scene.frame_id, time=scene.time,
             initial_plan=initial_plan, selected_plan=plan, initial_quality=initial_quality,
             selected_quality=quality, reference_plan=baseline, predictions=predictions,
+            prediction_contexts=prediction_contexts,
             semantic_answer=self.active_answer, reflection_triggered=reflection['triggered'],
             reflection_accepted=reflection['accepted'], timing=timings))
         self._append('timing', dict(frame_id=scene.frame_id, time=scene.time, **timings))
