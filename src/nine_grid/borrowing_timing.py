@@ -188,7 +188,7 @@ def _clock_profile(encoded):
         progress_tolerance_m=values['progress_tolerance_m'])
 
 
-def make_timing_clock(scene,registration,traversal_points,config,*,speed_cap,minimum_speed,
+def _make_timing_clock_bound(scene,registration,traversal_points,config,*,speed_cap,minimum_speed,
                       progress_acceleration=1.5,progress_jerk=3.5):
     """Bind the unchanged full maneuver curve to its first selected source.
 
@@ -231,8 +231,16 @@ def make_timing_clock(scene,registration,traversal_points,config,*,speed_cap,min
         station_anchor_s=float(project_polyline(position,points,heading=scene.ego.heading)[0]),
         max_duration_s=duration,parameters=values,parameters_sha256=_digest(values),curve_sha256=_digest(profile),
         execution_profile_sha256=execution_hash)
-    validate_timing_clock(header,registration=registration,config=config)
-    return header
+    bound=validate_timing_clock(header,registration=registration,config=config)
+    return header,bound
+
+
+def make_timing_clock(scene,registration,traversal_points,config,*,speed_cap,minimum_speed,
+                      progress_acceleration=1.5,progress_jerk=3.5):
+    """Strict public constructor; the serializable header remains unchanged."""
+    return _make_timing_clock_bound(scene,registration,traversal_points,config,
+        speed_cap=speed_cap,minimum_speed=minimum_speed,
+        progress_acceleration=progress_acceleration,progress_jerk=progress_jerk)[0]
 
 
 def validate_timing_clock(clock,registration=None,config=None):
@@ -298,6 +306,64 @@ def validate_timing_clock(clock,registration=None,config=None):
     return dict(clock=copy.deepcopy(clock),profile=copy.deepcopy(profile),points=points.copy(),station_anchor_s=anchor)
 
 
+class _CandidateClockView:
+    """One fresh candidate's owned inputs; never a registration or cache.
+
+    No mutable clock/profile/registration/config reference is exposed. The
+    original path uses immutable bytes as its storage, including for callers.
+    Current scene membership/geometry is recomputed by each method.
+    """
+    __slots__=('_clock','_profile','_registration','_config','_points','_identity','_profile_identity','_source')
+
+    def __init__(self,clock,bound,registration,config,scene):
+        self._clock=copy.deepcopy(bound['clock']);self._profile=copy.deepcopy(bound['profile'])
+        self._registration=copy.deepcopy(registration);self._config=copy.deepcopy(config)
+        points=np.asarray(bound['points'],dtype=float)
+        self._points=np.frombuffer(points.tobytes(),dtype=points.dtype).reshape(points.shape)
+        self._identity=tuple(_digest(value) for value in (self._clock,self._registration,self._config))
+        self._profile_identity=_digest(self._profile)
+        self._source=(scene.frame_id,float(scene.time))
+        self.assert_inputs(scene,clock,registration,config)
+
+    def _current_source(self,scene):
+        if (isinstance(scene.time,(bool,np.bool_)) or (scene.frame_id,scene.time)!=self._source):
+            raise ValueError('Private candidate clock view belongs to another source')
+
+    def assert_inputs(self,scene,clock,registration,config):
+        self._current_source(scene)
+        if (tuple(_digest(value) for value in (self._clock,self._registration,self._config))!=self._identity
+                or _digest(self._profile)!=self._profile_identity):
+            raise ValueError('Private candidate clock owned data changed during its review')
+        if tuple(_digest(value) for value in (clock,registration,config))!=self._identity:
+            raise ValueError('Private candidate clock inputs changed during its review')
+
+    @property
+    def original_points(self):return self._points
+
+    def sample(self,scene_time,offsets_s):
+        return _sample_timing_clock(self._clock,self._profile,scene_time,offsets_s)
+
+    def source_status(self,scene):
+        self._current_source(scene)
+        return _timing_source_status(self._clock,self._profile,self._points,scene,self._config)
+
+    def completion(self,target_station_s):
+        return _timing_clock_completion(self._clock,self._profile,target_station_s)
+
+    def geometry(self,scene,target_station_s):
+        self._current_source(scene)
+        return _timing_clock_geometry(self._clock,self._points,self._registration,scene,target_station_s)
+
+
+def _make_candidate_clock_view(scene,registration,traversal_points,config,*,speed_cap,minimum_speed,
+                               progress_acceleration=1.5,progress_jerk=3.5):
+    """Strictly construct one fresh header and a separate private review view."""
+    header,bound=_make_timing_clock_bound(scene,registration,traversal_points,config,
+        speed_cap=speed_cap,minimum_speed=minimum_speed,
+        progress_acceleration=progress_acceleration,progress_jerk=progress_jerk)
+    return header,_CandidateClockView(header,bound,registration,config,scene)
+
+
 def sample_timing_clock(clock,scene_time,offsets_s,*,registration=None,config=None):
     """Query the original curve at real age; mark source-only deadline tail.
 
@@ -305,7 +371,12 @@ def sample_timing_clock(clock,scene_time,offsets_s,*,registration=None,config=No
     continuation is usable only after the caller verifies complete source-lane
     return and the existing confirmation hold, including all future bodies.
     """
-    bound=validate_timing_clock(clock,registration,config);profile=bound['profile'];values=clock['parameters']
+    bound=validate_timing_clock(clock,registration,config)
+    return _sample_timing_clock(clock,bound['profile'],scene_time,offsets_s)
+
+
+def _sample_timing_clock(clock,profile,scene_time,offsets_s):
+    values=clock['parameters']
     now=_number(scene_time,'clock current time');age=now-clock['source_time'];offsets=np.asarray(offsets_s,float)
     if offsets.ndim!=1 or not len(offsets) or not np.isfinite(offsets).all() or np.any(offsets<0.):
         raise ValueError('Frozen clock offsets must be finite nonnegative samples')
@@ -346,8 +417,12 @@ def sample_timing_clock(clock,scene_time,offsets_s,*,registration=None,config=No
 
 def timing_source_status(clock,scene,config,registration=None):
     """Check the actual current point against the ORIGINAL time/station band."""
-    from .geometry import project_polyline
     bound=validate_timing_clock(clock,registration,config)
+    return _timing_source_status(clock,bound['profile'],bound['points'],scene,config)
+
+
+def _timing_source_status(clock,profile,points,scene,config):
+    from .geometry import project_polyline
     if scene.frame_id.rsplit(':',1)[0]!=clock['source_frame_id'].rsplit(':',1)[0]:
         raise ValueError('Frozen traversal clock belongs to another episode')
     age=float(scene.time)-clock['source_time']
@@ -356,8 +431,8 @@ def timing_source_status(clock,scene,config,registration=None):
     actual_hash=scene.diagnostics.get('interplan_execution_model',{}).get('profile_sha256')
     if clock['execution_profile_sha256'] is not None and actual_hash!=clock['execution_profile_sha256']:
         raise ValueError('Frozen traversal clock official execution profile changed')
-    sample=sample_timing_clock(clock,scene.time,[0.],registration=registration,config=config)
-    station=float(project_polyline(scene.ego.position,bound['points'],heading=scene.ego.heading)[0])
+    sample=_sample_timing_clock(clock,profile,scene.time,[0.])
+    station=float(project_polyline(scene.ego.position,points,heading=scene.ego.heading)[0])
     speed=float(np.linalg.norm(scene.ego.velocity));origin=clock['station_anchor_s']
     margins=dict(speed_lower=speed-sample['lower_v'][0],speed_upper=sample['upper_v'][0]-speed,
         progress_lower=station-origin-sample['lower_s'][0],progress_upper=origin+sample['upper_s'][0]-station)
@@ -374,7 +449,12 @@ def timing_clock_completion(clock,target_station_s,*,registration=None,config=No
     An already accepted complete source-grid interval retains its original
     arrival time. No caller-dependent re-anchor, reserve or deadline is added.
     """
-    bound=validate_timing_clock(clock,registration,config);profile=bound['profile'];values=clock['parameters']
+    bound=validate_timing_clock(clock,registration,config)
+    return _timing_clock_completion(clock,bound['profile'],target_station_s)
+
+
+def _timing_clock_completion(clock,profile,target_station_s):
+    values=clock['parameters']
     required=max(0.,_number(target_station_s,'clock target station')-clock['station_anchor_s'])
     lower=np.asarray(profile['lower_s']);grid=np.arange(len(lower))*values['dt'];duration=clock['max_duration_s']
     reached=np.flatnonzero(lower>=required)
@@ -433,15 +513,19 @@ def timing_clock_geometry(clock,registration,scene,config,target_station_s):
     This returns geometry, NOT a vehicle-clearance certificate. Both callers
     retain their full-body native-road and source-return/heading checks.
     """
+    bound=validate_timing_clock(clock,registration,config)
+    return _timing_clock_geometry(clock,bound['points'],registration,scene,target_station_s)
+
+
+def _timing_clock_geometry(clock,original,registration,scene,target_station_s):
     from shapely.geometry import Polygon,Point
     from shapely.ops import unary_union
     from .geometry import covers_at_coordinate_precision,polyline_lengths
-    bound=validate_timing_clock(clock,registration,config)
-    points=timing_clock_path(clock,registration,target_station_s,config)
+    points=_source_path_extension(original,registration['source_route_points'],target_station_s)
     ids=set(registration['source_lane_ids'])
     source=unary_union([Polygon(lane.polygon) for lane in scene.lanes if lane.id in ids]).intersection(scene.drivable)
     if source.is_empty:raise TimingCoverageError('Registered source native faces are unavailable')
-    original=bound['points'];extended=len(points)>len(original)
+    extended=len(points)>len(original)
     if extended and not all(covers_at_coordinate_precision(source,Point(point)) for point in points[len(original)-1:]):
         raise TimingCoverageError('Clock geometry extension leaves registered native source faces')
     return dict(points=points,source_geometry=source,source_tail_start_s=float(polyline_lengths(original)[-1]),

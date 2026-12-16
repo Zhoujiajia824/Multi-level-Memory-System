@@ -22,7 +22,8 @@ from .geometry import (actor_shape, clean_polyline, covers_at_coordinate_precisi
 from .quintic_reference import frame_geometry, initial_lateral_state, quintic_offsets, spatial_samples
 from .borrowing_timing import (make_timing_clock,validate_timing_clock,sample_timing_clock,
     timing_source_status,timing_clock_completion,timing_return_geometry,timing_clock_geometry,
-    sample_bounded_return_timing,bounded_return_geometry,TimingCoverageError,TimingActuatorError)
+    sample_bounded_return_timing,bounded_return_geometry,TimingCoverageError,TimingActuatorError,
+    _make_candidate_clock_view)
 from .interplan_contract_status import registered_contract_status
 
 
@@ -1043,11 +1044,12 @@ class BorrowingManager:
         self._geometry_key,self._geometry_proposal=signature,None
         return None
 
-    def _timed_ego(self, scene, proposal, *, slow=False):
+    def _timed_ego(self, scene, proposal, *, slow=False,_clock_view=None):
         if proposal.get('normal_through_allowed') is False and isinstance(proposal.get('timing_clock'),dict):
             return self._bounded_timed_ego(scene,proposal,slow=slow)
         if isinstance(proposal.get('timing_clock'),dict):
-            return self._frozen_timed_ego(scene,proposal,slow=slow)
+            return (self._frozen_timed_ego(scene,proposal,slow=slow) if _clock_view is None else
+                self._frozen_timed_ego(scene,proposal,slow=slow,_clock_view=_clock_view))
         if proposal.get('already_committed'):
             self._last_timed_ego_review=dict(frame_id=scene.frame_id,time=float(scene.time),
                 failure='missing_registered_timing_clock',profile_feasible=False)
@@ -1219,11 +1221,13 @@ class BorrowingManager:
             clock_geometry=path,samples=samples,source_only_extension=geometry['source_only_extension'],
             mapping='bounded_return_current_chart_inside_original_absolute_deadline')
 
-    def _frozen_timed_ego(self,scene,proposal,*,slow=False):
+    def _frozen_timed_ego(self,scene,proposal,*,slow=False,_clock_view=None):
         """Review this geometry on the one original time/station contract."""
         clock=proposal['timing_clock'];registration=proposal['registration']
-        bound=validate_timing_clock(clock,registration,self.config)
-        status=timing_source_status(clock,scene,self.config,registration)
+        immutable=(validate_timing_clock(clock,registration,self.config)['points'] if _clock_view is None
+            else _clock_view.original_points)
+        status=(timing_source_status(clock,scene,self.config,registration) if _clock_view is None
+            else _clock_view.source_status(scene))
         review=dict(frame_id=scene.frame_id,time=float(scene.time),bound='slow' if slow else 'fast',
             remaining_s=clock['max_duration_s']-(float(scene.time)-clock['source_time']),
             profile_feasible=True,failure=None,clock_source_time=clock['source_time'],
@@ -1235,14 +1239,14 @@ class BorrowingManager:
         if float(proposal['speed_cap_mps'])<floor:
             review['failure']='current_reference_cap_below_frozen_traversal_minimum';return None
         path=np.asarray(proposal['traversal_points'],float);arc=polyline_lengths(path)
-        immutable=bound['points']
         same=np.array_equal(path,immutable)
         clock_station=(arc if same else np.asarray(project_polyline(path,immutable)[0],float))
         route=np.asarray(proposal['source_route_points'],float)
         finish=np.asarray(proposal.get('gap_review_end_world',sample_polyline(route,proposal['return_s'])),float)
         end=min(float(arc[-1]),float(project_polyline(finish,path)[0])+(0. if proposal.get('early_return') else scene.ego.length/2))
         target=float(end if same else np.interp(end,arc,clock_station))
-        completion=timing_clock_completion(clock,target,registration=registration,config=self.config)
+        completion=(timing_clock_completion(clock,target,registration=registration,config=self.config)
+            if _clock_view is None else _clock_view.completion(target))
         review.update(required_clock_station_s=target,completion=completion)
         if not completion['feasible']:
             review['failure']='distance_not_reached_within_window';return None
@@ -1251,7 +1255,8 @@ class BorrowingManager:
         dt=float(self.config.get('mpc',{}).get('step_s',.1));stride=max(1,int(round(float(self.p['prediction_step_s'])/dt)))
         step=dt*stride
         times=np.unique(np.r_[np.arange(0.,duration,step),duration])
-        band=self._frozen_reference_samples(scene,proposal,times)
+        band=(self._frozen_reference_samples(scene,proposal,times) if _clock_view is None
+            else self._frozen_reference_samples(scene,proposal,times,_clock_view=_clock_view))
         if band is None:
             review['failure']=self._frozen_band_failure;return None
         stations=band['lower_stations'] if slow else band['upper_stations']
@@ -1261,26 +1266,29 @@ class BorrowingManager:
             current_reference_mapping=band['mapping'],earliest_absolute_completion_s=completion['absolute_elapsed_s'])
         return times,points,yaw,stations
 
-    def _frozen_reference_samples(self,scene,proposal,times):
+    def _frozen_reference_samples(self,scene,proposal,times,*,_clock_view=None):
         """Map the original band to this reference without endpoint clamping."""
         clock=proposal['timing_clock'];registration=proposal['registration']
-        bound=validate_timing_clock(clock,registration,self.config)
+        immutable=(validate_timing_clock(clock,registration,self.config)['points'] if _clock_view is None
+            else _clock_view.original_points)
         path=np.asarray(proposal['traversal_points'],float)
-        samples=sample_timing_clock(clock,scene.time,times,registration=registration,config=self.config)
+        samples=(sample_timing_clock(clock,scene.time,times,registration=registration,config=self.config)
+            if _clock_view is None else _clock_view.sample(scene.time,times))
         low=clock['station_anchor_s']+np.asarray(samples['lower_s'],float)
         high=clock['station_anchor_s']+np.asarray(samples['upper_s'],float)
         needed_low=float(np.min(np.minimum(low,high)));needed_high=float(np.max(np.maximum(low,high)))
         try:
-            geometry=timing_clock_geometry(clock,registration,scene,self.config,needed_high)
+            geometry=(timing_clock_geometry(clock,registration,scene,self.config,needed_high)
+                if _clock_view is None else _clock_view.geometry(scene,needed_high))
         except TimingCoverageError as exc:
             self._frozen_band_failure='registered_source_tail_coverage:'+str(exc);return None
-        chart=geometry['points'];same=np.array_equal(path,bound['points'])
+        chart=geometry['points'];same=np.array_equal(path,immutable)
         if geometry['source_only_extension']:
             original_length=float(polyline_lengths(path)[-1])
             scale=max(1.,float(np.max(np.abs(path[-1]))));epsilon=16.*float(np.spacing(scale))
-            if float(np.linalg.norm(path[-1]-bound['points'][-1]))>epsilon:
+            if float(np.linalg.norm(path[-1]-immutable[-1]))>epsilon:
                 self._frozen_band_failure='current_reference_has_no_verified_clock_source_tail_join';return None
-            path=(chart if same else clean_polyline(np.vstack((path,chart[len(bound['points']):]))))
+            path=(chart if same else clean_polyline(np.vstack((path,chart[len(immutable):]))))
             headings,_,_=self._body_geometry(scene,path)
             lengths=polyline_lengths(path)
             # A native bracketing vertex supplies interpolation coverage; its
@@ -1367,13 +1375,18 @@ class BorrowingManager:
             for point,heading in zip(points[legal],yaw[legal])]
 
     def _gap(self, scene, predictions, proposal):
+        clock_view=None
+        def reviewed(accepted,diagnostic):
+            if clock_view is not None:
+                clock_view.assert_inputs(scene,proposal['timing_clock'],proposal['registration'],self.config)
+            return accepted,diagnostic
         if isinstance(proposal.get('registration'),dict):
             already=bool(self.state is not None or proposal.get('already_committed'))
             if already:
                 clock=proposal.get('timing_clock')
                 if not isinstance(clock,dict) or proposal.get('timing_clock_observation_missing'):
                     if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('missing_registered_timing_clock')
-                    return False,dict(reason='missing_registered_timing_clock',timing_failure='missing_registered_timing_clock')
+                    return reviewed(False,dict(reason='missing_registered_timing_clock',timing_failure='missing_registered_timing_clock'))
                 validate_timing_clock(clock,proposal['registration'],self.config)
                 previous=(self.state or {}).get('timing_clock')
                 if previous is not None and previous!=clock:
@@ -1384,17 +1397,31 @@ class BorrowingManager:
                     if (observed.get('frame_id')!=scene.frame_id or observed.get('time')!=scene.time
                             or native.get('active') is not True or native.get('committed') is not True
                             or native.get('timing_clock')!=clock):
-                        return False,dict(reason='missing_current_native_clock_confirmation',timing_failure='missing_current_native_clock_confirmation')
+                        return reviewed(False,dict(reason='missing_current_native_clock_confirmation',timing_failure='missing_current_native_clock_confirmation'))
             else:
                 try:
-                    proposal['timing_clock']=make_timing_clock(scene,proposal['registration'],proposal['traversal_points'],self.config,
+                    observed=scene.diagnostics.get('interplan_borrowing_observed_state',{})
+                    native=observed.get('state') if isinstance(observed,dict) else None
+                    fresh_view=bool(proposal.get('normal_through_allowed') is not False
+                        and not any(proposal.get(key) for key in ('committed','registration_confirmed_by_sdk',
+                            'early_return','recovery_only','aborted_before_obstacle'))
+                        and proposal.get('request_phase')!='registered_previous_plan'
+                        and isinstance(native,dict) and observed.get('frame_id')==scene.frame_id
+                        and not isinstance(observed.get('time'),(bool,np.bool_)) and observed.get('time')==scene.time
+                        and not native.get('registration') and not native.get('timing_clock')
+                        and all(native.get(key) is None or native.get(key) is False for key in
+                            ('active','committed','already_committed','physical_borrow_started','requires_return_or_brake')))
+                    constructor=_make_candidate_clock_view if fresh_view else make_timing_clock
+                    created=constructor(scene,proposal['registration'],proposal['traversal_points'],self.config,
                         speed_cap=float(proposal['speed_cap_mps']),minimum_speed=float(proposal['minimum_traversal_speed_mps']),
                         progress_acceleration=float(proposal.get('traversal_acceleration_mps2',1.5)),
                         progress_jerk=float(proposal.get('traversal_jerk_mps3',3.5)))
+                    if constructor is make_timing_clock:proposal['timing_clock']=created
+                    else:proposal['timing_clock'],clock_view=created
                 except TimingActuatorError as exc:
                     if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('actuator_profile_infeasible')
-                    return False,dict(reason='full_return_exceeds_bounded_traversal_time',
-                        timing_failure='actuator_profile_infeasible',profile_reason=str(exc))
+                    return reviewed(False,dict(reason='full_return_exceeds_bounded_traversal_time',
+                        timing_failure='actuator_profile_infeasible',profile_reason=str(exc)))
         bounded=proposal.get('normal_through_allowed') is False
         if bounded:
             if not already or not any(proposal.get(key) for key in ('early_return','recovery_only','aborted_before_obstacle')):
@@ -1403,7 +1430,7 @@ class BorrowingManager:
             clock=proposal['timing_clock'];deadline=clock['source_time']+clock['max_duration_s']
             remaining=deadline-scene.time
             if remaining<=0.:
-                return False,dict(reason='bounded_return_original_deadline_elapsed',timing_failure='distance_not_reached_within_window')
+                return reviewed(False,dict(reason='bounded_return_original_deadline_elapsed',timing_failure='distance_not_reached_within_window'))
             # A new return geometry can be straighter than the registered
             # traversal. It does not acquire a higher original speed budget.
             # Derive cap AND floor from one final bounded policy so a motion
@@ -1421,8 +1448,8 @@ class BorrowingManager:
                 while floor>float(parameters['minimum_speed']):
                     cap=float(np.nextafter(cap,0.));floor=fraction*cap
             if cap<=0.:
-                return False,dict(reason='bounded_return_has_no_positive_original_speed_budget',
-                    timing_failure='actuator_profile_infeasible')
+                return reviewed(False,dict(reason='bounded_return_has_no_positive_original_speed_budget',
+                    timing_failure='actuator_profile_infeasible'))
             proposal.update(speed_cap_mps=cap,nominal_speed_cap_mps=cap,minimum_traversal_speed_mps=floor,
                 bounded_return_speed_policy=dict(requested_cap_mps=requested_cap,effective_cap_mps=cap,
                     effective_floor_mps=floor,original_clock_cap_mps=float(parameters['speed_cap']),
@@ -1438,10 +1465,12 @@ class BorrowingManager:
                 path_points=path.tolist(),path_sha256=hashlib.sha256(path.astype('<f8').tobytes()).hexdigest(),
                 station_anchor_s=float(project_polyline(scene.ego.position,path,heading=scene.ego.heading)[0]),profile=profile)
         self._last_timed_ego_review=None
-        ego = self._timed_ego(scene, proposal,slow=True)
+        ego=(self._timed_ego(scene,proposal,slow=True) if clock_view is None
+            else self._timed_ego(scene,proposal,slow=True,_clock_view=clock_view))
         slow_review=deepcopy(self._last_timed_ego_review)
         self._last_timed_ego_review=None
-        fast = self._timed_ego(scene, proposal)
+        fast=(self._timed_ego(scene,proposal) if clock_view is None
+            else self._timed_ego(scene,proposal,_clock_view=clock_view))
         fast_review=deepcopy(self._last_timed_ego_review)
         if ego is None or fast is None:
             reviews=[slow_review,fast_review]
@@ -1449,14 +1478,14 @@ class BorrowingManager:
             if proposal.get('timing_clock') is not None and clock_failures:
                 failure=clock_failures[0]
                 if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append(failure)
-                return False,dict(reason='frozen_traversal_clock_unavailable_for_current_reference',timing_failure=failure,
-                    timing_review=dict(slow=slow_review,fast=fast_review))
+                return reviewed(False,dict(reason='frozen_traversal_clock_unavailable_for_current_reference',timing_failure=failure,
+                    timing_review=dict(slow=slow_review,fast=fast_review)))
             distance_only=all(isinstance(row,dict) and row.get('profile_feasible') is True
                 and row.get('failure') in (None,'distance_not_reached_within_window') for row in reviews)
             failure=('distance_not_reached_within_window' if distance_only else 'actuator_profile_infeasible')
             if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append(failure)
-            return False, dict(reason='full_return_exceeds_bounded_traversal_time',
-                timing_failure=failure,timing_review=dict(slow=slow_review,fast=fast_review))
+            return reviewed(False,dict(reason='full_return_exceeds_bounded_traversal_time',
+                timing_failure=failure,timing_review=dict(slow=slow_review,fast=fast_review)))
         times, positions, headings, slow_s = ego
         margin = float(self.p['time_margin_s'])
         extended = np.r_[times, times[-1]+margin]
@@ -1468,9 +1497,10 @@ class BorrowingManager:
             clock=proposal['timing_clock'];remaining=clock['source_time']+clock['max_duration_s']-scene.time
             if 0.<remaining<extended[-1]:extended=np.unique(np.r_[extended,remaining])
             band=(self._bounded_reference_samples(scene,proposal,extended) if bounded
-                else self._frozen_reference_samples(scene,proposal,extended))
+                else self._frozen_reference_samples(scene,proposal,extended) if clock_view is None
+                else self._frozen_reference_samples(scene,proposal,extended,_clock_view=clock_view))
             if band is None:
-                return False,dict(reason=self._frozen_band_failure,timing_failure=self._frozen_band_failure)
+                return reviewed(False,dict(reason=self._frozen_band_failure,timing_failure=self._frozen_band_failure))
             lower_s=band['lower_stations'];faster_s=band['upper_stations']
             path=band['path'];path_arc=band['arc']
             positions=np.vstack((sample_polyline(path,lower_s),sample_polyline(path,faster_s)))
@@ -1486,8 +1516,8 @@ class BorrowingManager:
             try:
                 stop_stations,stop_bodies=self._source_stop_candidates(scene,proposal,band,body_yaw)
             except TimingCoverageError as exc:
-                return False,dict(reason='source_stop_guide_mapping_unavailable',
-                    timing_failure='source_stop_guide_mapping_unavailable',detail=str(exc))
+                return reviewed(False,dict(reason='source_stop_guide_mapping_unavailable',
+                    timing_failure='source_stop_guide_mapping_unavailable',detail=str(exc)))
         for index,(low,high) in enumerate(zip(lower_s,faster_s)):
             stations=np.linspace(min(low,high),max(low,high),max(2,int(abs(high-low)/.5)+2))
             swept_points=sample_polyline(path,stations)
@@ -1503,8 +1533,8 @@ class BorrowingManager:
         if return_rows:
             returned=timing_return_geometry(scene,np.vstack(return_rows),np.asarray(return_times),proposal,self.config)
             if np.min(returned['deadline_margin'])<0.:
-                return False,dict(reason='post_deadline_band_not_wholly_on_original_source',
-                    timing_failure='post_deadline_source_geometry',minimum_margin_m=float(np.min(returned['deadline_margin'])))
+                return reviewed(False,dict(reason='post_deadline_band_not_wholly_on_original_source',
+                    timing_failure='post_deadline_source_geometry',minimum_margin_m=float(np.min(returned['deadline_margin']))))
         conflicts = []
         clearance_roundoff=[]
         actor_continuations=[]
@@ -1528,8 +1558,8 @@ class BorrowingManager:
                 if not continuation['available']:
                     if hasattr(self,'_gap_rejection_kinds'):
                         self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
-                    return False,dict(accepted=False,reason='unverifiable_prediction_terminal_motion',
-                        actor_id=identity,actor_prediction_continuations=actor_continuations)
+                    return reviewed(False,dict(accepted=False,reason='unverifiable_prediction_terminal_motion',
+                        actor_id=identity,actor_prediction_continuations=actor_continuations))
                 predicted,yaw=continuation['positions'],continuation['headings']
                 uncertain_time=continuation['uncertain_time']
                 native_path=continuation['native_path'];native_stations=continuation['native_stations']
@@ -1613,7 +1643,7 @@ class BorrowingManager:
             if radius is None or not math.isfinite(float(radius)):
                 diagnostic.update(accepted=False,reason='unknown_observation_coverage_for_optional_arrival_gate')
                 if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
-                return False,diagnostic
+                return reviewed(False,diagnostic)
             distance=max(0.,float(radius)-float(np.max(np.linalg.norm(positions-scene.ego.position,axis=1))))
             earliest=distance/max(bound,.1)
             diagnostic['optional_unknown_arrival_assumed_time_s']=earliest
@@ -1621,10 +1651,10 @@ class BorrowingManager:
             if extended[-1]>=earliest:
                 diagnostic.update(accepted=False,reason='optional_unknown_arrival_gate_cannot_cover_full_return')
                 if hasattr(self,'_gap_rejection_kinds'):self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
-                return False,diagnostic
+                return reviewed(False,diagnostic)
         if conflicts and hasattr(self,'_gap_rejection_kinds'):
             self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
-        return not conflicts, diagnostic
+        return reviewed(not conflicts,diagnostic)
 
     @staticmethod
     def _native_headings(path,stations):
