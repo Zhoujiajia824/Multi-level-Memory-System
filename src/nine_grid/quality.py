@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 from shapely import prepare
 from .contracts import QualityReport
-from .geometry import actor_shape, project_polyline, signed_body_distance,rectangle_corners
+from .geometry import lane_speed_limits, actor_shape, project_polyline, signed_body_distance,rectangle_corners
 from .realtime_solver import bicycle_geometry
 
 
@@ -113,8 +113,8 @@ def evaluate(scene, plan, baseline, predictions, config=None):
                          for station,state in zip(route_s,states)
                          for corner in rectangle_corners(state[:2],state[2],scene.ego.length,scene.ego.width)]
         rule_ok=bool(max(front_positions)<=stop_s+tolerance)
-    limits=scene.rules.get('speed_limit',33.3333333333)
-    rule_ok &= bool(np.max(states[:,3]) <= float(limits)+.1)
+    limits=lane_speed_limits(scene, (config or {}).get('mpc',{}).get('maximum_speed_mps',33.3333))(states[:,:2])
+    rule_ok &= bool(np.all(states[:,3]<=limits+(config or {}).get('mpc',{}).get('speed_numerical_tolerance_mps',1e-4)))
     # TTC 对每个候选状态短时直推，区别于沿候选曲线相交检查。
     if predictions.times[-1]+1e-7>=required_horizon:
         for k,t in enumerate(times):
@@ -200,15 +200,30 @@ def admissible(answer,plan,quality,threshold=.7):
 
 
 def reflection_reasons(quality,invalid_answer=False,threshold=.7):
-    reasons=[]
-    if invalid_answer:
-        reasons.append('模型答案非法')
-    if quality.valid and quality.score is not None and quality.score<threshold:
-        reasons.append('轨迹质量低')
-    # 聚合分不可计算也不能掩盖已检出的实体相交；TTC 保留独立原始字段。
-    if quality.precollision or quality.collision:
-        reasons.append('预碰撞')
+    if not quality.valid or quality.score is None or not np.isfinite(quality.score) or quality.score>=threshold:
+        return []
+    reasons=['有效候选质量低于阈值']
+    for key in ('progress','ttc','comfort'):
+        if quality.metrics.get(key,1)<1:
+            reasons.append(f'{key}={quality.metrics[key]:.4g}')
+    reasons.extend('gate:'+name for name,ok in quality.metrics.get('gates',{}).items() if not ok)
     return reasons
+
+
+def eligible_for_reflection(plan, quality, threshold):
+    return bool(plan.frame_id==quality.frame_id and plan.valid and plan.diagnostics.get("safety_feasible") and
+                not plan.diagnostics.get("emergency") and
+                reflection_reasons(quality,threshold=threshold))
+
+
+def accept_revision(plan, quality, original):
+    """同帧非退化判据，独立于经验入库的分数门槛。"""
+    return bool(plan.frame_id==quality.frame_id==original.frame_id and plan.valid and plan.diagnostics.get('safety_feasible') and
+                not plan.diagnostics.get('emergency') and not quality.collision and
+                all(quality.metrics.get('gates',{}).values()) and
+                quality.valid and quality.score is not None and np.isfinite(quality.score) and
+                original.valid and original.score is not None and np.isfinite(original.score) and
+                quality.score>=original.score)
 
 
 def execution_audit(scene,plan,predictions,config=None):

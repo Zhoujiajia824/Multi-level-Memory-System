@@ -144,7 +144,7 @@ def _validate_metadata(record):
             or not vector(actor.get('尺寸'),2) or any(x<=0 for x in actor['尺寸'])):
             raise ValueError('经验情境中的对象信息不完整或数值非法')
         identities.add(actor['id'])
-    if not isinstance(answer,dict) or set(answer)!={'attention','local_goal','explanation'}:
+    if not isinstance(answer,dict) or set(answer)-{'strategy'}!={'attention','local_goal','explanation'}:
         raise ValueError('经验参考答案结构不完整')
     explanation=answer['explanation']
     if (not isinstance(explanation,dict) or set(explanation)!={'情境','依据','参考答案','适用条件'}
@@ -162,19 +162,29 @@ def _validate_metadata(record):
             or not isinstance(item['reason'],str) or not item['reason'].strip()):
             raise ValueError('经验关注项 ID、排序或依据非法')
         identities.add(item['id'])
-    if (not isinstance(goal,dict) or set(goal)!={'delta_s_m','d_m'}
-        or not number(goal['delta_s_m']) or goal['delta_s_m']<=0 or not number(goal['d_m'])):
-        raise ValueError('经验单Frenet目标缺失、非有限或字段非法')
-    limits=reference['limits']
-    if (any(not number(limits.get(key)) or limits[key]<=0 for key in
-            ('minimum_delta_s_m','maximum_delta_s_m','maximum_lateral_slope'))
-        or limits['maximum_delta_s_m']<limits['minimum_delta_s_m']
-        or not limits['minimum_delta_s_m']<=goal['delta_s_m']<=limits['maximum_delta_s_m']
-        or abs(goal['d_m']-reference['d_ego_m'])>goal['delta_s_m']*limits['maximum_lateral_slope']):
-        raise ValueError('经验单目标违反原帧固定范围或横向几何界')
-    reference_length=float(np.linalg.norm(np.diff(np.asarray(reference['points']),axis=0),axis=1).sum())
-    if reference['s_ego_m']<0 or reference['s_ego_m']+goal['delta_s_m']>reference_length-1e-6:
-        raise ValueError('经验单目标超出原帧参考覆盖')
+    strategy=answer.get('strategy')
+    if 'strategy' in answer:
+        from .strategy import LONGITUDINAL,LATERAL
+        if (not isinstance(strategy,dict) or set(strategy)!={'longitudinal','lateral'} or
+                strategy['longitudinal'] not in LONGITUDINAL or strategy['lateral'] not in LATERAL):
+            raise ValueError('经验策略编号非法')
+    if not (goal is None and strategy and strategy['longitudinal']=='L5'):
+        if (not isinstance(goal,dict) or set(goal)!={'delta_s_m','d_m'}
+            or not number(goal['delta_s_m']) or goal['delta_s_m']<=0 or not number(goal['d_m'])):
+            raise ValueError('经验单Frenet目标缺失、非有限或字段非法')
+        limits=reference['limits']
+        if (any(not number(limits.get(key)) or limits[key]<=0 for key in
+                ('minimum_delta_s_m','maximum_delta_s_m'))
+            or limits['maximum_delta_s_m']<limits['minimum_delta_s_m']
+            or not limits['minimum_delta_s_m']<=goal['delta_s_m']<=limits['maximum_delta_s_m']
+            or ('maximum_lateral_slope' in limits and
+                (not number(limits['maximum_lateral_slope']) or limits['maximum_lateral_slope']<=0 or
+                 abs(goal['d_m']-reference['d_ego_m'])>goal['delta_s_m']*limits['maximum_lateral_slope']))):
+            raise ValueError('经验单目标违反原帧固定范围或横向几何界')
+        reference_length=reference.get('chart_length_m',float(np.linalg.norm(np.diff(np.asarray(reference['points']),axis=0),axis=1).sum()))
+        if not number(reference_length): raise ValueError('经验弧长必须有限')
+        if reference['s_ego_m']<0 or reference['s_ego_m']+goal['delta_s_m']>reference_length-1e-6:
+            raise ValueError('经验单目标超出原帧参考覆盖')
     if (not isinstance(quality,dict) or not same_frame(quality) or quality.get('version')!=record.get('version')
         or quality.get('valid') is not True or not number(quality.get('score')) or not 0<=quality['score']<=1
         or quality.get('collision') is not False or quality.get('precollision') is not False

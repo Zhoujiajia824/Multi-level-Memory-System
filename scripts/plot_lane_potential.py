@@ -37,7 +37,7 @@ DEFAULT_CLASSES = {
     "bicycle": {"longitudinal_m": 10., "lateral_m": 3., "peak": 12.},
     "pedestrian": {"longitudinal_m": 10., "lateral_m": 10., "peak": 16.},
     "static_obstacle": {"longitudinal_m": 12., "lateral_m": 4., "peak": 8.}}
-DEFAULT_GOAL = {"weight": 3., "longitudinal_scale_m": 30., "lateral_scale_m": 15., "shift": 6.}
+from nine_grid.strategy import profile
 
 
 @dataclass
@@ -114,10 +114,12 @@ def settings(config):
                for k, v in DEFAULT_CLASSES.items()}
     goal_section = data.get("local_goal", {})
     attraction = {
-        "weight": goal_section.get("attraction_weight", DEFAULT_GOAL["weight"]),
-        "longitudinal_scale_m": goal_section.get("longitudinal_scale_m", DEFAULT_GOAL["longitudinal_scale_m"]),
-        "lateral_scale_m": goal_section.get("lateral_scale_m", DEFAULT_GOAL["lateral_scale_m"]),
-        "shift": goal_section.get("potential_shift", DEFAULT_GOAL["shift"])}
+        "weight": goal_section["attraction_weight"],
+        "longitudinal_scale_m": goal_section["longitudinal_scale_m"],
+        "lateral_scale_m": goal_section["lateral_scale_m"],
+        "lambda_s": profile(data,"L0","T0")["lambda_s"],
+        "lambda_d": profile(data,"L0","T0")["lambda_d"],
+        "shift": goal_section["potential_shift"]}
     return classes, attraction
 
 
@@ -296,10 +298,12 @@ def comparison(output, attraction):
     xy = np.column_stack((xx.ravel(), yy.ravel()))
     goal = one_point(geometry.sample(37., 0.))
     frenet = geometry.attraction(xy, goal, attraction)
-    # Cartesian comparison uses the same quadratic scales, held at entry axes.
+    # Cartesian comparison uses the same Huber and lateral scales, held at entry axes.
     offset = xy - goal
     scales = np.array([attraction["longitudinal_scale_m"], attraction["lateral_scale_m"]])
-    cartesian = .5 * attraction["weight"] * np.sum((offset / scales) ** 2, axis=1) - attraction["shift"]
+    z = np.maximum(0.,-offset[:,0]/scales[0])
+    cartesian = .5*attraction["weight"]*(attraction["lambda_s"]*np.where(z<=1,z**2,2*z-1)
+                + attraction["lambda_d"]*(offset[:,1]/scales[1])**2)-attraction["shift"]
     cartesian[~frenet["valid"]] = np.nan
     norm = Normalize(min(float(np.nanmin(cartesian)), float(np.nanmin(frenet["energy"]))),
                      max(float(np.nanmax(cartesian)), float(np.nanmax(frenet["energy"]))))
@@ -308,9 +312,11 @@ def comparison(output, attraction):
     center = geometry.sample(sample_s, 0.)
     frame = geometry.frame(sample_s)
     f_force = -geometry.attraction(center, goal, attraction)["gradient"]
-    c_force = -attraction["weight"] * (center - goal) / scales ** 2
+    c_force = attraction["weight"]*np.column_stack((
+        attraction["lambda_s"]*np.clip((goal[0]-center[:,0])/scales[0],0.,1.)/scales[0],
+        attraction["lambda_d"]*(goal[1]-center[:,1])/scales[1]**2))
     for ax, field, force, title in zip(axes, (cartesian, frenet["energy"]), (c_force, f_force),
-                                      ("笛卡尔二次吸引：固定入口坐标轴", "Frenet 二次吸引：方向沿导航前进")):
+                                      ("笛卡尔吸引：固定入口坐标轴", "Frenet 吸引：方向沿导航前进")):
         im = ax.pcolormesh(xx, yy, field.reshape(xx.shape), cmap="viridis", norm=norm,
                            shading="auto", rasterized=True)
         draw_shape(ax, domain, facecolor="none", edgecolor="#22354a", linewidth=1.)

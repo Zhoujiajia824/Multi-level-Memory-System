@@ -329,6 +329,16 @@ class LanePotentialGeometry:
         first_window = min(cap, _positive(initial_window_m, 'initial_window_m'))
         if len(points) == 0:
             return self.project(points, require_domain=require_domain)
+        # 常规连续段先批投影，再用上一个实际法足与原局部窗口复核。
+        # 环路分支、端点或锚点有变化时走逐点路径，不能只凭全局最近距离跳圈。
+        windows = np.r_[first_window,np.clip(2*np.linalg.norm(np.diff(points,axis=0),axis=1)+1,3.,cap)]
+        trial = self.project(points,anchors=previous_s,require_domain=require_domain,
+                             window_m=self.length+abs(previous_s))
+        anchors = np.r_[previous_s,trial['s'][:-1]]
+        if np.all(np.abs(trial['s']-anchors)<windows) and trial['coordinate_valid'].all():
+            checked = self.project(points,anchors=anchors,window_m=windows,require_domain=require_domain)
+            if np.allclose(checked['s'],trial['s'],rtol=0.,atol=1e-9):
+                return checked
         rows = []
         for index, point in enumerate(points):
             movement = 0. if index == 0 else float(np.linalg.norm(point-points[index-1]))
@@ -390,24 +400,30 @@ class LanePotentialGeometry:
 
     def attraction(self, points, goal_position, settings=None, *, anchors=None,
                    goal_anchor=None, require_domain=True):
-        """Frenet quadratic valley and its equivalent nonnegative residual.
+        """Single-position view of the terminal attraction, before first crossing.
 
         ``energy=sum(residual**2)-shift``.  The negative energy itself MUST NOT
         be passed into an interface that squares its argument.  ``shift`` is a
         constant energy-zero choice; it does not change trajectory gradients.
         """
-        settings = settings or {}
-        weight = _positive(settings.get('weight', settings.get('attraction_weight', 3.)), 'attraction weight', zero=True)
-        longitudinal = _positive(settings.get('longitudinal_scale_m', 30.), 'longitudinal_scale_m')
-        lateral = _positive(settings.get('lateral_scale_m', 15.), 'lateral_scale_m')
-        shift = _positive(settings.get('shift', 6.), 'attraction shift', zero=True)
+        from .strategy import defaults, profile
+        table = defaults()
+        neutral = profile(table,'L0','T0')
+        settings = {**table['local_goal'], **(settings or {})}
+        weight = _positive(settings.get('weight', settings['attraction_weight']), 'attraction weight', zero=True)
+        longitudinal = _positive(settings['longitudinal_scale_m'], 'longitudinal_scale_m')
+        lateral = _positive(settings['lateral_scale_m'], 'lateral_scale_m')
+        shift = _positive(settings.get('shift', settings['potential_shift']), 'attraction shift', zero=True)
         query = self.project(points, anchors=anchors, require_domain=require_domain)
         goal = self.project(np.asarray(goal_position, float).reshape(1, 2),
                             anchors=goal_anchor, require_domain=False)
-        scale = np.sqrt(weight/2.)/np.array([longitudinal, lateral])
-        delta = np.column_stack((query['s']-goal['s'][0], query['d']-goal['d'][0]))
-        residual = delta*scale
-        jacobian = query['jacobian']*scale[None, :, None]
+        gains = np.array([_positive(settings.get(k,neutral[k]),k,zero=True) for k in ('lambda_s','lambda_d')])
+        scale = np.sqrt(weight*gains/2.)
+        z = np.maximum(0.,goal['s'][0]-query['s'])/longitudinal
+        root = np.where(z<=1.,z,np.sqrt(np.maximum(0.,2*z-1)))
+        residual = np.column_stack((root,(query['d']-goal['d'][0])/lateral))*scale
+        jacobian = query['jacobian']*(scale/[longitudinal,lateral])[None,:,None]
+        jacobian[:,0] *= np.where(z>0.,-1/np.maximum(1.,root),0.)[:,None]
         energy = np.sum(residual**2, axis=1)-shift
         gradient = 2.*np.einsum('ni,nij->nj', residual, jacobian)
         valid = query['valid'] & goal['coordinate_valid'][0]

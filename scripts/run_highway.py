@@ -76,7 +76,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     for role in ('fast','reflection'):
-        model_settings[role].update(system_prompt=prompts[role],
+        model_settings[role].update(model=config['models']['model_id'],system_prompt=prompts[role],
             system_prompt_sha256=hashlib.sha256(prompts[role].encode('utf-8')).hexdigest(),
             prompts_config=str(path(args.prompts_config)))
         if getattr(args,role) is not None:
@@ -85,6 +85,8 @@ def main():
         # 服务配置的显式覆盖必须回填有效参数，保证落盘哈希与实际调用一致。
         config['models'][f'{role}_timeout_s']=model_settings[role]['timeout_s']
         config['models'][f'{role}_backend']=model_settings[role]['backend']
+    if args.memory_mode=='formal' and args.write_memory:
+        parser.error('正式评测记忆库只读')
     config['memory'].update(read_enabled=args.retrieve,write_enabled=args.write_memory,mode=args.memory_mode)
     from nine_grid.configuration import validate_config
     try:

@@ -13,6 +13,7 @@ import numpy as np
 import yaml
 from shapely.geometry import LineString,box
 from .contracts import ModelAnswer, plain
+from .geometry import world_to_ego, wrap_angle
 from .decision_protocol import normalize_model_output
 from .object_scope import scope_scene
 from .perception_scope import perception_scene
@@ -216,11 +217,30 @@ def parse_answer(raw,scene,source='fast',max_characters=6000,reference=None,conf
             raise ValueError('关注 ID 不存在、不可用、自车或重复')
         seen.add(item['id'])
     from .goals import validate_local_goal
-    selected=validate_local_goal(scene,_goal_reference(scene,config) if reference is None else reference,goal)
+    from .strategy import defaults, rejection
+    from .local_reference import LocalReferenceManager
+    reference = _goal_reference(scene,config) if reference is None else reference
+    if reference['frame_id'] != scene.frame_id or reference['time'] != scene.time:
+        raise ValueError("过期模型回答或目标参考错帧")
+    cfg = config or defaults()
+    longitudinal = data['decision']['longitudinal']['action']
+    lateral = data['decision']['lateral']['action']
+    manager = LocalReferenceManager(cfg)
+    if 'maneuver_state' in scene.diagnostics:
+        manager.import_state(scene.diagnostics['maneuver_state'])
+    facts = manager.permissions(scene, reference['source_lane_id'], scene.diagnostics.get('derived_stop_s'))
+    reason = rejection(cfg['strategy']['compatibility_matrix'], longitudinal, lateral, facts)
+    if reason or [longitudinal,lateral] not in reference['allowed_pairs']:
+        raise ValueError(f"{longitudinal}/{lateral}拒绝：{reason or '不在本次允许组合内'}")
+    selected=validate_local_goal(scene,reference,goal,facts['targets'][lateral])
+    explanation["适用条件"] = (
+        f"动作阶段{facts['phase']}，目标车道{facts['targets'][lateral]}，"
+        f"停车依据{facts['stop_basis'] or '无'}，右侧超越或绕行许可{facts['right_pass']}")
     return ModelAnswer(scene.frame_id,scene.time,attention,selected['local_goal'],explanation,
                        selected['world_goal'],selected['goal_reference'],selected['goal_id'],raw,source,
                        target_lane_id=selected['target_lane_id'],
-                       output_protocol_version=output_protocol,model_output=data)
+                       output_protocol_version=output_protocol,model_output=data,
+                       longitudinal_strategy=longitudinal,lateral_strategy=lateral)
 
 
 def local_line(points,origin,radius=120.):
@@ -237,40 +257,73 @@ def local_line(points,origin,radius=120.):
     return np.asarray(clipped.coords)
 
 
-def _current_actor(actor):
-    """模型只接收对象当前物理状态，内部车道、可见性和历史记录不外发。"""
-    return {key:getattr(actor,key) for key in
-            ('id','kind','position','velocity','acceleration','heading','length','width','radius')}
+def _compact_json(value, digits=2):
+    """只压缩展示文本，日志、校验、求解与检索一律保留原数值。"""
+    def compact(item):
+        if isinstance(item, dict):
+            result = {}
+            for key, value in item.items():
+                v = compact(value)
+                if key in ("候选对象", "allowed_pairs", "targets") or v not in (None, [], {}):
+                    result[key] = v
+            return result
+        if isinstance(item, list):
+            return [compact(v) for v in item]
+        if isinstance(item, float):
+            v = round(item, digits)
+            return int(v) if v.is_integer() else v
+        return item
+    return json.dumps(compact(plain(value)), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def scene_text(scene,representations):
-    """模型只接收统一候选列表、必要图像说明与合法目标参考。"""
+def _current_actor(actor, ego):
+    """位置相对自车，速度与加速度仅旋转到自车轴，保留对向车及横穿者的真实运动方向。"""
+    velocity, acceleration = world_to_ego([actor.velocity, actor.acceleration], (0., 0.), ego.heading)
+    row = dict(v=velocity, a=acceleration, size=[actor.length, actor.width])
+    if actor.radius is not None:
+        row["radius"] = actor.radius
+    if actor is ego:
+        return row
+    return dict(id=actor.id, kind=actor.kind, xy=world_to_ego(actor.position, ego),
+                yaw_deg=np.degrees(wrap_angle(actor.heading - ego.heading)), **row)
+
+
+def scene_text(scene, representations):
+    """感知范围和关注ID与解析端一致，不外发全局姿态、内部标识和历史状态。"""
     scene, _ = perception_scene(scene)
     from .goals import goal_reference_context
-    data={'自车':_current_actor(scene.ego),
-        '候选对象':[_current_actor(actor) for actor in scene.actors],
-        '规划参考':goal_reference_context(scene,_goal_reference(scene)),
-        '观测说明':'候选对象均为本帧提供的当前状态；只从列表ID选择关注对象，观察到对象不代表其所在空间允许自车驶入。',
-        '图像说明':'BEV自车朝上，x前y左，刻度为米；红为自车、蓝为车辆、橙为自行车、紫为行人、黄为道路障碍。细灰虚线是虚拟车道中心参考，不是真实标线；绿色虚线是固定目标参考，s+表示道路弧长。历史轨迹只表示已观测运动。'}
-    if scene.diagnostics.get('observation_policy')=='range_limited_ground_truth_no_occlusion-1.0':
-        data['观测说明']+='本帧候选真值不判断遮挡，不因RGB遮挡删除给定状态。'
-    cameras=_camera_entries(scene)
-    if any(item['view']=='highway_env_topdown' for item in cameras):
-        data['图像说明']+=' highway_env_topdown为原生俯视图：世界x右y下，自车不固定朝上；不套用BEV坐标和配色。'
-    if any(item['view']=='multi_camera_mosaic' for item in cameras):
-        data['图像说明']+=' multi_camera_mosaic六相机拼图：上排左前、正前、右前，下排左后、正后、右后；不同视角可包含同一对象，透视图不按BEV刻度读距。'
-    if cameras:
-        data['图像说明']+='当前图像顺序：'+'、'.join(item['view'] for item in cameras)+'、BEV；均绑定本帧状态。'
-    return json.dumps(plain(data),ensure_ascii=False,allow_nan=False)
+    cameras = _camera_entries(scene)
+    data = {"场景": scene.scenario, "自车": _current_actor(scene.ego, scene.ego),
+            "候选对象": [_current_actor(actor, scene.ego) for actor in scene.actors],
+            "规划参考": goal_reference_context(scene, _goal_reference(scene)),
+            "图序": [item["view"] for item in cameras] + ["BEV"]}
+    if scene.diagnostics.get("observation_policy") == "range_limited_ground_truth_no_occlusion-1.0":
+        data["观测"] = "范围真值，未判遮挡"
+    return _compact_json(data)
 
 
-def _historical_situation(situation):
-    """历史经验保留情境与当前态示例，不附带帧标识、时间或坐标元数据。"""
-    result={key:situation[key] for key in ('scenario','情境','自车速度','可见对象','观测来源') if key in situation}
-    if '可见对象' in result:
-        fields=('id','类型','世界位置','速度','尺寸')
-        result['可见对象']=[{key:obj[key] for key in fields if key in obj} for obj in result['可见对象']]
-    return result
+def _memory_example(record):
+    """仅生成供本次反思使用的摘要；无历史策略时不推断编号。"""
+    if record.get("record_origin") == "offline_retrospective":
+        text = record["offline_text"]
+        # 兼容两版人工审核正文。按标题选整段，保留适用边界及不确定项。
+        parts = re.split(r"(?m)^【([^】\n]+)】\n", text)
+        if len(parts) > 1 and not parts[0]:
+            keep = {"当前情境", "驾驶行为及依据", "驾驶经验", "适用条件与边界", "不确定项",
+                    "驾驶场景", "关键交互", "驾驶判断", "实际行为与结果"}
+            sections = {k:v.strip() for k,v in zip(parts[1::2], parts[2::2]) if k in keep}
+            if "驾驶经验" in sections and ("当前情境" in sections or "驾驶场景" in sections):
+                return sections
+        return {"离线经验": text}
+    situation = record.get("situation", {})
+    answer = record.get("answer", {})
+    experience = dict(answer.get("explanation", {}))
+    if "情境" not in experience:
+        experience["情境"] = situation.get("情境")
+    experience["自车速度"] = situation.get("自车速度")
+    experience["策略"] = answer.get("strategy")
+    experience["关注依据"] = [item["reason"] for item in answer.get("attention", [])]
+    return experience
 
 
 def _reflection_diagnostics(value):
@@ -305,26 +358,40 @@ def _reflection_diagnostics(value):
     return value
 
 
-def build_prompt(scene,reps,retrieval=None,reflection=None):
-    prompt='当前帧\n'+scene_text(scene,reps)
+def _revision_summary(task):
+    diagnostic = task.plan.diagnostics
+    strategy = diagnostic.get("strategy") or {}
+    goal = diagnostic.get("goal_evaluation") or {}
+    metrics = task.quality.metrics
+    margins = diagnostic.get("constraint_minima", {})
+    # 只突出影响决策的安全裕量与所有越界项。不同单位的裕量不能直接排序。
+    actor_margins = {k:v for k,v in margins.items() if k.startswith("actor_clearance:") and v is not None}
+    important = {"road_clearance", "noncrossable_line_clearance",
+                 "yield_stop_line", "terminal_stopping", "speed_limit", "lateral_acceleration"}
+    if actor_margins:
+        important.add(min(actor_margins, key=actor_margins.get))
+    return {
+        "原因": task.errors, "q": task.quality.score,
+        "分项": {k:metrics.get(k) for k in ("progress", "ttc", "comfort")},
+        "未通过": [k for k,v in metrics.get("gates", {}).items() if not v],
+        "实际策略": {k:strategy.get(k) for k in ("longitudinal", "lateral")},
+        "语义拒绝": diagnostic.get("semantic_rejection"),
+        "目标": {k:goal.get(k) for k in ("crossed", "es_m", "ed_m")},
+        "非零代价": {k:v for k,v in diagnostic.get("cost_terms", {}).items() if v and round(v, 4)},
+        "约束裕量": {k:v for k,v in margins.items() if v is not None and (k in important or v <= 0)},
+        "跟车欠距裕量": (diagnostic.get("following") or {}).get("minimum_predicted_headway_margin_m"),
+        "求解": diagnostic.get("optimizer_termination"), "等待": diagnostic.get("wait_reason")}
+
+
+def build_prompt(scene, reps, retrieval=None, reflection=None):
+    prompt = "当前帧\n" + scene_text(scene, reps)
+    if reflection is None:
+        return prompt
+    # 保留首轮原文，尤其是无效回答。诊断不重复控制序列或求解器参数。
+    prompt += "\n原始快答案\n" + reflection.raw_answer
+    prompt += "\n原帧诊断\n" + _compact_json(_revision_summary(reflection), digits=4)
     if retrieval is not None and retrieval.records:
-        examples=[]
-        origins={score['id']:score.get('matched_channels',[]) for score in retrieval.scores}
-        channel_labels={'bev':'BEV视觉布局','occupancy':'OCC面积占据','grid':'交通交互相似'}
-        for record in retrieval.records:
-            if record.get('record_origin')=='offline_retrospective':
-                example={'经验来源':'离线回顾经验，已人工审核；模型整理内容不是因果或最优驾驶真值',
-                         '完整历史经验':record['offline_text'],
-                         '使用边界':'其中后续过程是历史片段实际记录，不是当前已知事实或当前未来。不得将历史对象描述作为当前ID，也不得复制历史坐标；须依据当前场景独立生成关注列表和单个合法局部目标。'}
-            else:
-                example={'历史情境':_historical_situation(record.get('situation',{})),'历史参考答案':record.get('answer',{}),
-                         '坐标警告':'历史local_goal仅是历史参考中的示例；须依据当前规划参考独立生成单个目标，不可复制历史坐标'}
-            channels=origins.get(record.get('id'),[])
-            if channels:
-                example['检索来源通道']=[channel_labels[c] for c in channels if c in channel_labels]
-            examples.append(example)
-        prompt+='\n历史经验（不包含历史图像，不代表当前坐标）\n'+json.dumps(plain(examples),ensure_ascii=False)
-    if reflection is not None:
-        prompt+='\n原始快答案\n'+reflection.raw_answer
-        prompt+='\n原帧诊断\n'+json.dumps(_reflection_diagnostics({'errors':reflection.errors,'plan':reflection.plan,'quality':reflection.quality}),ensure_ascii=False,allow_nan=False)
+        origins = {s["id"]:s.get("matched_channels", []) for s in retrieval.scores}
+        examples = [dict(通道=origins.get(r.get("id")), **_memory_example(r)) for r in retrieval.records]
+        prompt += "\n历史经验（仅供反思）\n" + _compact_json(examples)
     return prompt

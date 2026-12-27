@@ -722,14 +722,16 @@ def render_bev(scene, labels=True):
         from .geometry import sample_polyline, polyline_lengths
         frozen=scene.diagnostics['goal_reference']
         reference=np.asarray(frozen['points'],float);anchor=float(frozen['s_ego_m'])
-        stop=min(polyline_lengths(reference)[-1],anchor+70.)
+        from .lane_potential import LanePotentialGeometry
+        chart=LanePotentialGeometry(reference,scene.drivable)
+        stop=min(chart.length,anchor+70.)
         arc=np.arange(max(0.,anchor-5.),stop+.001,.5)
         if len(arc)>1:
-            _draw_dashed(draw,_pixel(sample_polyline(reference,arc),scene.ego),
+            _draw_dashed(draw,_pixel(chart.sample(arc),scene.ego),
                          (25,110,75),width=1.,dash=7,gap=4)
         for distance in range(0,71,20):
             if anchor+distance>stop:continue
-            point=_pixel([sample_polyline(reference,anchor+distance)],scene.ego)[0]
+            point=_pixel([chart.sample(anchor+distance)],scene.ego)[0]
             if 10<point[0]<440 and 15<point[1]<970:
                 draw.ellipse((point[0]-1.5,point[1]-1.5,point[0]+1.5,point[1]+1.5),fill=(25,110,75))
                 text=f"s+{distance}m"

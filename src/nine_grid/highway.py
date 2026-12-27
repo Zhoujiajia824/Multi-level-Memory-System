@@ -96,7 +96,7 @@ class HighwayAdapter:
         # 原生路口会修改交通车辆类属性；每个适配器独立派生类防止跨场景污染。
         self._traffic_class_name=f"ResearchTraffic_{id(self):x}"
         globals()[self._traffic_class_name]=type(self._traffic_class_name,(IDMVehicle,),{})
-        env_cfg = {**self.settings.get('native',{}),
+        env_cfg = {**self.settings.get('native',{}), "offscreen_rendering": not live,
                    "simulation_frequency": self.physics_hz, "policy_frequency": round(1/self.dt),
                    "other_vehicles_type":f"{__name__}.{self._traffic_class_name}",
                    "duration": self.duration, "vehicles_count": count, "initial_vehicle_count": count,
@@ -519,7 +519,10 @@ class HighwayAdapter:
             raise ValueError("物理控制超出配置边界")
         action=np.array([2*(control[0]-self.acc_range[0])/(self.acc_range[1]-self.acc_range[0])-1,-control[1]/self.steer_max])
         self.env.step(action)
-        self._previous_control=control.copy();self._step+=1;self._cached_snapshot=None
+        applied=self.env.vehicle.action
+        self._previous_control=np.array([applied["acceleration"],-applied["steering"]],float)
+        self._step+=1
+        self._cached_snapshot=None
         if self.scenario=="intersection" and self._step*self.dt+1e-8>=self._next_spawn:
             self.env._spawn_vehicle(spawn_probability=self.spawn_probability)
             self._next_spawn+=1.
@@ -529,7 +532,8 @@ class HighwayAdapter:
         offroad=not self._audit_drivable.covers(actor_shape(ego))
         arrival=bool(progress>=self._goal_s and abs(lateral)<2.5 and not offroad and not collision)
         timeout=self._step*self.dt>=self.duration-1e-8
-        return {"terminated":collision or arrival or timeout,"collision":collision,"arrival":arrival,"offroad":offroad,
+        return {"responded_state":[*ego.position.tolist(),ego.heading,float(np.linalg.norm(ego.velocity))],
+                "applied_control":self._previous_control.tolist(),"terminated":collision or arrival or timeout,"collision":collision,"arrival":arrival,"offroad":offroad,
                 "timeout":timeout,"time":self._step*self.dt,"progress":progress+self._route_progress_offset,"reason":"collision" if collision else "arrival" if arrival else "timeout" if timeout else "running"}
 
     def step_plan(self,plan):
@@ -541,11 +545,14 @@ class HighwayAdapter:
             raise ValueError('没有足够的有效规划控制前缀')
         for index,control in enumerate(controls[:count]):
             result=self.step(control)
+            if index==0:
+                first=dict(control=result['applied_control'],time=result['time'],state=result['responded_state'])
             if self._step*self.dt+1e-8>=self._next_history:
                 self.snapshot()  # 低频重规划仍按真实0.5秒保存已观测历史。
             if result['terminated']:
                 break
-        result['last_applied_control']={'control':controls[index].tolist(),
+        result['first_response']=first
+        result['last_applied_control']={'control':self._previous_control.tolist(),
             'source':'highway连续控制段','executed_control_count':index+1}
         return result
 

@@ -12,6 +12,13 @@ class PlannedTrajectoryViewer(EnvViewer):
     """沿用1.12.1原生绘制顺序，在真实交通对象下方叠加最近规划。"""
     PLAN_COLOR = (0, 230, 255)
 
+    def __init__(self, env):
+        super().__init__(env)
+        # highway-env 在 SDL dummy 下默认连离屏绘制也禁用，导致服务器录像全黑。
+        # 仅恢复 RGB 数组的内存画布，保留交互窗口原有行为。
+        if self.offscreen and env.render_mode == 'rgb_array':
+            self.enabled = True
+
     def _draw_plan(self):
         points = getattr(self.env, '_planned_trajectory', None)
         if points is None:

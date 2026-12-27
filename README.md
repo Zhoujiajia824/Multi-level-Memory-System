@@ -1,6 +1,6 @@
 # EP-Driver 运行指令与参数
 
-> 当前实现边界：正常行驶候选除软跟踪代价外，仍需满足窄跟踪带硬资格（允许误差为 `0.25m + 初始横向偏差 × exp(-路径进度/15m)`）；制动候选不使用此项硬资格。尚未实现“车道中心仅作为软偏好”的后续调整。CARLA物理仿真效果仍需服务器验证。
+> 当前版本使用公开导航几何和终端车道区域软偏好。动作意图只影响合法车道选择、配置参数与风险场，MPC对同一组物理约束求解。正式模式记忆库只读。
 
 开发分支为 `EP-Driver`。所有运行指令在项目根目录执行；配置和命令中的相对路径均以项目根目录为准。
 
@@ -58,17 +58,17 @@ python scripts/check_environment.py
 `config/verified_dependencies.txt` 固定本机验证使用的核心依赖版本；本机实测 Python 3.12.13、CPU 推理。CUDA 服务器的驱动与 PyTorch 安装需单独验证。
 
 ## 2. 四场景：纯 MPC
-### 当前基础规划：五次参考与安全优先MPC
+### EP-Plan车道风险场与策略调制MPC
 
-参数版本 `development-1.2.0-lane-frenet-apf`。常规尽量保持车道中心；基础规划允许合法、安全的左侧超车、普通右变道和超车后归右。导航必需变道优先于速度收益，交通条件相当时可以归右，不要求先有左变道历史；前后间隙、实线、车体走廊检查及换道完成后的停留时间仍生效。默认只禁止为了绕过当前已限制行驶的慢前车而主动右侧超车，不能把这一规则当作禁止所有右变道。有效模型单目标决定五次参考的经过位置；不改变原帧Frenet语义，不吸附目标，不增加到达时间或停车要求。新目标立即替换旧目标，纵向经过后释放，实际状态再平滑归中。
+参数版本为`development-2.0.0-ep-plan`。基础规划按L0/T0中性参数求解，保留导航、合法换道、跟车、归道和让行。高层语义只能选择当帧允许的组合、最多三个有序关注对象和一个局部目标。普通右换道、归道及右侧超越分别判断。
 
-当前车道属于既定导航时，局部参考保留平台已经构造并核查的完整平滑连接，不再用原生车道中心线重拼而截断环岛入口或出口。普通车道保持直接跟踪这条中心参考，不再把瞬时转角误差外推成30米五次恢复曲线；初始横向偏差由MPC既有的渐进恢复走廊和跟踪代价处理，转角速率与加速度连续性约束不变。主动变道和模型局部引导点仍生成五次参考。非导航邻道仍核验后继拓扑，不直接跳回原导航车道，也不放宽转向角或扩大道路来掩盖转弯失败。
+公开导航、真实车道中心线和经过核验的连接段提供方向、曲率、车道区域和进度。控制变量为30步加速度和前轮转角。优化器用自行车动力学积分、正则化Gauss-Newton SQP和OSQP，冷启动只生成一组控制初值，热启动移位上一周期的控制序列。终端偏好只惩罚车体超出目标车道的部分。
 
-沿车道制动也使用曲率前馈和质心侧偏补偿，避免已进入弯道时因为航向误差变小而把转角回零。有限制动候选先按安全验收、预测碰撞、实际越界越线排序，再比较越停止线状态、速度积分得到的真实制动行程及末速；制动能力相同时优先减小导航横向/方向偏差，不能因偏离导航后Frenet投影前进较少而获选。`braking_risk_metrics`与`braking_risk_order_fields`公开排序证据；没有安全解仍单列紧急状态，不把最低风险候选记为安全解。
+无安全解时只构造一组受变化率和非负速度限制的紧急制动，弯道保留曲率前馈。紧急状态单列，不能用作正常参照或经验。
 
-跟车使用前后车外廓之间的净间距，期望值为 `mpc.follow_min_gap_m + mpc.follow_time_headway_s * 自车速度`，默认2米加1.2秒时距，例如10m/s时为14米。速度目标结合时距和相对停车距离包络；`mpc.safety_penalties.following_headway`默认20，仅惩罚欠时距，不增加QP硬约束或安全资格门槛，近距和切入后仍可连续减速恢复。真实车体碰撞验收独立保留。`plan.diagnostics.following`记录实际/期望初始净间距和预测最小时距裕量。
+跟车使用前后车外廓净距，期望值为`mpc.follow_min_gap_m + headway * v`。策略时距见`strategy.longitudinal`。速度上界同时考虑跟车时距和相对停车距离，欠距另有软代价。真实尺寸碰撞与终端可停车空间仍须独立验收。
 
-跟驰包络只作用于参考走廊内的同向主运动对象（沿参考向前速度大于横向速度绝对值），以及静态/低速阻挡物；预测切入后成为同向前车的阶段仍可加入。移动横穿与对向对象继续参与全部逐时实体避碰和路权审计，不套同向跟车的时距与终端停车包络。`following.candidate_classification`记录逐预测时刻分类，`entity_collision_target_ids`用于核查对象并未从碰撞检查中删除。
+每个候选节点都根据自车和预测对象的实体横向投影重叠情况更新前车。横穿与对向运动对象继续参与避碰和路权审计。`following.lead_ids`按初始与后续节点保存前车身份。
 
 道路优先级审计在当前感知候选（车道范围对象与BEV内动态对象的并集）中冻结具有公开车道的车辆/自行车状态，独立于八向代表及模型关注筛选判断让行。规则通路由当前运动方向和公开后继几何确定，不复用EKF短时后继假设；EKF后继仍用于动态避碰预测。`road_rule_observations`绑定原帧、时间和坐标；`rule_observation_scope`分别记录路权对象与MPC优化对象，不读取周车隐藏路线。
 
@@ -80,7 +80,7 @@ python scripts/check_environment.py
 
 MPC时域3秒、控制网格0.1秒、物理子步0.02秒。重规划频率可选1、2、10Hz，默认10Hz；同步模式计算完成后执行前10、5、1段控制。本分支在 `config/parameters.json` 改 `clock.planner_hz`，不提供CARLA运行入口。不要把1Hz误理解为第一项控制恒持1秒。
 
-普通候选必须满足真实尺寸避碰、道路/实线/停止截面、限速、控制边界、控制变化率与跟踪带，并经0.02秒子步复核。未找到普通安全候选则重新计算并验收制动；日志分别保存 `normal`、`safe_brake`、`emergency_unverified`。最后一类按用户确定的实验策略仍执行，但仍可能碰撞，不是安全成功，也不作为合格经验。异常输入仍报错。求解名义预算冷启动2秒、后续1秒、最多10次SQP，不宣称实时达标；同步优先验证规划效果。本地CPU检查可出现数百毫秒单次求解，1、2、10Hz是仿真重规划节拍，整体墙钟耗时必须另测。
+普通候选必须满足真实尺寸避碰、道路、实线、停车截面、限速和物理边界，并经0.02秒子步复核。日志使用`normal`和`emergency_brake`区分正常解和紧急制动。`safety_feasible`单列约束验收结果，紧急状态可能仍有风险。
 
 四个模型/记忆开关都关时默认仍在1Hz构建BEV、OCC、检索八向和真实DINO，并计算独立无语义参照MPC、质量分和轨迹BEV。`diagnostics.enabled / dino` 为显式诊断开关，默认均true；诊断不打开模型、不读写记忆。真实DINO权重须已下载，不能用随机特征替代。
 
@@ -100,7 +100,7 @@ python scripts/run_highway.py --scenario intersection --seed 1 --duration 30 --f
 
 ## 3. 配置两个模型
 
-系统提示词在 `config/prompts.yaml` 中修改：`fast.system` 用于快模型，`reflection.system` 用于反思模型，两者独立。使用 YAML 多行文本 `system: |`；程序不对大括号作模板替换。默认回答包含 `scene`、`decision`、`attention`、`local_goal` 四部分，输出协议为 `driving-decision-2.0`；单点Frenet坐标协议仍为 `local-goal-frenet-1.0`。修改后重新启动生效，实际提示词原文及SHA256保存在每轮 `configuration.json` 的 `models` 中。
+常规与反思均使用`config/prompts.yaml`的driving-decision-3.0和`config/parameters.json`指定的`qwen3-vl-32b`。服务端须已提供该模型名，地址和凭据使用个人配置。示例配置中的旧模型名在启动时被覆盖。
 
 四部分回答格式（以下是空交通直路示意，数值仍须通过本帧道路校验）：
 
@@ -111,8 +111,8 @@ python scripts/run_highway.py --scenario intersection --seed 1 --duration 30 --f
     "reason": "本车道可通行，已知导航要求继续前进。"
   },
   "decision": {
-    "lateral": {"action": "保持车道", "reason": "当前没有换道需求。"},
-    "longitudinal": {"action": "维持速度", "reason": "当前速度符合给定速度要求，前方没有已知通行约束。"}
+    "lateral": {"action": "T0", "reason": "当前没有换道需求。"},
+    "longitudinal": {"action": "L0", "reason": "当前速度符合给定速度要求，前方没有已知通行约束。"}
   },
   "attention": [],
   "local_goal": {
@@ -123,11 +123,11 @@ python scripts/run_highway.py --scenario intersection --seed 1 --duration 30 --f
 }
 ```
 
-`delta_s_m` 从输入原帧自车投影开始沿冻结参考线向前，`d_m` 相对同一参考线左正右负，均为米；`d_m`不是相对自车的横移。新有效目标在下一次MPC立即替换旧目标；自车中心纵向经过原目标截面后全部释放，即使横向未完成。目标没有到达时间或目标速度，不是停车终点。解释目标所需的参考、合法候选车道及导航规则摘要由程序随原帧提供，不能用BEV直角坐标替代Frenet弧长。
+`delta_s_m`从原帧自车投影沿冻结参考向前，`d_m`相对同一参考中心，左正右负。原帧目标保留世界坐标，实际通过或失效时释放。L5允许目标为空并关闭吸引。
 
-`attention` 每项只含 `id`、`reason`，最多3项；数组顺序由程序转为内部 `rank=1,2,3`。场景、行动和目标理由均不可为空。横纵向行动采用提示词列出的枚举值；这些行动文字用于解释和核查，不直接设定速度、加速度或制动，规划仍使用关注对象与一个几何引导点。完整四部分保存在模型日志的 `answer.model_output`，并记录 `answer.output_protocol_version`。
+`attention`最多3项，每项只含`id`和`reason`，按数组顺序确定排名。只可选择`allowed_pairs`中的一组纵横向编号，程序二次验证当前道路、动作阶段和目标许可。无效语义退回同一个基础MPC。
 
-为读取既有经验，内部 `explanation` 及在线经验写入保留旧存储契约：场景、决策及选点理由由程序映射，适用条件明确标注为程序兼容说明；模型不再被要求生成旧四段说明。已冻结旧提示词仍可返回完整旧三部分回答，日志会标记 `attention-goal-explanation-1.0`，不接受两种协议混合。既有记忆库不自动改写。
+旧经验仍按原存储协议读取。新经验在`answer.strategy`中保存纵横向编号，在原有说明中记录适用条件。没有策略字段的旧经验不补写历史决策。
 
 本轮修改不自动覆盖实验目录中的配置副本。若命令使用 `--prompts-config "$EXP_ROOT/config/prompts.yaml"`，加载的仍是该实验副本；开始新的实验批次时明确选用新版，B/C等对比组保持同一提示词与协议版本。
 
@@ -192,7 +192,7 @@ python scripts/run_highway.py --scenario highway --fast server --reflection serv
 
 DINO身份计算先按官方纯重命名规则统一注意力层的`query/key/value/output.dense`与`q_proj/k_proj/v_proj/o_proj`，再校验完整配置及全部张量的数据类型、形状和字节。相同Base权重在已验证的Transformers 5.10.2与5.22.2中得到同一指纹，无需改写当前离线库或重提特征；参数名规范化有冲突则报错。其他未知架构/权重差异仍不能混检。曾保存旧运行时指纹`181f…`的其他库不会自动改标签，须另做真实资产核验；当前正式离线库使用`7fdb…`，保持原文件与审核证据。
 
-当前表示版本为 `bev-occ-grid-2.1`；NAVSIM白底、浅灰道路及对象配色，不绘制车道边界线和分割线，仅保留深灰虚线中心参考路径；历史轨迹采用鲜亮的同色系饱和度渐变。目标参考线与沿线距离标记只进入模型图和回放，不进入DINO特征图或OCC。模型文本包含自车状态、统一候选对象列表、合法目标参考和必要图像说明，命中时附历史情境和参考答案；不发送完整地图边界、历史状态列表或检索四矩阵。目标参考摘要另携带输入帧、仿真时间、参考身份、当前横偏、候选车道及相关导航规则，供正确解释Frenet目标。同一对象真值仅发送一次，提示词聚焦驾驶任务、决策依据和输出协议。
+当前表示版本为 `bev-occ-grid-2.1`；NAVSIM白底、浅灰道路及对象配色，不绘制车道边界线和分割线，仅保留深灰虚线中心参考路径；历史轨迹采用鲜亮的同色系饱和度渐变。目标参考线与沿线距离标记只进入模型图和回放，不进入DINO特征图或OCC。模型用自车坐标读取当前候选的位置、实际速度、加速度和相对朝向。车道列表合并横偏、宽度、拓扑、限速和许可，`allowed_pairs`按纵向编号列出允许的横向编号。目标仍使用沿车道的Frenet坐标。模型文本中的运动量显示至两位小数，帧号、时间、参考身份和原始精度保留在程序及日志中。只有低分反思才附首轮输出、诊断摘要及命中的经验要点。
 
 在线新经验须声明 `local-goal-frenet-1.0` 并保存原帧目标参考。离线回顾型经验通过独立只读适配器读取完整文本，不伪造在线模型答案或PDM验收。道路、运动或观测证据不足仅限制对应检索通道，未知保持未知；原帧、时间、资产哈希、版本、DINO身份及人工审核绑定仍须通过检查。未审核的`pending`记录不进入快照，冻结离线库不能作为在线写入库。被排除原因可在轮初 `memory_snapshot.jsonl` 和 `configuration.json` 查看。
 
@@ -216,7 +216,7 @@ BEV、OCC、八向分别在自身有效候选池中取最相似的一条，八�
 
 本版取消加权融合、融合分门槛和最终Top-K重排；旧 `weights / minimum_score / final_k` 配置会明确报错，请使用以上字段。`retrieval.jsonl`保存各通道有效性、排除原因、第一名及`matched_channels`，没有`fused`分数。检索策略版本为`bev-occ-eight-channel-top1-3.1`；允许只读加载3.0/2.0的兼容资产并按当前策略重算，不改写旧特征、教师回答或审核证据。各通道资格由`representation_channel_eligibility()`实际计算，不使用空函数或缺失值补零。仅自比较有效不代表跨场景一定命中。
 
-以上为开发起点，不是已优化的检索参数。禁跨邻道及40米/20米范围外的对象不进入模型数值真值或MPC对象集合；原始快照、BEV/OCC图像上下文和物理世界保留，不能据此把其数值重新加入规划。检索八向使用自身现有范围与准入规则。
+以上为开发起点，不是已优化的检索参数。基础MPC使用前40米、后20米合法车道链对象。模型候选还包括BEV窗口内动态对象，车道链范围外的动态对象仅在被关注时加入MPC优化集。检索八向使用自身现有范围与准入规则。
 
 空库采集，不检索历史：
 
@@ -239,10 +239,10 @@ python scripts/run_highway.py --scenario highway --fast api --reflection api --r
 读固定库，修正经验写入另一个库：
 
 ```bash
-python scripts/run_highway.py --scenario highway --fast api --reflection api --retrieve --write-memory --memory-mode formal --memory-read-dir outputs/memory_db/frozen_01 --memory-write-dir outputs/memory_db/new_reflections --episodes-dir outputs/episodes/online_eval --live
+python scripts/run_highway.py --scenario highway --fast api --reflection api --retrieve --write-memory --memory-mode collect --memory-read-dir outputs/memory_db/frozen_01 --memory-write-dir outputs/memory_db/new_reflections --episodes-dir outputs/episodes/online_eval --live
 ```
 
-`collect` 接收通过验收的快答案或反思答案；`formal` 只接收通过验收的反思答案。没有有效模型答案时，开启写入也不会生成经验。检索结果供快模型使用；关闭快模型时，检索只会留下检索记录，不直接改变 MPC。每轮只读轮初快照，本轮新增经验从下一轮起才可检索。
+常规决策不检索。每个控制周期独立求解首轮候选与无语义参照。首轮可执行、安全且有效评分低于0.7时才触发已开启的反思。检索开启时每通道各取Top1，按经验ID合并。反思在同一帧、同一预测包和首轮前状态上重算一次，安全可行且评分不降低时采用。正式模式只读。采集模式下，新增经验下一轮才可检索。
 
 ## 5. 批量运行与 seed
 
@@ -369,23 +369,22 @@ python scripts/memory_admin.py --memory-dir outputs/memory_db/experiment_01 inva
 
 ## 8. 单目标与势场参数
 
-基础参考参数在`config/parameters.json`的`local_reference`组配置；单目标参数在`local_goal`组，答案协议在`models.answer_protocol_version`。原`guide_points`和`mpc.weights.guide_contour`不再接受。
+参数集中在`config/parameters.json`。车道选择见`local_reference`，策略和兼容矩阵见`strategy`，关注、目标吸引和策略参数调制开关见`semantic_modules`。
 
 | 单目标参数 | 初值及含义 |
 |---|---|
 | `local_goal.minimum_delta_s_m / maximum_delta_s_m` | `2 / 70`米，同时受原参考线覆盖限制 |
-| `local_goal.maximum_lateral_slope` | `0.35`，几何粗筛的`abs(d-d_ego)/delta_s`上界 |
 | `local_goal.passed_tolerance_m` | `0.001`米，真实自车中心的纵向通过容差 |
 | `local_goal.projection_window_m` | `120`米，原参考线连续投影搜索窗 |
 | `local_goal.attraction_weight` | `3`，单次首次到达吸引项的独立权重，开发起点 |
-| `local_goal.longitudinal_scale_m / lateral_scale_m` | `30 / 15`米，同一冻结平滑车道参考上的弧长/横偏尺度 |
+| `local_goal.longitudinal_scale_m / lateral_scale_m` | `20 / 3.5`米，同一冻结平滑车道参考上的弧长/横偏尺度 |
 | `local_goal.potential_shift` | `6`，吸引能量减去的常数，不改变梯度或最优解 |
 | `risk.classes.*.longitudinal_m / lateral_m / peak` | 机动车`20/6/8`、自行车`10/3/12`、行人`10/10/16`、道路障碍`12/4/8`；前两项为椭圆半轴（米），末项为无量纲中心峰值 |
 | `risk.attention_increment` / `mpc.weights.risk` | `1 / 2`，关注倍率为`1+1/排名`，外围风险权重独立乘2 |
 
 排斥场用自车中心与对象中心在同一冻结平滑车道Frenet参考上的差构成椭圆半径`rho`；`rho<1`时使用`S=1-10rho³+15rho⁴-6rho⁵`，中心到边界连续衰减，边界外为零。椭圆沿车道弯曲，不再按实体边界净距或矩形平台构建势场。势源取优化集O，即车道范围L内全部对象与模型最多3个关注对象的并集；L外关注对象允许向合法自车域内产生排斥影响。L内关注者按原排名增强，同ID只计算一个势源。场仅在该合法连续车道走廊内有定义；域外标无效，不能作为零成本捷径。
 
-吸引项在目标冻结的平滑Frenet参考上比较弧长/横偏，在原协议首次上穿截面位置或未到达的末端只评价一次，并减常数6；目标替换、释放、失效协议不变。规划风险按预测时刻对齐，逐时刻求和再平均；二维叠加图显示空间势值，不等于将固定目标吸引在每个节点重复累加。完整车体碰撞、道路及不可跨越线约束仍保留，旧倒距离软势与线类软势已移除。峰值有限且中心梯度为零，平滑场本身不保证避碰。
+吸引项只计算一次。在冻结Frenet坐标中插值首次穿越目标截面的横偏，未穿越时使用终端横偏和非负剩余弧长。代价为`1.5*(lambda_s*H(es/20)+lambda_d*(ed/3.5)^2)-6`，其中H在单位区间内为平方，区间外为线性延拓。L5关闭吸引。跟车、让行、主动减速或法定停车时关闭纵向吸引。
 
 ## 9. 采集正式场景的离线记忆素材
 

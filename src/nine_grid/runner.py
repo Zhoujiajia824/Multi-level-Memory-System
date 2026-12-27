@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 import numpy as np
 from shapely.geometry import box, Polygon
-from .contracts import ANSWER_PROTOCOL_VERSION, ReflectionTask, RetrievalResult, plain
+from .contracts import ANSWER_PROTOCOL_VERSION, MODEL_OUTPUT_PROTOCOL_VERSION, ReflectionTask, RetrievalResult, plain
 from .goals import build_goal_reference
 from .highway import HighwayAdapter
 from .memory import MemoryStore
@@ -19,7 +19,8 @@ from .planner_factory import create_planner
 from .planning_context import prepare_planning_context
 from .perception_scope import perception_scene
 from .prediction import Predictor
-from .quality import evaluate, admissible, reflection_reasons, execution_audit
+from .quality import (evaluate, admissible, reflection_reasons, execution_audit,
+                      eligible_for_reflection, accept_revision)
 from .representations import build_representations, DINOExtractor, NineGridBuilder, render_goal_overlay
 from .retrieval import retrieve
 from .runtime import EpisodeWriter, ReflectionWorker, make_record
@@ -102,9 +103,52 @@ def capture_payload(scene):
         global_map_asset=scene.assets.get('global_map_json'),map_crop='局部显示为自车中心前后左右各150米；完整地图另存为不可变资产')
 
 
+def revise_once(planner, before, task, client, config, writer):
+    """单次反思事务。拒绝、模型错误或重求解异常均恢复首轮实际后状态。"""
+    first=planner.export_reference_state()
+    chosen=False
+    event=dict(frame_id=task.frame_id,time=task.time,q0=task.quality.score,q1=None,
+               original_answer=task.raw_answer,first_plan=task.plan,retrieved=task.retrieval.scores,
+               reasons=task.errors)
+    try:
+        prompt=build_prompt(task.scene,task.representations,task.retrieval,task)
+        images=model_image_paths(task.scene,task.representations)
+        writer.append('model_inputs',dict(frame_id=task.frame_id,time=task.time,
+                      role='reflection',prompt=prompt,images=images))
+        raw=client.call(prompt,images)
+        event['raw']=raw
+        answer=parse_answer(raw,task.scene,source='reflection',
+            max_characters=config['models']['answer_max_characters'],
+            reference=task.scene.diagnostics['goal_reference'],config=config)
+        event['answer']=answer
+        planner.restore_reference_state(before)
+        revised=planner.solve(task.scene,task.predictions,answer)
+        revised_quality=evaluate(task.scene,revised,task.baseline,task.predictions,config)
+        audit=execution_audit(task.scene,revised,task.predictions,config)
+        event.update(q1=revised_quality.score,revision=revised,quality=revised_quality,audit=audit)
+        chosen=bool(revised.diagnostics.get('semantic_enabled') and not audit['alarm'] and
+                    accept_revision(revised,revised_quality,task.quality))
+        event['reason']='安全可行且评分不下降' if chosen else '修正语义无效、未通过安全检查或评分无效/下降'
+        if chosen:
+            return revised,revised_quality,answer,audit,event
+    except (CommunicationFailure,ValueError,RuntimeError,OSError,ArithmeticError) as error:
+        event.update(reason='反思失败，保留首轮',error=f'{type(error).__name__}: {error}')
+    finally:
+        if not chosen:
+            planner.restore_reference_state(first)
+        event['adopted']=chosen
+        writer.append('reflection',event)
+    return task.plan,task.quality,task.answer,None,event
+
+
 def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=None,memory_write_dir=None,
                 retrieve_enabled=False,write_enabled=False,memory_mode='collect',seed=1,live=False,video=False,
                 fast_client=None,reflection_client=None,extractor=None,adapter_factory=None):
+    if memory_mode=='formal' and write_enabled:
+        raise ValueError('正式评测记忆库只读')
+    config={**config,'memory':{**config.get('memory',{}),'mode':memory_mode}}
+    model_settings={key:{**value,'model':config['models']['model_id']}
+                    for key,value in model_settings.items() if key in ('fast','reflection')}
     fast=fast_client if fast_client is not None else VisionClient('fast',model_settings['fast'])
     reflection=reflection_client if reflection_client is not None else VisionClient('reflection',model_settings['reflection'])
     # 基础模式仍保留低频表示与质量诊断；语义和记忆开关不由诊断启用。
@@ -121,7 +165,7 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
     diagnostic_config=config.get('diagnostics',{})
     diagnostics_enabled=bool(diagnostic_config.get('enabled',True))
     representations_enabled=diagnostics_enabled or not pure_base
-    quality_enabled=diagnostics_enabled or not pure_base
+    quality_enabled=diagnostics_enabled or not pure_base or memory_mode=='formal'
     skipped_stages=[] if diagnostics_enabled else ['base_diagnostics_explicitly_disabled']
     # 本地模型导入/配置先于图像解码，且绝不以随机特征替代真实权重。
     if (retrieve_enabled or write_enabled or (diagnostics_enabled and diagnostic_config.get('dino',True))) and extractor is None:
@@ -140,7 +184,7 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                     for role,client in (('fast',fast),('reflection',reflection))},seed=seed,
             effective_parameters_sha256=hashlib.sha256(json.dumps(plain(config),ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8')).hexdigest(),
             numerical_threads={name:os.environ.get(name) for name in ('MKL_NUM_THREADS','OPENBLAS_NUM_THREADS')},
-            answer_protocol_version=ANSWER_PROTOCOL_VERSION,
+            answer_protocol_version=ANSWER_PROTOCOL_VERSION,model_output_protocol=MODEL_OUTPUT_PROTOCOL_VERSION,
             execution_mode=execution_mode,runtime_mode=runtime_mode,skipped_stages=skipped_stages,
             retrieval_enabled=retrieve_enabled,write_enabled=write_enabled,memory_mode=memory_mode,
             memory_read_dir=str(memory_read_dir),memory_write_dir=str(memory_write_dir),snapshot_id=store.snapshot_id,
@@ -212,7 +256,7 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
         reference_planner=create_planner(config) if quality_enabled else None
         predictor=Predictor(config)
         grids=NineGridBuilder(config) if representations_enabled else None
-        if not pure_base:
+        if asynchronous and not pure_base:
             worker=ReflectionWorker(reflection,lambda:create_planner(config),config,store,writer,write_enabled)
         if asynchronous and fast.enabled:
             async_fast=AsyncFastModelWorker(fast,config=config,writer=writer)
@@ -358,39 +402,39 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                 missed=max(0,int(math.floor((scene.time-next_source_time)/source_period+1e-7)))
                 summary['source_periods_skipped']+=missed
                 next_source_time+=(missed+1)*source_period
+            stage_started=time.perf_counter()
+            planning_input,predictions=prepare_planning_context(scene,config,predictor=predictor)
+            timing['prediction_s']=time.perf_counter()-stage_started
+            timing['prediction_preparation_s']=getattr(predictor,'preparation_seconds',0.)
+            writer.append('predictions',predictions)
             source_frame=representations_enabled and source_due
             raw,answer_errors=None,[]
             reps=None
             pending_task=None
-            if source_frame:
-                # 原帧的固定参考同时绑定模型输入、答案、反思和记忆，不能中途重解释。
+            capture_dir=writer.path/'captures'/f'{step:06d}'
+            active_retrieval=RetrievalResult(scene.frame_id,time=scene.time,snapshot_id=store.snapshot_id)
+            def capture_current():
+                planner.annotate(planning_input,predictions)
+                scene.diagnostics.update({k:planning_input.diagnostics[k] for k in
+                    ('maneuver_state','current_strategy','derived_stop_s')})
                 scene.diagnostics['goal_reference']=build_goal_reference(
-                    model_scene,config,request_version=summary['fast_requests']+1)
+                    planning_input,config,request_version=step+1)
+                planning_input.diagnostics['goal_reference']=scene.diagnostics['goal_reference']
                 stage_started=time.perf_counter()
-                capture_dir=writer.path/'captures'/f'{step:06d}'
-                if hasattr(adapter, 'capture_model_camera'):
-                    adapter.capture_model_camera(scene, capture_dir)
-                reps=build_representations(scene,capture_dir,extractor,grid_builder=grids)
+                if hasattr(adapter,'capture_model_camera'):
+                    adapter.capture_model_camera(scene,capture_dir)
+                result=build_representations(scene,capture_dir,extractor,grid_builder=grids)
                 timing['representations_s']=time.perf_counter()-stage_started
                 timing_samples['representations'].append(timing['representations_s'])
                 scene.assets['scene_json']=writer.save(f'captures/{step:06d}/scene.json',capture_payload(scene))
-                if retrieve_enabled:
-                    stage_started=time.perf_counter()
-                    active_retrieval=retrieve(reps,records,snapshot_id=store.snapshot_id,config=config)
-                    timing['retrieval_s']=time.perf_counter()-stage_started
-                    timing_samples['retrieval'].append(timing['retrieval_s'])
-                else:
-                    active_retrieval=RetrievalResult(scene.frame_id,snapshot_id=store.snapshot_id,time=scene.time,
-                        diagnostics={'reason':'检索开关关闭','candidates':[],'all_records':[]})
-                summary['retrieval_hits']+=len(active_retrieval.records)
-                writer.append('retrieval',dict(frame_id=scene.frame_id,time=scene.time,snapshot_id=store.snapshot_id,scores=active_retrieval.scores,
-                    records=[{'id':r['id'],'revision':r.get('revision',1)} for r in active_retrieval.records],
-                    enabled=retrieve_enabled,diagnostics=active_retrieval.diagnostics,
-                    wall_seconds=timing['retrieval_s']))
+                planning_input.assets.update(scene.assets)
+                return result
+            if source_frame:
+                reps=capture_current()
                 if not asynchronous:
                     active_answer=None
                 if fast.enabled:
-                    prompt=build_prompt(scene,reps,active_retrieval)
+                    prompt=build_prompt(scene,reps)
                     images=model_image_paths(scene,reps)
                     writer.append('model_inputs',dict(frame_id=scene.frame_id,time=scene.time,prompt=prompt,images=images,
                         object_input_count=perception_scope['selected_count'],
@@ -399,12 +443,12 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                         lane_scope_ids=perception_scope['lane_scope_ids'],
                         bev_dynamic_ids=perception_scope['bev_dynamic_ids'],
                         outside_lane_ids=perception_scope['outside_lane_ids'],
-                        answer_protocol_version=ANSWER_PROTOCOL_VERSION,
+                        answer_protocol_version=ANSWER_PROTOCOL_VERSION,model_output_protocol=MODEL_OUTPUT_PROTOCOL_VERSION,
                         goal_reference_id=scene.diagnostics['goal_reference']['reference_id']))
                     summary['fast_requests']+=1
                     if asynchronous:
                         pending_task=AsyncInferenceTask(scene,reps,prompt,images,active_retrieval,
-                            request_version=summary['fast_requests'],reference=scene.diagnostics['goal_reference'])
+                            request_version=step+1,reference=scene.diagnostics['goal_reference'])
                     else:
                         summary['fast_calls']+=1
                     if not asynchronous:
@@ -428,11 +472,6 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                         timing['model_s']=time.monotonic()-call_start
             if asynchronous:
                 consume_async_results()
-            stage_started=time.perf_counter()
-            planning_input,predictions=prepare_planning_context(scene,config,active_answer,predictor=predictor)
-            timing['prediction_s']=time.perf_counter()-stage_started
-            timing['prediction_preparation_s']=getattr(predictor,'preparation_seconds',0.)
-            writer.append('predictions',predictions)
             if pending_task is not None:
                 source_contexts[pending_task.request_version]=(copy.deepcopy(predictions),planner.export_reference_state())
                 if not async_fast.submit(pending_task):
@@ -440,7 +479,9 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                     summary['async_submission_rejected']+=1
                     writer.append('async_fast_admission',dict(frame_id=scene.frame_id,time=scene.time,status='后台快模型未接纳请求'))
             stage_started=time.perf_counter()
+            before=planner.export_reference_state()
             plan=planner.solve(planning_input,predictions,active_answer)
+            active_answer=planner.intent
             timing['mpc_s']=time.perf_counter()-stage_started
             # 最终执行审计先于评分、记录和显示；不会将未通过的正常轨迹
             # 写成将执行的轨迹，也不会用旧控制掩盖新目标的失败。
@@ -454,6 +495,67 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                 audit=execution_audit(planning_input,plan,predictions,config)
             timing['execution_audit_s']=time.perf_counter()-stage_started
             timing_samples['execution_audit'].append(timing['execution_audit_s'])
+            if quality_enabled and not asynchronous:
+                stage_started=time.perf_counter()
+                reference=reference_planner.solve(planning_input,predictions,None)
+                timing['reference_s']=time.perf_counter()-stage_started
+                timing_samples['reference'].append(timing['reference_s'])
+                stage_started=time.perf_counter()
+                quality=evaluate(planning_input,plan,reference,predictions,config)
+                timing['quality_s']=time.perf_counter()-stage_started
+                timing_samples['quality'].append(timing['quality_s'])
+                threshold=config['quality']['minimum_score']
+                triggers=reflection_reasons(quality,threshold=threshold)
+                if not quality.valid:
+                    triggers=list(quality.reasons)
+                if plan.diagnostics.get('emergency'):
+                    triggers.append('紧急制动不参与反思')
+                decision=dict(q0=quality.score,q1=None,reasons=triggers,triggered=False,
+                              retrieved=False,adopted=False,reason='有效候选未低于阈值或候选不可评分')
+                if eligible_for_reflection(plan,quality,threshold) and reflection.enabled:
+                    decision.update(triggered=True)
+                    if reps is None:
+                        # 非常规模型帧也使用本帧图像、预测和求解前动作上下文。
+                        first_state=planner.export_reference_state()
+                        try:
+                            planner.restore_reference_state(before)
+                            reps=capture_current()
+                        finally:
+                            planner.restore_reference_state(first_state)
+                    if retrieve_enabled:
+                        stage_started=time.perf_counter()
+                        active_retrieval=retrieve(reps,records,snapshot_id=store.snapshot_id,config=config)
+                        timing['retrieval_s']=time.perf_counter()-stage_started
+                        timing_samples['retrieval'].append(timing['retrieval_s'])
+                        summary['retrieval_hits']+=len(active_retrieval.records)
+                        decision.update(retrieved=True,sources=active_retrieval.scores)
+                        writer.append('retrieval',dict(frame_id=scene.frame_id,time=scene.time,
+                            snapshot_id=store.snapshot_id,scores=active_retrieval.scores,
+                            records=[{'id':r['id'],'revision':r.get('revision',1)} for r in active_retrieval.records],
+                            enabled=True,diagnostics=active_retrieval.diagnostics,wall_seconds=timing['retrieval_s']))
+                    original=raw or (active_answer.raw if active_answer else '本帧无语义，基础MPC')
+                    task=ReflectionTask(planning_input,reps,predictions,active_answer,original,
+                        triggers+answer_errors,plan,reference,quality,active_retrieval)
+                    stage_started=time.perf_counter()
+                    plan,quality,active_answer,new_audit,event=revise_once(planner,before,task,reflection,config,writer)
+                    timing['reflection_s']=time.perf_counter()-stage_started
+                    summary['reflection']['completed']+=1
+                    status='accepted' if event['adopted'] else ('failed' if 'error' in event else 'rejected')
+                    summary['reflection'][status]+=1
+                    decision.update({key:event[key] for key in ('q1','reason','adopted')})
+                    if event['adopted']:
+                        audit=new_audit
+                        active_answer_retrieval=active_retrieval
+                elif not reflection.enabled:
+                    decision['reason']='反思关闭'
+                plan.diagnostics['reflection']=decision
+                plan.diagnostics['model_errors']=answer_errors
+                plan.diagnostics['raw_model_output']=active_answer.raw if active_answer else raw
+                summary['quality_total']+=1
+                summary['quality_valid']+=int(quality.valid)
+                summary['safety_alarms']+=int(quality.precollision or quality.collision)
+                writer.append('quality',dict(frame_id=scene.frame_id,time=scene.time,quality=quality,
+                              reference_plan=reference,reflection=decision))
             summary['safe_braking_steps']+=int(plan.diagnostics.get('execution_mode')=='safe_brake')
             summary['emergency_steps']+=int(plan.diagnostics.get('emergency',False))
             summary['execution_alarms']+=int(audit.get('alarm',False))
@@ -475,7 +577,7 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
             timing['world_plan_s']=time.perf_counter()-stage_started
             timing_samples['world_plan'].append(timing['world_plan_s'])
             goal_overlay_path=None
-            if source_frame and async_fast is None:
+            if reps is not None and async_fast is None:
                 stage_started=time.perf_counter()
                 try:
                     overlay_path=capture_dir/'goal_overlay.png'
@@ -494,44 +596,23 @@ def run_episode(config,model_settings,episode_id,episodes_dir,memory_read_dir=No
                 plan=plan,goal_overlay_path=str(goal_overlay_path.resolve()) if goal_overlay_path is not None else None))
             if 'goal_state' in plan.diagnostics or 'goal_events' in plan.diagnostics:
                 writer.append('goals',dict(frame_id=scene.frame_id,time=scene.time,
-                    answer_protocol_version=ANSWER_PROTOCOL_VERSION,
+                    answer_protocol_version=ANSWER_PROTOCOL_VERSION,model_output_protocol=MODEL_OUTPUT_PROTOCOL_VERSION,
                     goal_state=plan.diagnostics.get('goal_state'),goal_events=plan.diagnostics.get('goal_events',[])))
-            # 仅快模型原帧评估反思；参考规划实例不输出任何执行控制。
-            if source_frame and async_fast is None:
-                stage_started=time.perf_counter()
-                base_scene,base_predictions=prepare_planning_context(scene,config,existing=predictions)
-                reference=reference_planner.solve(base_scene,base_predictions,None)
-                timing['reference_s']=time.perf_counter()-stage_started
-                timing_samples['reference'].append(timing['reference_s'])
-                stage_started=time.perf_counter()
-                quality=evaluate(planning_input,plan,reference,predictions,config)
-                timing['quality_s']=time.perf_counter()-stage_started
-                timing_samples['quality'].append(timing['quality_s'])
-                logger.info('仿真 %.1fs：轨迹可执行=%s，安全条件满足=%s，候选=%s，主求解=%.1fms（%s），预测=%.1fms，表示=%.1fms，参照=%.1fms，评分=%.1fms，质量=%s，预碰撞=%s，可见对象=%d',
-                    scene.time,plan.valid,plan.diagnostics.get('safety_feasible'),plan.diagnostics.get('candidate_source'),
-                    timing['mpc_s']*1000,'首次' if timing['mpc_cold_start'] else '后续',
-                    timing['prediction_s']*1000,timing['representations_s']*1000,timing['reference_s']*1000,
-                    timing['quality_s']*1000,quality.score,quality.precollision,len(scene.actors))
-                summary['quality_total']+=1
-                summary['quality_valid']+=int(quality.valid)
-                summary['safety_alarms']+=int(quality.precollision or quality.collision)
-                writer.append('quality',dict(time=scene.time,quality=quality,reference_plan=reference))
+            if reps is not None and not asynchronous:
                 # 保存实际使用的预测和参照，不能仅凭低频历史重新估计 EKF 后冒充原帧回放。
                 scene.assets['planning_evidence_json']=writer.save(f'captures/{step:06d}/planning_evidence.json',
                     dict(frame_id=scene.frame_id,time=scene.time,version=scene.version,
                          predictions=predictions,plan=plan,reference=reference,quality=quality,
                          selected_answer=active_answer,raw_fast_answer=raw,retrieval=active_retrieval.scores,
-                         answer_protocol_version=ANSWER_PROTOCOL_VERSION,goal_reference=scene.diagnostics['goal_reference']))
-                triggers=reflection_reasons(quality,bool(answer_errors),config['quality']['minimum_score'])
-                if raw is not None and triggers and worker is not None:
-                    task=ReflectionTask(copy.deepcopy(scene),reps,copy.deepcopy(predictions),active_answer,raw,triggers+answer_errors,
-                                        plan,reference,quality,active_retrieval)
-                    worker.submit(task)
-                elif write_enabled and memory_mode=='collect' and not triggers and admissible(active_answer,plan,quality,config['quality']['minimum_score']):
+                         answer_protocol_version=ANSWER_PROTOCOL_VERSION,model_output_protocol=MODEL_OUTPUT_PROTOCOL_VERSION,goal_reference=scene.diagnostics['goal_reference']))
+                if write_enabled and memory_mode=='collect' and admissible(active_answer,plan,quality,config['quality']['minimum_score']):
                     try:
                         record=make_record(scene,reps,active_answer,quality,scene.assets['scene_json'])
                         store.write(record,reps)
-                        summary['written_fast']+=1
+                        if active_answer.source=='reflection':
+                            summary['reflection']['written']+=1
+                        else:
+                            summary['written_fast']+=1
                         writer.append('memory_admission',dict(frame_id=scene.frame_id,status='快答案验收通过',record_id=record.id))
                     except (ValueError,OSError) as exc:
                         writer.append('memory_admission',dict(frame_id=scene.frame_id,status='拒收',reason=str(exc)))

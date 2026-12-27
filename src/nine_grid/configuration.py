@@ -135,16 +135,20 @@ FIXED_CONTRACT = {
     "grid_distance":{"same_type_only":True,"require_intersecting_slots":True,"empty_non_ego_both_is_valid":True,
                      "metric":"gospa_inspired_region_partial_assignment"},
     "occupancy_distance":{"metric":"observed_soft_iou_with_confirmed_empty"},
-    "risk":{"rank_weight":"1/rank"},
+    "quality":{"minimum_score":.7,"weights":{"progress":5,"ttc":5,"comfort":2}},
+    "risk":{"rank_weight":"1/rank","body_clearance_margin_m":.05},
     "mpc":{"state":["x","y","psi","v"],"control":["a","delta"],"minimum_speed_mps":0,
-           "constraint_policy":"safety_first_tracking_v2"},
+           "constraint_policy":"physical_lane_v3","horizon_steps":30,"step_s":.1,"physics_substeps":5,
+           "maximum_speed_mps":33.3333,"acceleration_min_mps2":-6,"acceleration_max_mps2":3,
+           "steering_abs_max_rad":.6,"steering_rate_abs_max_radps":.8,"jerk_abs_max_mps3":8,
+           "lateral_acceleration_abs_max_mps2":4.89,"body_constraint_tolerance_m":.001},
     "models":{"max_total_attempts":6,"sdk_max_retries":0,"retry_backoff_s":[1,2,4,8,16],
               "attention_max_count":3,"answer_protocol_version":"local-goal-frenet-1.0","experience_max_characters":10000,
-              "reflection_workers":1,"reflection_waiting_capacity":2},
+              "output_protocol":"driving-decision-3.0","model_id":"qwen3-vl-32b"},
     "memory":{"snapshot_scope":"episode","drain_before_next_episode":True,"auto_seed":False,"admit_requires_all_checks":True},
     "execution":{"no_feasible_plan":"minimum_risk_brake_emergency","independent_risk_alarm_with_feasible_plan":"recompute_brake_before_execution",
                  "invalid_fast_answer":"clear_entire_semantics_same_mpc_base","network_failure_without_answer":"same_mpc_base_audit_only",
-                 "reflection_control_effect":"none","reflection_failed_admission":"reject_no_second_reflection"},
+                 "reflection_control_effect":"same_frame_non_degrading","reflection_failed_admission":"reject_no_second_reflection"},
 }
 
 
@@ -295,12 +299,12 @@ def validate_config(config):
     mpc=result.get('mpc',{})
     for key in ('lag','guide_lag','guide_contour'):
         if key in mpc.get('weights',{}):
-            raise ValueError(f'mpc.weights.{key} 已取消：局部路径为唯一跟踪参考，没有额外引导或滞后项')
+            raise ValueError(f'mpc.weights.{key} 已取消：仅支持单个冻结目标势能')
     if 'dynamics_tolerance' in mpc:
         raise ValueError('mpc.dynamics_tolerance 已取消：状态由同一动力学积分直接生成')
     if 'qp_stopline_margin_factor' in mpc:
         raise ValueError('mpc.qp_stopline_margin_factor 已取消：停止截面使用真实前车体和停车裕量')
-    penalty_names={'actor_clearance','road_clearance','noncrossable_line_clearance','yield_stop_line','speed_limit','lateral_acceleration','following_headway'}
+    penalty_names={'actor_clearance','road_clearance','noncrossable_line_clearance','yield_stop_line','speed_limit','lateral_acceleration','following_headway','potential_domain','terminal_stopping'}
     if not isinstance(mpc.get('safety_penalties',{}),dict) or set(mpc.get('safety_penalties',{}))-penalty_names:
         raise ValueError('mpc.safety_penalties 包含未实现的软惩罚项')
     for key,value in mpc.get('safety_penalties',{}).items():_positive(value,'mpc.safety_penalties.'+key)
@@ -340,8 +344,17 @@ def validate_config(config):
     for group in ('normalization',):
         for key,value in mpc.get(group,{}).items():_positive(value,f'mpc.{group}.{key}')
     for key,value in mpc.get('weights',{}).items():_nonnegative(value,'mpc.weights.'+key)
-    if set(mpc.get('weights',{}))-{'contour','heading','speed','acceleration','steering','jerk','steering_rate','risk','progress'}:
+    if set(mpc.get('weights',{}))-{'risk'}:
         raise ValueError('MPC 权重包含未实现的代价项')
+    from .strategy import validate_strategy
+    validate_strategy(result['strategy'])
+    modules=result.get('semantic_modules')
+    if (not isinstance(modules,dict) or set(modules)!={'attention','goal_attraction','strategy_modulation'}
+            or any(type(value) is not bool for value in modules.values())):
+        raise ValueError('semantic_modules须分别指定关注、目标吸引和策略调制的布尔开关')
+    if mpc.get('line_search') != [1,.5,.25]:
+        raise ValueError('SQP线搜索系数不符合协议')
+    _unit_interval(mpc['switch_blend'],'mpc.switch_blend')
     from .local_reference import DEFAULTS as reference_defaults
     local=result.get('local_reference',{})
     if not isinstance(local,dict) or set(local)-set(reference_defaults):
@@ -369,16 +382,14 @@ def validate_config(config):
     if goal.get('projection_window_m',120.)<goal.get('maximum_delta_s_m',70.):
         raise ValueError('目标连续投影窗口不能小于目标纵向范围')
     for key in ('maximum_speed_mps','steering_abs_max_rad','jerk_abs_max_mps3','steering_rate_abs_max_radps','lateral_acceleration_abs_max_mps2','solver_wall_budget_s','cold_start_budget_s',
-                'tracking_max_error_m','tracking_recovery_distance_m','follow_time_headway_s','follow_min_gap_m','terminal_braking_mps2'):
+                'follow_min_gap_m','terminal_braking_mps2'):
         if key in mpc:_positive(mpc[key],'mpc.'+key)
     if 'body_constraint_tolerance_m' in mpc:_nonnegative(mpc['body_constraint_tolerance_m'],'mpc.body_constraint_tolerance_m')
     if 'speed_numerical_tolerance_mps' in mpc:_nonnegative(mpc['speed_numerical_tolerance_mps'],'mpc.speed_numerical_tolerance_mps')
-    if 'warm_start_recovery_speed_mps' in mpc:
-        _nonnegative(mpc['warm_start_recovery_speed_mps'],'mpc.warm_start_recovery_speed_mps')
     if mpc.get('acceleration_min_mps2',-6)>=0 or mpc.get('acceleration_max_mps2',3)<=0:
         raise ValueError('加速度边界必须包含制动负值和驱动正值')
     if 'restarts' in mpc:raise ValueError('mpc.restarts 已取消；实时SQP不执行多次慢NLP重启')
-    for key in ('solver_max_iterations','qp_max_iterations','sqp_line_search_steps'):
+    for key in ('formal_sqp_max_iterations','development_sqp_max_iterations','qp_max_iterations'):
         if key in mpc and (type(mpc[key]) is not int or mpc[key]<1):raise ValueError(f'mpc.{key} 必须为正整数')
     for key in ('qp_tolerance','sqp_trust_acceleration_mps2','sqp_trust_steering_rad','sqp_regularization'):
         if key in mpc:_positive(mpc[key],'mpc.'+key)

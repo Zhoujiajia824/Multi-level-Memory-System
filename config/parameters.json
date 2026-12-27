@@ -1,6 +1,6 @@
 {
   "theory_version": "nine-grid-rag-mpc-1.0",
-  "parameter_version": "development-1.3.0-bev-perception-lane-all-planning",
+  "parameter_version": "development-2.0.0-ep-plan",
   "status": "initial_validation_values_not_optimal",
   "clock": {
     "physics_hz": 50,
@@ -200,7 +200,7 @@
     "step_s": 0.1,
     "physics_substeps": 5,
     "minimum_speed_mps": 0,
-    "maximum_speed_mps": 33.3333333333,
+    "maximum_speed_mps": 33.3333,
     "acceleration_min_mps2": -6,
     "acceleration_max_mps2": 3,
     "steering_abs_max_rad": 0.6,
@@ -210,15 +210,7 @@
     "body_constraint_tolerance_m": 0.001,
     "speed_numerical_tolerance_mps": 0.0001,
     "weights": {
-      "contour": 3,
-      "heading": 1,
-      "speed": 1,
-      "acceleration": 0.1,
-      "steering": 0.2,
-      "jerk": 0.2,
-      "steering_rate": 0.2,
-      "risk": 2,
-      "progress": 1
+      "risk": 2
     },
     "normalization": {
       "position_m": 3.5,
@@ -230,13 +222,11 @@
       "steering_rate_radps": 0.8,
       "progress_m": 30
     },
-    "solver_max_iterations": 10,
     "solver_wall_budget_s": 1.0,
     "cold_start_budget_s": 2.0,
-    "warm_start_recovery_speed_mps": 0.3,
     "qp_max_iterations": 600,
     "qp_tolerance": 0.0001,
-    "constraint_policy": "safety_first_tracking_v2",
+    "constraint_policy": "physical_lane_v3",
     "safety_penalties": {
       "actor_clearance": 2000,
       "road_clearance": 500,
@@ -244,7 +234,9 @@
       "yield_stop_line": 100,
       "speed_limit": 10,
       "lateral_acceleration": 5,
-      "following_headway": 20
+      "following_headway": 20,
+      "potential_domain": 500,
+      "terminal_stopping": 100
     },
     "geometry_difference_steps": {
       "position_m": 1e-05,
@@ -253,19 +245,23 @@
     "sqp_trust_acceleration_mps2": 1.5,
     "sqp_trust_steering_rad": 0.15,
     "sqp_regularization": 0.0001,
-    "sqp_line_search_steps": 3,
-    "tracking_max_error_m": 0.25,
-    "tracking_recovery_distance_m": 15.0,
-    "follow_time_headway_s": 1.2,
     "follow_min_gap_m": 2.0,
-    "terminal_braking_mps2": 4.0
+    "terminal_braking_mps2": 4.0,
+    "formal_sqp_max_iterations": 4,
+    "development_sqp_max_iterations": 10,
+    "line_search": [
+      1,
+      0.5,
+      0.25
+    ],
+    "switch_blend": 0.5
   },
   "rules": {
     "comfort_braking_mps2": 3,
     "stop_margin_m": 1,
     "wrong_way_min_speed_mps": 0.5,
     "wrong_way_heading_limit_rad": 1.5707963267948966,
-    "curve_reference_lateral_acceleration_mps2": 3.5
+    "curve_reference_lateral_acceleration_mps2": 3.8
   },
   "quality": {
     "weights": {
@@ -309,9 +305,9 @@
     "attention_max_count": 3,
     "answer_max_characters": 6000,
     "experience_max_characters": 10000,
-    "reflection_workers": 1,
-    "reflection_waiting_capacity": 2,
-    "answer_protocol_version": "local-goal-frenet-1.0"
+    "answer_protocol_version": "local-goal-frenet-1.0",
+    "model_id": "qwen3-vl-32b",
+    "output_protocol": "driving-decision-3.0"
   },
   "memory": {
     "read_enabled": false,
@@ -351,14 +347,12 @@
     "independent_risk_alarm_with_feasible_plan": "recompute_brake_before_execution",
     "invalid_fast_answer": "clear_entire_semantics_same_mpc_base",
     "network_failure_without_answer": "same_mpc_base_audit_only",
-    "reflection_control_effect": "none",
+    "reflection_control_effect": "same_frame_non_degrading",
     "reflection_failed_admission": "reject_no_second_reflection"
   },
   "local_reference": {
     "lookahead_m": 140.0,
     "sample_m": 0.5,
-    "blend_min_m": 30.0,
-    "blend_time_s": 3.0,
     "minimum_gain_mps": 2.0,
     "front_gap_m": 8.0,
     "front_headway_s": 1.2,
@@ -373,18 +367,17 @@
     "dwell_s": 3.0,
     "abort_lateral_m": 0.25,
     "candidate_period_s": 0.5,
-    "geometry_margin_m": 0.001,
-    "allow_right_overtake": false
+    "allow_right_overtake": false,
+    "hold_s": 0.6
   },
   "local_goal": {
     "minimum_delta_s_m": 2.0,
     "maximum_delta_s_m": 70.0,
-    "maximum_lateral_slope": 0.35,
     "passed_tolerance_m": 0.001,
     "projection_window_m": 120.0,
     "attraction_weight": 3.0,
-    "longitudinal_scale_m": 30.0,
-    "lateral_scale_m": 15.0,
+    "longitudinal_scale_m": 20.0,
+    "lateral_scale_m": 3.5,
     "potential_shift": 6.0
   },
   "grid_observation": {
@@ -423,5 +416,39 @@
     "enabled": true,
     "dino": true,
     "frequency_semantics": "clock.fast_hz，与规划更新独立"
+  },
+  "semantic_modules": {
+    "attention": true,
+    "goal_attraction": true,
+    "strategy_modulation": true
+  },
+  "strategy": {
+    "longitudinal": {
+      "L0": [1, 2, 3, 1.2, 4, 0.1, 0.18, 1, 0.25],
+      "L1": [1, 3, 3.5, 1.2, 6, 0.04, 0.08, 1.4, 0.4],
+      "L2": [1, 2.8, 3, 1.2, 6, 0.05, 0.1, 1.2, 0.35],
+      "L3": [1, 1.8, 3, 1.3, 6, 0.1, 0.2, 0, 0],
+      "L4": [1, 1, 3.5, 1.4, 7, 0.08, 0.18, 0, 0],
+      "L5": [1, 0, 4, 1.3, 8, 0.06, 0.14, 0, 0],
+      "L6": [0.8, 0, 3, 1.3, 6, 0.08, 0.16, 0, 0]
+    },
+    "lateral": {
+      "T0": [1, 0.2, 0.2, 0.3, 0.5, 1, 2],
+      "T1": [0.65, 0.12, 0.12, 0.3, 0.35, 1.2, 2.4],
+      "T2": [0.65, 0.12, 0.12, 0.3, 0.35, 1.2, 2.4],
+      "T3": [0.75, 0.14, 0.14, 0.25, 0.1, 1.15, 1.8],
+      "T4": [0.5, 0.08, 0.08, 0.25, 0.25, 1.35, 2.2],
+      "T5": [0.5, 0.08, 0.08, 0.25, 0.25, 1.35, 2.2],
+      "T6": [0.75, 0.12, 0.14, 0.4, 0.45, 1.25, 2.2]
+    },
+    "compatibility_matrix": [
+      [1, 1, 1, 1, 1, 2, 1],
+      [1, 1, 1, 1, 1, 2, 1],
+      [1, 2, 2, 1, 2, 2, 2],
+      [1, 1, 1, 1, 0, 0, 1],
+      [1, 2, 2, 1, 0, 0, 2],
+      [1, 0, 0, 0, 0, 0, 2],
+      [1, 1, 1, 1, 2, 2, 1]
+    ]
   }
 }

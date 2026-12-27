@@ -1,6 +1,7 @@
-"""参考走廊跟踪MPC：正常轨迹安全优先；无安全解时单列最小风险制动。"""
+"""车道时空风险场SQP-MPC：正常轨迹安全优先；无安全解时单列最小风险制动。"""
 from __future__ import annotations
 
+from copy import deepcopy
 import time
 import numpy as np
 import shapely
@@ -8,8 +9,10 @@ from shapely.geometry import Polygon
 from shapely.geometry import LineString
 from .contracts import Actor, PlanResult
 from .planning_objects import planning_view, road_rule_observations
-from .local_reference import LocalReferenceManager, LocalReferenceResult
-from .goals import GoalManager, goal_seed_path, first_arrival_residual
+from .local_reference import LocalReferenceManager
+from .geometry import lane_speed_limits
+from .goals import GoalManager, first_arrival_residual
+from .strategy import profile, rejection, defaults
 from .lane_potential import LanePotentialGeometry
 from .potential_domain import build_lane_potential_domain
 from .navigation_connections import confirmed_navigation_connections
@@ -74,6 +77,17 @@ def _stop_speed_with_slope(s,stop_local,length,braking):
     speed=np.sqrt(np.maximum(0.,2*braking*(stop_local-s-length/2)))
     derivative=np.divide(-braking,speed,out=np.zeros_like(speed),where=speed>0.)
     return speed,derivative
+
+
+def body_support(phi, actor):
+    if actor.kind=='pedestrian':
+        radius=np.full_like(phi,actor.radius or actor.width/2)
+        return radius,radius,np.zeros_like(phi)
+    c,s=np.cos(phi),np.sin(phi)
+    along=(actor.length*np.abs(c)+actor.width*np.abs(s))/2
+    across=(actor.width*np.abs(c)+actor.length*np.abs(s))/2
+    rotation=(-actor.length*np.sign(c)*s+actor.width*np.sign(s)*c)/2
+    return along,across,rotation
 
 
 def _following_speed_with_slope(net_gap, lead_speed, minimum_gap, headway, braking):
@@ -147,19 +161,78 @@ class Planner:
         self.goals=GoalManager(config)
         self.previous_reference_revision=None
 
+        self.intent=None
+        self.intent_since=None
+        self.previous_pair=None
+        self.rule_observation_scope={}
+        self._has_solved=False
+
     def restore_reference_state(self,state):
-        """后台仅恢复原帧选择前的几何意图，不共享前台求解器或控制。"""
         self.references.import_state(state['local_reference'])
         self.goals.import_state(state['goals'])
+        for name,value in state['persistent'].items():
+            setattr(self,name,deepcopy(value))
 
     def export_reference_state(self):
-        return {'local_reference':self.references.export_state(),'goals':self.goals.export_state()}
+        # 动力学函数和稀疏结构缓存没有驾驶状态，QP每次传入新的原始/对偶初值。
+        return {'local_reference':self.references.export_state(),'goals':self.goals.export_state(),
+                'persistent':{key:deepcopy(getattr(self,key)) for key in
+                ('previous','previous_time','previous_reference_revision','intent','intent_since',
+                 'previous_pair','_has_solved','rule_evidence','rule_observation_scope')}}
 
     def clear_semantic_guidance(self):
-        """新请求失败清除整个目标和全部派生偏好，仍由同一个MPC求解。"""
         self.goals.clear()
-        self.references.reset_intent()
-        self.previous=None
+        self.intent=None
+        self.intent_since=None
+
+    def annotate(self, scene, predictions):
+        """请求前冻结动作阶段及与求解相同的公开让行依据。"""
+        scene.diagnostics['maneuver_state']=self.references.export_state()
+        scene.diagnostics['current_strategy']=self.previous_pair
+        scene.diagnostics['derived_stop_s']=self._rules(scene,predictions)[0]
+
+    def _resolve(self,scene,answer,stop):
+        """低频答案只首次接纳，跨帧复用时重验权限，不重新前移目标。"""
+        current=self.intent
+        lanes={lane.id:lane for lane in scene.lanes}
+        lane=self.references._lane(scene,lanes)
+        if answer is None:
+            self.clear_semantic_guidance()
+            return None,None
+        source=lane.id if lane else scene.ego.lane_id
+        facts=self.references.permissions(scene,source,stop)
+        fresh=(current is None or current.goal_id!=answer.goal_id or answer.source!=current.source
+               or current.raw!=answer.raw)
+        reason=None
+        if fresh and (answer.frame_id!=scene.frame_id or answer.time!=scene.time):
+            reason='过期或乱序回答'
+        if not reason:
+            reason=rejection(self.config.get("strategy",defaults()["strategy"])['compatibility_matrix'],
+                             answer.longitudinal_strategy,answer.lateral_strategy,facts)
+        if not reason and facts['targets'].get(answer.lateral_strategy)!=answer.target_lane_id:
+            reason='当前车道许可与语义目标车道不一致'
+        if not reason and any(item['id'] not in {a.id for a in scene.actors} for item in answer.attention):
+            reason='关注对象离开当前候选集合'
+        if reason:
+            self.clear_semantic_guidance()
+            return None,reason
+        if fresh and current is not None and answer.source!='reflection':
+            held=scene.time-self.intent_since < self.references.p['hold_s']-1e-8
+            danger=bool(stop is not None or scene.rules.get('hazard_changed') or
+                        answer.longitudinal_strategy in ('L4','L5') or answer.lateral_strategy=='T6')
+            active=self.goals.active
+            if active is not None:
+                danger = danger or not scene.drivable.covers(shapely.Point(active['world_goal']))
+            if (held and not danger and current.longitudinal_strategy!='L5' and
+                facts['targets'].get(current.lateral_strategy)==current.target_lane_id and
+                not rejection(self.config['strategy']['compatibility_matrix'],current.longitudinal_strategy,
+                              current.lateral_strategy,facts) and
+                all(item['id'] in {a.id for a in scene.actors} for item in current.attention)):
+                return current,'保持已接纳动作'
+        if fresh:
+            self.intent_since=scene.time
+            self.intent=answer
+        return answer,None
 
     def _rules(self,scene,predictions):
         """当前观测和公开道路优先级确定让行，不能用自身停车解释应该等待。"""
@@ -260,6 +333,9 @@ class Planner:
         # 保留本帧关注带来的实体约束，但制动实例不激活模型目标。
         scoped, scoped_predictions, _ = planning_view(scene,predictions,self.config,answer)
         result=braking_planner.solve(scoped,scoped_predictions,None,_brake_only=True)
+        self.previous=result.controls.copy()
+        self.previous_time=scene.time
+        self.previous_reference_revision=None
         result.diagnostics['emergency_request_reason']=str(reason)
         result.diagnostics['emergency_generation']='fresh_current_state_braking'
         return result
@@ -267,8 +343,28 @@ class Planner:
     def solve(self,scene,predictions,answer=None,*,_brake_only=False):
         started=time.perf_counter();p=self.p;n=self.n;dt=self.dt
         _validate_prediction_input(scene,predictions,n*dt)
+        reference_state_before=self.export_reference_state()
+        stop_s,wait_reason=self._rules(scene,predictions)
+        if scene.rules.get('stop_s') is not None and stop_s==scene.rules['stop_s']:
+            stop_s-=self.config['rules']['stop_margin_m']
+        answer,semantic_reason=self._resolve(scene,answer,stop_s)
+        goal_revision_before=self.goals.revision
+        active_goal=self.goals.update(scene,answer)
+        if answer is not None and answer.longitudinal_strategy!='L5' and active_goal is None:
+            self.clear_semantic_guidance()
+            answer=None
+            semantic_reason='目标已通过或失效'
+        pair=(answer.longitudinal_strategy,answer.lateral_strategy) if answer else ('L0','T0')
+        modules=self.config.get('semantic_modules',defaults()['semantic_modules'])
+        applied_pair=pair if modules['strategy_modulation'] else ('L0','T0')
+        strategy=profile(self.config,*applied_pair)
+        if stop_s is not None or not profile(self.config,*pair)['lambda_s']:
+            strategy['lambda_s']=0.
+        switched=self.previous_pair is not None and self.previous_pair!=pair
+        self.previous_pair=pair
         # 完整输入必须先验明；局部MPC视图不污染模型、检索、反思和独立审计。
-        scene,predictions,object_selection=planning_view(scene,predictions,self.config,answer)
+        attention_answer=answer if modules['attention'] else None
+        scene,predictions,object_selection=planning_view(scene,predictions,self.config,attention_answer)
         wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
         axle_ratio=rear/wheelbase
         cold_start=not getattr(self,'_has_solved',False);self._has_solved=True
@@ -276,7 +372,7 @@ class Planner:
         speed_tolerance=float(p.get('speed_numerical_tolerance_mps',1e-4))
         if not np.isfinite(speed_tolerance) or speed_tolerance<0.:
             raise ValueError('速度数值容差必须是有限非负m/s')
-        braking=float(self.config.get("rules",{}).get("comfort_braking_mps2",3.))
+        braking=strategy['b_pref']
         origin=scene.ego.position.copy();angle=scene.ego.heading
         speed=float(np.linalg.norm(scene.ego.velocity));initial=np.array([0.,0.,0.,speed])
         build_seconds=0.
@@ -287,56 +383,29 @@ class Planner:
             build_seconds=self.dynamics.build_seconds
         ego_s=project_polyline(origin,scene.route,scene.diagnostics.get("route_s"),angle)[0]
         full_arc=polyline_lengths(scene.route)
-        start_arc=max(0.,ego_s-20);end_arc=min(full_arc[-1],ego_s+max(120,speed*4))
-        global_reference=clean_polyline(world_to_ego(sample_polyline(scene.route,np.linspace(start_arc,end_arc,max(2,int((end_arc-start_arc)/.5)+1))),origin,angle))
+        lookahead=self.references.p['lookahead_m']
+        spacing=self.references.p['sample_m']
+        start_arc=max(0.,ego_s-20);end_arc=min(full_arc[-1],ego_s+lookahead)
+        global_reference=clean_polyline(world_to_ego(sample_polyline(scene.route,np.linspace(start_arc,end_arc,max(2,int(np.ceil((end_arc-start_arc)/spacing))+1))),origin,angle))
         global_arc=polyline_lengths(global_reference)
-        reference_state_before=self.export_reference_state()
-        goal_revision_before=self.goals.revision
-        active_goal=self.goals.update(scene,answer)
-        goal_changed=self.goals.revision!=goal_revision_before
-        new_goal_active=goal_changed and active_goal is not None
-        if goal_changed:
-            # 旧目标的几何意图始终清除；新有效目标允许继承数值控制初值，
-            # 后续必须按本帧状态、新目标及当前风险重新积分、计价与验算。
-            self.references.reset_intent()
-            if not new_goal_active:
-                self.previous=None
-        if _brake_only:
-            lane_table={lane.id:lane for lane in scene.lanes}
-            own_lane=self.references._lane(scene,lane_table)
-            seed_world=scene.route if own_lane is None else self.references._continuation(scene,own_lane,lane_table)
-            selection=LocalReferenceResult(seed_world,0,{'phase':'brake_only','selected_source':'navigation_consistent_current_lane','maneuver_active':False})
-        elif active_goal is not None:
-            try:
-                seed_world=goal_seed_path(scene,active_goal)
-            except (ValueError,FloatingPointError) as error:
-                self.goals._end(active_goal,'invalid','当前物理状态无法连接原目标：'+str(error),scene)
-                self.references.reset_intent()
-                result=self.emergency_brake(scene,predictions,'目标几何连接失效：'+str(error))
-                result.diagnostics['goal_state']=self.goals.diagnostics()
-                result.diagnostics['goal_events']=self.goals.events
-                return result
-            selection=LocalReferenceResult(seed_world,
-                int(self.references.state['revision'])+self.goals.revision,
-                {'phase':'goal_active','selected_source':'local_goal','maneuver_active':False,
-                 'selection_wall_s':0.,'goal_geometry_role':'quintic_reference_before_first_crossing'})
-        else:
-            selection=self.references.select(scene,predictions)
-            selection.revision+=self.goals.revision
-            seed_world=selection.world_path
-        local_arc=polyline_lengths(selection.world_path)
-        selected_s=project_polyline(origin,selection.world_path,heading=angle)[0]
+        new_goal_active=self.goals.revision!=goal_revision_before and active_goal is not None
+        selection=self.references.select(scene,predictions,answer,hazard=bool(scene.rules.get('hazard_changed')))
+        lane_table={lane.id:lane for lane in scene.lanes}
+        target_lane=lane_table.get(selection.diagnostics['target_lane_id'])
+        road_center=selection.road_center
+        local_arc=polyline_lengths(road_center)
+        selected_s=project_polyline(origin,road_center,heading=angle)[0]
         local_begin=max(0.,selected_s-20.)
-        local_end=min(local_arc[-1],selected_s+max(120.,speed*4))
-        reference=clean_polyline(world_to_ego(sample_polyline(selection.world_path,np.linspace(local_begin,local_end,max(2,int((local_end-local_begin)/.5)+1))),origin,angle))
+        local_end=min(local_arc[-1],selected_s+lookahead)
+        reference=clean_polyline(world_to_ego(sample_polyline(road_center,np.linspace(local_begin,local_end,max(2,int(np.ceil((local_end-local_begin)/spacing))+1))),origin,angle))
         local_s0=project_polyline([0.,0.],reference)[0];reference_arc=polyline_lengths(reference)
         tangents=np.unwrap(np.arctan2(np.gradient(reference[:,1]),np.gradient(reference[:,0])))
         signed_curvature=np.gradient(tangents,np.maximum.accumulate(reference_arc+np.arange(len(reference_arc))*1e-9))
-        curve_acceleration=float(self.config.get('rules',{}).get('curve_reference_lateral_acceleration_mps2',3.5))
-        speed_profile=np.minimum(float(scene.rules.get('desired_speed',25.)),np.sqrt(curve_acceleration/np.maximum(np.abs(signed_curvature),.001)))
+        curve_acceleration=float(self.config.get('rules',{}).get('curve_reference_lateral_acceleration_mps2',3.8))
+        desired_speed=float(scene.rules.get('desired_speed',25.))*strategy['r_v']
+        speed_profile=np.sqrt(curve_acceleration/np.maximum(np.abs(signed_curvature),1e-9))
         for k in range(len(speed_profile)-2,-1,-1):
             speed_profile[k]=min(speed_profile[k],np.sqrt(speed_profile[k+1]**2+2*braking*(reference_arc[k+1]-reference_arc[k])))
-        stop_s,wait_reason=self._rules(scene,predictions)
         # 规则的弧长始终属于全局导航；不能把换道路径的弧长当成停车线坐标。
         stop_local=None if stop_s is None else stop_s-start_arc
         previous_control=np.asarray(scene.diagnostics.get('previous_control',[0.,0.]),float)
@@ -360,31 +429,24 @@ class Planner:
                 geom=LineString(world_to_ego(line['points'],origin,angle)).intersection(shapely.box(-reach,-reach,reach,reach))
                 if geom.is_empty:continue
                 item=physical_lines.setdefault(geom.normalize().wkb_hex,{'geometry':geom,'ids':[]});item['ids'].append(line['id'])
-        if active_goal is None:
-            # 无目标时严格沿用原有裁剪、等弧采样的导航初值，不能从原始非均匀地图点重算曲率。
-            seed_reference=reference;seed_arc=reference_arc
-            seed_tangents=tangents;seed_curvature=signed_curvature
-        else:
-            seed_reference=clean_polyline(world_to_ego(seed_world,origin,angle))
-            seed_arc=polyline_lengths(seed_reference)
-            seed_tangents=np.unwrap(np.arctan2(np.gradient(seed_reference[:,1]),np.gradient(seed_reference[:,0])))
-            seed_curvature=np.gradient(seed_tangents,np.maximum.accumulate(seed_arc+np.arange(len(seed_arc))*1e-9))
+        seed_reference,seed_arc=reference,reference_arc
+        seed_tangents,seed_curvature=tangents,signed_curvature
         goal_context=None
-        if active_goal is not None:
+        if active_goal is not None and modules['goal_attraction']:
             frozen=np.asarray(active_goal['goal_reference']['points'],float)
             goal_ref=world_to_ego(frozen,origin,angle)
             goal_position=world_to_ego(np.asarray(active_goal['world_goal']),origin,angle)
             sqrt_weight=np.diag([1/self.goals.p['longitudinal_scale_m'],1/self.goals.p['lateral_scale_m']])
             goal_context=(goal_ref,goal_position,sqrt_weight)
         domain_world,domain_evidence=build_lane_potential_domain(scene,front_m=max(120.,reach),rear_m=20.)
-        # 换道五次参考是跟踪目标；势场坐标始终沿导航车道，不随避让轨迹摆动。
+        # 势场始终在冻结车道图表内求值。
         potential_reference=goal_context[0] if goal_context is not None else clean_polyline(world_to_ego(scene.route,origin,angle))
         # 有效面在刚体旋转后仍可能因接触边浮点退化而自交。保留世界域，
         # 仅转换查询点和法向，避免修补/扩张/简化授权车道几何。
         potential_geometry=LanePotentialGeometry(potential_reference,domain_world,domain_pose=(origin,angle))
         potential_old_s=(active_goal['last_s'] if active_goal is not None else
             project_polyline(origin,scene.route,scene.diagnostics.get('route_s'),angle)[0])
-        potential_s0=float(potential_geometry.chart_arc_from_polyline_s(potential_old_s))
+        potential_s0=float(potential_old_s if active_goal else potential_geometry.chart_arc_from_polyline_s(potential_old_s))
         potential_geometry.anchor_s=potential_s0
         targets=[]
         for identity,trajectory in predictions.trajectories.items():
@@ -417,91 +479,66 @@ class Planner:
                 initial_window_m=min(20.,max(10.,5.+.25*abs(offset))))
         source_coverage={key:int((~value['coordinate_valid']).sum()) for key,value in source_projections.items()
                          if not np.all(value['coordinate_valid'])}
-        attention_rows=answer.attention if answer is not None else object_selection.get('attention_signature',[])
+        attention_rows=attention_answer.attention if attention_answer is not None else []
         attention={str(a.get('id',a.get('entity_id',''))):1/max(1,int(a.get('rank',i+1))) for i,a in enumerate(attention_rows)}
         clearance=float(risk_cfg.get('body_clearance_margin_m',.05))
         increment=float(risk_cfg.get('attention_increment',1.))
         max_a=float(p.get('acceleration_max_mps2',3));min_a=float(p.get('acceleration_min_mps2',-6))
         max_delta=float(p.get('steering_abs_max_rad',.6));max_jerk=float(p.get('jerk_abs_max_mps3',8));max_rate=float(p.get('steering_rate_abs_max_radps',.8));max_lat=float(p.get('lateral_acceleration_abs_max_mps2',4.89))
         max_speed=min(float(p.get('maximum_speed_mps',33.3333333)),float(scene.rules.get('speed_limit',33.3333333)))
-        weights=p.get('weights',{});norm=p.get('normalization',{})
-        penalties={'actor_clearance':2000.,'road_clearance':500.,'noncrossable_line_clearance':100.,
-                   'yield_stop_line':100.,'speed_limit':10.,'lateral_acceleration':5.,'following_headway':20.}
-        penalties.update(p.get('safety_penalties',{}))
+        limits_at=lane_speed_limits(scene,p['maximum_speed_mps'])
+        ahead_limits=limits_at(ego_to_world(reference,origin,angle))
+        for k in range(len(ahead_limits)-2,-1,-1):
+            ahead_limits[k]=min(ahead_limits[k],np.sqrt(ahead_limits[k+1]**2+2*braking*(reference_arc[k+1]-reference_arc[k])))
+        weights={key[2:]:value for key,value in strategy.items() if key.startswith('w_')}
+        weights.update(p['weights'])
+        norm=p['normalization']
+        penalties=p['safety_penalties']
         scales={key:float(norm.get(key,default)) for key,default in [('position_m',3.5),('heading_rad',.5),('speed_mps',10),('acceleration_mps2',3),('steering_rad',.6),('jerk_mps3',8),('steering_rate_radps',.8),('progress_m',30)]}
         # 同一几何参考上的前方实体包络。只使用已纳入规划的当前/预测信息。
-        headway=float(p.get('follow_time_headway_s',1.2));follow_gap=float(p.get('follow_min_gap_m',2.))
+        headway=strategy['headway'];follow_gap=float(p.get('follow_min_gap_m',2.))
         terminal_braking=float(p.get('terminal_braking_mps2',4.))
         if headway<=0 or terminal_braking<=0 or follow_gap<0:
             raise ValueError('跟驰时距、制动减速度必须为正，停车间距不得为负')
-        lead_rear=np.full(n+1,np.inf);lead_speed=np.zeros(n+1);lead_ids=[None]*(n+1)
-        lead_classification=[]
-        stationary_speed=float(self.config.get('prediction',{}).get('low_speed_mps',.3))
+        stationary_speed=self.config['prediction']['low_speed_mps']
+        projected_actors=[]
         for actor,sample,_ in targets:
-            actor_s,offset,actor_tangent,_=_path_projection(sample[:,:2],reference)
-            # 跟驰包络只用于当前位于自车前方的对象；后车驶过原帧原点，
-            # 不等于驶到了未来自车前方。后车仍完整参与逐时实体碰撞约束。
-            if actor_s[0]<=local_s0:
-                lead_classification.append({'id':actor.id,'current_front':False,'eligible_steps':[],
-                    'excluded_moving_conflict_steps':[]})
-                continue
-            axis=np.arctan2(actor_tangent[:,1],actor_tangent[:,0])
-            phi=sample[:,2]-axis
-            along=(actor.radius or actor.width/2) if actor.kind=='pedestrian' else actor.length/2*np.abs(np.cos(phi))+actor.width/2*np.abs(np.sin(phi))
-            across=(actor.radius or actor.width/2) if actor.kind=='pedestrian' else actor.length/2*np.abs(np.sin(phi))+actor.width/2*np.abs(np.cos(phi))
-            rear_s=actor_s-along
-            longitudinal_speed=sample[:,3]*np.cos(phi)
-            lateral_speed=sample[:,3]*np.sin(phi)
-            stationary=(sample[:,3]<=stationary_speed)|(actor.kind=='static_obstacle')
-            same_direction=longitudinal_speed>np.abs(lateral_speed)
-            # 横穿/对向仍参与逐时实体避碰和路权，让行不等于同向跟驰。
-            # 预测切入后同向的阶段、已停在通道内的实体才进入跟车包络。
-            spatial=(np.linalg.norm(offset,axis=1)<=across+scene.ego.width/2+clearance)&(actor_s>local_s0)
-            eligible=spatial&(stationary|same_direction)
-            lead_classification.append({'id':actor.id,'current_front':True,
-                'eligible_steps':np.flatnonzero(eligible).tolist(),
-                'stationary_blocker_steps':np.flatnonzero(spatial&stationary).tolist(),
-                'excluded_moving_conflict_steps':np.flatnonzero(spatial&~(stationary|same_direction)).tolist()})
-            mask=eligible&(rear_s<lead_rear)
-            lead_rear[mask]=rear_s[mask]
-            lead_speed[mask]=np.maximum(0.,sample[mask,3]*np.cos(phi[mask]))
-            for index in np.flatnonzero(mask):lead_ids[index]=actor.id
-        def following_speed(ss, indices):
-            net_gap=lead_rear[indices]-np.asarray(ss)-scene.ego.length/2
-            return _following_speed_with_slope(net_gap,lead_speed[indices],follow_gap,headway,terminal_braking)
-        # 目标纵向截面之后，仅由预测位置所在的同向合法车道确定基础引导。
-        lane_references=[]
-        for lane in scene.lanes:
-            line=clean_polyline(world_to_ego(lane.center,origin,angle))
-            if len(line)>=2:lane_references.append((lane.id,line))
-        lane_widths={lane.id:lane.width for lane in scene.lanes}
-        def tracking_geometry(current):
-            ss,residual,tangent,interior=_path_projection(current[:,:2],reference)
-            progress_tangent=tangent.copy();progress_interior=interior.copy()
-            hd,hd_d=_interpolate_with_slope(ss,reference_arc,tangents)
-            goal_mask=np.ones(len(current),bool)
-            post_goal_corridor=np.zeros(len(current))
-            if active_goal is not None:
-                source_s=project_polyline(current[:,:2],goal_context[0],previous_s=active_goal['last_s'],window=120.)[0]
-                goal_mask=source_s<active_goal['s_goal_m']
-                for k in np.flatnonzero(~goal_mask):
-                    options=[]
-                    for identity,line in lane_references:
-                        ls,lr,lt,li=_path_projection(current[k:k+1,:2],line)
-                        direction=float(np.arctan2(lt[0,1],lt[0,0]))
-                        if abs(float(wrap_angle(direction-current[k,2])))>np.pi/2:continue
-                        options.append((float(lr[0]@lr[0]),identity,lr[0],lt[0],bool(li[0]),direction))
-                    if options:
-                        _,identity,residual[k],tangent[k],interior[k],hd[k]=min(options,key=lambda value:(value[0],value[1]))
-                        post_goal_corridor[k]=max(0.,(lane_widths[identity]-scene.ego.width)/2)
-                        hd_d[k]=0. # 分段直线投影内方向恒定，切段后重新线性化。
-            return ss,residual,tangent,interior,hd,hd_d,goal_mask,progress_tangent,progress_interior,post_goal_corridor
+            ss,offset,unit,_=_path_projection(sample[:,:2],reference)
+            normal=np.column_stack((-unit[:,1],unit[:,0]))
+            lateral=np.sum(offset*normal,axis=1)
+            phi=sample[:,2]-np.arctan2(unit[:,1],unit[:,0])
+            along,across,_=body_support(phi,actor)
+            vs=sample[:,3]*np.cos(phi)
+            eligible=((sample[:,3]<=stationary_speed)|(actor.kind=='static_obstacle')|
+                      (vs>np.abs(sample[:,3]*np.sin(phi))))
+            projected_actors.append((actor.id, ss, lateral, along, across, np.maximum(0.,vs),eligible))
+
+        def leads(states,indices,projection):
+            ss,offset,unit,interior=projection
+            phi=states[:,2]-np.arctan2(unit[:,1],unit[:,0])
+            along,across,rotation=body_support(phi,scene.ego)
+            lateral=offset[:,1]*unit[:,0]-offset[:,0]*unit[:,1]
+            rear_s=np.full(len(ss),np.inf)
+            velocity=np.zeros(len(ss))
+            ids=np.full(len(ss),None,object)
+            for identity,other_s,other_d,length,width,vs,eligible in projected_actors:
+                overlap=np.abs(other_d[indices]-lateral)<=width[indices]+across+clearance
+                candidate=other_s[indices]-length[indices]
+                mask=overlap & eligible[indices] & (other_s[indices]>ss) & (candidate<rear_s)
+                rear_s[mask]=candidate[mask]
+                velocity[mask]=vs[indices][mask]
+                ids[mask]=identity
+            # 活动道路分段内，车头投影由当前实体朝向决定。
+            front_partial=np.column_stack((unit*interior[:,None],rotation,np.zeros(len(ss))))
+            return rear_s-ss-along,velocity,ids.tolist(),front_partial
+
+        first_gap,_,first_ids,_=leads(initial[None],np.array([0]),_path_projection(initial[None,:2],reference))
         difference=np.eye(n)-np.eye(n,k=-1);accel_selector=np.eye(2*n)[::2];steer_selector=np.eye(2*n)[1::2]
         # 导航连接已按同一自行车模型积分并验收车体朝向。变曲率段不能
         # 再以稳态圆弧公式重造姿态，否则同一中心线也可能产生越线初值。
         # 只给完全相同的纯导航参考使用；模型目标/主动换道有自己的参考。
         seed_connections=[]
-        if (active_goal is None and np.array_equal(seed_world,scene.route) and
+        if (np.array_equal(road_center,scene.route) and
                 np.isclose(wheelbase,scene.ego.length,rtol=0.,atol=1e-9) and
                 np.isclose(rear,scene.ego.length/2,rtol=0.,atol=1e-9)):
             for connection in confirmed_navigation_connections(scene).values():
@@ -511,7 +548,7 @@ class Planner:
                     headings=np.unwrap(connection['headings']-angle),
                     tangents=np.unwrap(np.arctan2(derivatives[:,1],derivatives[:,0])),
                     width_m=connection['width_m']))
-        def seed(scale=1.):
+        def seed():
             controls=[];state=initial.copy();last=previous_control.copy()
             for step_index in range(n):
                 s,d,_=project_polyline(state[:2],seed_reference);kappa=float(np.interp(s,seed_arc,seed_curvature))
@@ -529,16 +566,30 @@ class Planner:
                             connection_matches.append((ch,np.arctan(np.tan(theta-ch)/axle_ratio)))
                 if len(connection_matches)==1:
                     heading,feed=connection_matches[0]
-                steer=feed+1.2*float(wrap_angle(heading-state[2]))-.3*np.arctan(d/max(state[3],2.))
-                navigation_s=s if active_goal is None else project_polyline(state[:2],reference)[0]
-                desired=min(max_speed,float(scene.rules.get('desired_speed',25.))*scale,np.sqrt(max_lat*2*rear/max(2*abs(np.sin(np.arctan(axle_ratio*np.tan(steer)))),.001))*.9,float(np.interp(navigation_s,reference_arc,speed_profile)))
-                follow_speed,_=following_speed(np.array([navigation_s]),np.array([step_index]))
+                preview=max(scene.ego.length,state[3]*strategy['goal_preview_s'])
+                bias=-d
+                if goal_context is not None:
+                    remaining=active_goal['s_goal_m']-active_goal['last_s']-max(0.,s-local_s0)
+                    if remaining>0:
+                        preview=max(scene.ego.length,min(remaining,preview))
+                        bias+=project_polyline(goal_position,reference)[1]
+                steer=feed+float(wrap_angle(heading-state[2]))+np.arctan2(bias,preview)
+                desired=min(float(np.interp(s,reference_arc,ahead_limits)),desired_speed,speed+strategy['a_pref']*(step_index+1)*dt,
+                    np.sqrt(max_lat*rear/max(abs(np.sin(np.arctan(axle_ratio*np.tan(steer)))),.001)),
+                    float(np.interp(s,reference_arc,speed_profile)))
+                gap,vs,_,_=leads(state[None],np.array([step_index]),_path_projection(state[None,:2],reference))
+                follow_speed,_=_following_speed_with_slope(gap,vs,follow_gap,headway,braking)
                 desired=min(desired,float(follow_speed[0]))
                 if stop_local is not None:
                     global_s=project_polyline(state[:2],global_reference)[0]
                     desired=min(desired,np.sqrt(max(0.,2*braking*(stop_local-global_s-scene.ego.length/2))))
-                control=np.clip([np.clip((desired-state[3])*1.2,last[0]-max_jerk*dt,last[0]+max_jerk*dt),np.clip(steer,last[1]-max_rate*dt,last[1]+max_rate*dt)],[min_a,-max_delta],[max_a,max_delta])
-                control[0]=max(control[0],-max(0.,state[3])/dt)
+                # 对下一时刻标量速度做一步反演。停车初值使用剩余距离对应的匀减速。
+                if stop_local is not None:
+                    remaining=stop_local-global_s-scene.ego.length/2
+                    if remaining>0.:
+                        desired=min(desired,state[3]-dt*min(braking,state[3]**2/(2*remaining)))
+                control=np.clip([np.clip((desired-state[3])/dt,last[0]-max_jerk*dt,last[0]+max_jerk*dt),np.clip(steer,last[1]-max_rate*dt,last[1]+max_rate*dt)],[min_a,-max_delta],[max_a,max_delta])
+                control[0]=max(control[0],-brake_acceleration_limit(max(0.,state[3]),dt,max_jerk))
                 controls.append(control);state=propagate(state,control,scene.ego.length,dt,self.substeps,wheelbase,rear);last=control
             return np.asarray(controls)
         age=None if self.previous_time is None else scene.time-self.previous_time
@@ -556,15 +607,28 @@ class Planner:
             warm_rejection='无有效有限控制缓存'
         elif age is None or not np.isfinite(age) or not -.000001<=age<n*dt:
             warm_rejection='控制缓存时间缺失、超前或已超过预测时域'
-        elif reference_changed and not new_goal_active:
-            warm_rejection='基础局部参考变化，重新生成初值'
         else:
             warm_rejection=None
         warm=warm_rejection is None
         shifted_steps=min(n-1,max(0,int(round(age/dt)))) if warm else 0
         controls=(np.vstack((cached[shifted_steps:],np.repeat(cached[-1:],shifted_steps,axis=0)))
                   if warm else seed())
-        project=lambda value:_project_executable_controls(value,speed,dt,min_a,max_a,max_delta)
+        if warm and (switched or reference_changed or new_goal_active):
+            blend=p['switch_blend']
+            controls=(1-blend)*controls+blend*seed()
+        def project(value):
+            result=_project_executable_controls(value,speed,dt,min_a,max_a,max_delta)
+            # QP有限容差可能让变化率越界，将控制投影后再完整重积分及非线性复核。
+            v=speed
+            last=previous_control
+            for row in result:
+                low=max(min_a,last[0]-max_jerk*dt,-brake_acceleration_limit(max(0.,v),dt,max_jerk))
+                high=min(max_a,last[0]+max_jerk*dt)
+                row[0]=np.clip(row[0],low,max(low,high))
+                row[1]=np.clip(row[1],last[1]-max_rate*dt,last[1]+max_rate*dt)
+                v+=dt*row[0]
+                last=row
+            return result
         controls=project(controls)
         initial_body=shapely.polygons(body_vertices(initial[None,:],scene.ego.length,scene.ego.width))[0]
         initial_safety={'on_road':bool(shapely.covers(accepted_road,initial_body)),
@@ -575,8 +639,8 @@ class Planner:
                 gap,_=circle_gap(initial[None,:],sample[:1,:2],actor.radius or actor.width/2,scene.ego.length,scene.ego.width)
             else:
                 gap,_=rectangle_gap(initial[None,:],sample[:1],scene.ego.length,scene.ego.width,actor.length,actor.width)
-            initial_safety['actor_clearance:'+actor.id]=bool(gap[0]>=clearance-tolerance)
-        initial_safety['noncrossable_line']=all(initial_body.distance(item['geometry'])>=clearance-tolerance for item in physical_lines.values())
+            initial_safety['actor_clearance:'+actor.id]=bool(gap[0]>=clearance-1e-8)
+        initial_safety['noncrossable_line']=all(initial_body.distance(item['geometry'])>=clearance-1e-8 for item in physical_lines.values())
         if stop_local is not None:
             initial_safety['yield_stop_line']=bool(np.max(project_polyline(np.asarray(initial_body.exterior.coords)[:4],global_reference)[0])<=stop_local+tolerance)
         labels=['road_clearance','nonnegative_speed','speed_limit','jerk','steering_rate','lateral_acceleration']
@@ -597,7 +661,7 @@ class Planner:
             for item in physical_lines.values():
                 line_distance=shapely.distance(bodies,item['geometry'])
                 line_clearance_minimum=min(line_clearance_minimum,float((line_distance-clearance).min()))
-                line_ok &= line_distance>=clearance-tolerance
+                line_ok &= line_distance>=clearance-1e-8
             actor_ok=np.ones(len(dense),bool);contacts=[];minimum=np.inf
             for actor,sample,_ in targets:
                 other=np.stack([np.interp(times,np.arange(n+1)*dt,sample[:,j]) for j in range(4)],axis=1)
@@ -606,7 +670,7 @@ class Planner:
                 else:
                     distance,_=rectangle_gap(dense,other,scene.ego.length,scene.ego.width,actor.length,actor.width)
                 minimum=min(minimum,float(np.min(distance-clearance)))
-                actor_ok &= distance>=clearance-tolerance
+                actor_ok &= distance>=clearance-1e-8
                 hit=np.flatnonzero(distance<0.)
                 if len(hit):
                     index=int(hit[0]);normal=other[index,:2]-dense[index,:2]
@@ -638,7 +702,10 @@ class Planner:
             field_projection=potential_geometry.project_sequence(states[:,:2],potential_s0)
             field_query={key:value[1:] for key,value in field_projection.items()}
             geometry_started=time.perf_counter()
-            s,path_residual,tangent,path_interior,heading,heading_derivative,goal_tracking_mask,s_tangent,s_interior,post_goal_corridor=tracking_geometry(current)
+            road_projection=_path_projection(current[:,:2],reference)
+            s,offset,s_tangent,s_interior=road_projection
+            heading,heading_derivative=_interpolate_with_slope(s,reference_arc,tangents)
+            net_gap,lead_speed,lead_ids,front_support=leads(current,np.arange(1,n+1),road_projection)
             navigation_s,_,navigation_tangent,navigation_interior=_path_projection(current[:,:2],global_reference)
             vertices=body_vertices(current,scene.ego.length,scene.ego.width);polygons=shapely.polygons(vertices)
             probes=np.concatenate((vertices,(vertices+np.roll(vertices,-1,axis=1))/2),axis=1)
@@ -675,7 +742,10 @@ class Planner:
                 +states[:-1,3,None]**2/rear*np.cos(beta[:,None])*bp[:,None]*steer_selector,
                 current[:,3,None]*2/rear*np.sin(beta[:,None])*c['sens'][:,3]
                 +current[:,3,None]**2/rear*np.cos(beta[:,None])*bp[:,None]*steer_selector))
-            minima=[min(float(road_distance.min()),extra_road_minimum),float(current[:,3].min()),float((max_speed-current[:,3]).min()),float((max_jerk*dt-np.abs(delta[:,0])).min()),float((max_rate*dt-np.abs(delta[:,1])).min()),float((max_lat-np.abs(lateral)).min())]
+            dense_limits=limits_at(ego_to_world(dense_states[1:,:2],origin,angle))
+            speed_slack=dense_limits-dense_states[1:,3]
+            node_limits=dense_limits[self.substeps-1::self.substeps]
+            minima=[min(float(road_distance.min()),extra_road_minimum),float(current[:,3].min()),float(speed_slack.min()),float((max_jerk*dt-np.abs(delta[:,0])).min()),float((max_rate*dt-np.abs(delta[:,1])).min()),float((max_lat-np.abs(lateral)).min())]
             evaluations['geometry_seconds']+=time.perf_counter()-geometry_started
             residuals=[];jacobians=[];components={}
             def residual(name,value,jac,weight,scale=1.):
@@ -687,12 +757,28 @@ class Planner:
                 margin=np.asarray(margin);active=margin<0.
                 derivative=lambda c:(jac(c) if callable(jac) else np.asarray(jac))*active[:,None]
                 residual('penalty_'+name,np.minimum(margin,0.),derivative,penalties.get(name,100.),scale)
-                rows.append(jac);lower.append(-margin);upper.append(np.full(len(margin),np.inf))
+                # 在线性化子问题预留迭代误差，不减小最终几何净距。
+                guard=tolerance if name in ('noncrossable_line_clearance','actor_clearance','terminal_stopping','potential_domain') else 0.
+                if name=='terminal_stopping':
+                    # 终端停车距离按连续积分，位移由子步左端速度积分。
+                    # 仅在QP中留半个物理步的行程抵消离散化/线性化误差，静止时为零。
+                    guard=max(0.,current[-1,3])*dt/(2*self.substeps)
+                if name=='lateral_acceleration':
+                    guard=max_lat*p['qp_tolerance']
+                rows.append(jac);lower.append(guard-margin);upper.append(np.full(len(margin),np.inf))
             penalty('road_clearance',road_distance.ravel()+tolerance,road_jac)
             domain_inside=field_projection['domain_valid'][1:]
-            domain_margin,domain_normal=potential_geometry.domain_clearance(current[:,:2])
-            penalty('potential_domain',domain_margin,
-                lambda c:np.einsum('ni,nij->nj',domain_normal,c['sens'][:,:2]))
+            # 弯道连接处可能只有物理子步越出车道域。QP和验收覆盖相同的时刻。
+            domain_margin,domain_normal=potential_geometry.domain_clearance(dense_states[1:,:2])
+            nodes=slice(self.substeps-1,None,self.substeps)
+            penalty('potential_domain',domain_margin[nodes],
+                lambda c:np.einsum('ni,nij->nj',domain_normal[nodes],c['sens'][:,:2]))
+            near_domain=np.flatnonzero(((np.arange(len(domain_margin))+1)%self.substeps!=0) &
+                (domain_margin<=np.maximum(0.,dense_states[1:,3])*dt+tolerance))
+            if len(near_domain):
+                rows.append(lambda c:np.einsum('ni,nij->nj',domain_normal[near_domain],c['dense'][near_domain,:2]))
+                lower.append(tolerance-domain_margin[near_domain])
+                upper.append(np.full(len(near_domain),np.inf))
             if len(uncovered):
                 # 完整车体越界面积覆盖孔洞和凹角。不能把随形状重选的见证点
                 # 当成固定车体点求导，否则软目标的数值和Jacobian不一致。
@@ -707,74 +793,88 @@ class Planner:
                         partial[:,axis]=(positive-negative)/(2*epsilon*scene.ego.width)
                     return np.einsum('ni,nij->nj',partial,c['sens'][uncovered])
                 residual('penalty_road_clearance',areas/scene.ego.width,outside_area_jac,penalties['road_clearance'])
-            penalty('speed_limit',max_speed-current[:,3],lambda c:-c['sens'][:,3],scales['speed_mps'])
+            penalty('speed_limit',node_limits-current[:,3],lambda c:-c['sens'][:,3],scales['speed_mps'])
+            # 段内速度单调，限速变化的两侧需要额外的子步行。
+            edges=np.flatnonzero(np.diff(dense_limits))
+            if len(edges):
+                edge_rows=np.unique(np.r_[edges,edges+1])
+                rows.append(lambda c:c['dense'][edge_rows,3])
+                lower.append(np.full(len(edge_rows),-np.inf))
+                upper.append(speed_slack[edge_rows])
             penalty('lateral_acceleration',max_lat-np.abs(lateral),
                     lambda c:-np.sign(lateral)[:,None]*lateral_jac(c),max_lat)
+            # 最后一个控制段后按最大jerk释放至零，所有中间速度必须非负。
+            # 与时域内的jerk、非负速度行合起来，等价于逐段的制动释放包络。
+            release=np.arange(1,int(np.ceil(-min_a/(max_jerk*dt))),dtype=float)
+            release_speed=current[-1,3]+dt*release*(controls[-1,0]+max_jerk*dt*(release+1)/2)
+            rows.append(lambda c:c['sens'][-1,3]+dt*release[:,None]*accel_selector[-1])
+            lower.append(-release_speed)
+            upper.append(np.full(len(release),np.inf))
             rows.extend([difference@accel_selector,difference@steer_selector])
             lower.extend([-max_jerk*dt-delta[:,0],-max_rate*dt-delta[:,1]])
             upper.extend([max_jerk*dt-delta[:,0],max_rate*dt-delta[:,1]])
-            target,target_derivative=_interpolate_with_slope(s,reference_arc,speed_profile)
-            # 参考速度与法规硬限速相容；不能主动追求高于限速的速度。
-            target_derivative=np.where(target>max_speed,0.,target_derivative)
-            target=np.minimum(target,max_speed)
-            target_direction=target_derivative[:,None]*s_tangent*s_interior[:,None]
-            follow_target,follow_derivative=following_speed(s,np.arange(1,n+1))
-            following=follow_target<target
-            target=np.minimum(target,follow_target)
-            target_direction=np.where(following[:,None],follow_derivative[:,None]*s_tangent*s_interior[:,None],target_direction)
-            # 时距是舒适跟驰目标而非初态可行性门槛；近距/切入时允许连续减速恢复。
-            # 单独惩罚欠距，避免导航进度收益长期抵消速度跟踪而再次贴近前车。
-            headway_margin=lead_rear[1:]-s-scene.ego.length/2-follow_gap-headway*current[:,3]
-            residual('penalty_following_headway',np.minimum(headway_margin,0.),
-                lambda c:(-c['sj']-headway*c['sens'][:,3])*(headway_margin<0.)[:,None],
-                penalties['following_headway'],scales['position_m'])
+            curve,curve_slope=_interpolate_with_slope(s,reference_arc,speed_profile)
+            limit_envelope,limit_slope=_interpolate_with_slope(s,reference_arc,ahead_limits)
+            bounds={'scene':np.full(n,desired_speed),'speed_limit':node_limits,'ahead_limit':limit_envelope,
+                    'curve':curve,'acceleration':speed+strategy['a_pref']*dt*np.arange(1,n+1)}
+            bounds['follow'],follow_slope=_following_speed_with_slope(net_gap,lead_speed,follow_gap,headway,braking)
+            speed_direction=np.zeros((n,4))
+            stop_key='yield' if any(item.get('active') for item in self.rule_evidence) else 'stop'
             if stop_local is not None:
-                global_s,_,global_tangent,global_interior=_path_projection(current[:,:2],global_reference)
-                stop_speed,stop_derivative=_stop_speed_with_slope(global_s,stop_local,scene.ego.length,braking)
-                stopped=stop_speed<target;target=np.minimum(target,stop_speed)
-                target_direction=np.where(stopped[:,None],stop_derivative[:,None]*global_tangent*global_interior[:,None],target_direction)
-            # 线段内部等于原横向距离平方；折线端点保留完整位移，避免
-            # 最近线段切换时仅取垂距造成目标跳变和错误的数值梯度。
-            path_projectors=np.eye(2)[None,:,:]-tangent[:,:,None]*tangent[:,None,:]
-            path_projectors[~path_interior]=np.eye(2)
-            path_jac=lambda c:np.einsum('nij,njk->nik',path_projectors,c['sens'][:,:2]).reshape(2*n,2*n)
-            residual('contour',path_residual.ravel(),path_jac,weights.get('contour',3),scales['position_m'])
+                bounds[stop_key],stop_slope=_stop_speed_with_slope(navigation_s,stop_local,scene.ego.length,braking)
+            stack=np.stack(list(bounds.values()))
+            active=np.array(list(bounds))[np.argmin(stack,axis=0)]
+            target=np.min(stack,axis=0)
+            speed_direction[:,:2]=(active=='curve')[:,None]*curve_slope[:,None]*s_tangent*s_interior[:,None]
+            speed_direction[:,:2]+=(active=='ahead_limit')[:,None]*limit_slope[:,None]*s_tangent*s_interior[:,None]
+            speed_direction+=(active=='follow')[:,None]*follow_slope[:,None]*front_support
+            if stop_local is not None:
+                speed_direction[:,:2]+=(active==stop_key)[:,None]*stop_slope[:,None]*navigation_tangent*navigation_interior[:,None]
+            headway_margin=net_gap-follow_gap-headway*current[:,3]
+            front_jac=lambda c:np.einsum('ni,nij->nj',front_support,c['sens'])
+            residual('penalty_following_headway',np.minimum(headway_margin,0.),
+                lambda c:(-front_jac(c)-headway*c['sens'][:,3])*(headway_margin<0.)[:,None],
+                penalties['following_headway'],scales['position_m'])
             heading_error=wrap_angle(current[:,2]+beta-heading)
             heading_curvature=heading_derivative[:,None]
             heading_jac=lambda c:c['sens'][:,2]+bp[:,None]*steer_selector-heading_curvature*c['sj']
             residual('heading',heading_error,heading_jac,weights.get('heading',1),scales['heading_rad'])
-            # 正常巡航不靠车道内蛇形寻找低代价；实际偏心时给出随行程收敛的恢复包络。
-            initial_offset=float(np.linalg.norm(_path_projection(initial[None,:2],reference)[1]))
-            recovery_length=float(p.get('tracking_recovery_distance_m',15.))
-            base_error=float(p.get('tracking_max_error_m',.25))
-            recovery=initial_offset*np.exp(-np.maximum(s-local_s0,0.)/max(recovery_length,1e-6))
-            allowed=base_error+recovery
-            recovery_slope=np.where(s>local_s0,-recovery/max(recovery_length,1e-6),0.)
-            # 截面后的非中心目标不能强迫瞬时回中；此处只用实际车道可容纳范围，
-            # 中心跟踪代价保留。真实通过后，下周期从实际状态重新生成基础归中参考。
-            allowed=np.where(goal_tracking_mask,allowed,post_goal_corridor)
-            recovery_slope=np.where(goal_tracking_mask,recovery_slope,0.)
-            tracking_margin=allowed**2-np.sum(path_residual**2,axis=1)
-            tracking_jac=lambda c:2*allowed[:,None]*recovery_slope[:,None]*c['sj']-2*np.einsum('ni,nij->nj',path_residual,c['sens'][:,:2])
-            penalty('tracking_corridor',tracking_margin,tracking_jac)
+            # 终端偏好只惩罚实体越出目标车道横向区域的部分。
+            normal=np.array([-s_tangent[-1,1],s_tangent[-1,0]])
+            lateral_end=float(offset[-1]@normal)
+            phi=current[-1,2]-np.arctan2(s_tangent[-1,1],s_tangent[-1,0])
+            cs,sn=np.cos(phi),np.sin(phi)
+            half_width=(scene.ego.width*abs(cs)+scene.ego.length*abs(sn))/2
+            width_slope=(-scene.ego.width*np.sign(cs)*sn+scene.ego.length*np.sign(sn)*cs)/2
+            width=target_lane.width if target_lane else scene.ego.width
+            overflow=max(0.,abs(lateral_end)+half_width-width/2)
+            band_partial=np.r_[np.sign(lateral_end)*normal,width_slope,0.]*(overflow>0)
+            residual('terminal_band',np.array([overflow]),lambda c:(band_partial@c['sens'][-1])[None,:],
+                     n*weights['terminal_band'],scales['position_m'])
+            residual('terminal_heading',heading_error[-1:],lambda c:heading_jac(c)[-1:],
+                     n*weights['terminal_heading'],scales['heading_rad'])
             goal_evidence=None
             goal_constant=0.
             if goal_context is not None:
                 goal_ref,goal_position,sqrt_weight=goal_context
                 goal_residual,goal_jacobian,goal_evidence=first_arrival_residual(states[:,:2],goal_ref,
                     active_goal['s_goal_m'],goal_position,sqrt_weight,active_goal['last_s'],
-                    frenet_geometry=potential_geometry)
+                    frenet_geometry=potential_geometry,projection=field_projection,
+                    goal_d=active_goal['local_goal']['d_m'])
+                factors=np.sqrt([strategy['lambda_s'],strategy['lambda_d']])
+                goal_residual*=factors
+                goal_jacobian*=factors[:,None,None]
                 goal_jac=lambda c:np.einsum('rni,nij->rj',goal_jacobian,c['all'][:,:2])
                 # 一次事件势能0.5*w*||D(F(p_hit)-F(g))||²-C，不随节点数稀释。
                 residual('goal_attraction',goal_residual,goal_jac,.5*self.goals.p['attraction_weight']*n)
                 goal_constant=float(self.goals.p['potential_shift'])
                 components['goal_attraction']-=goal_constant
                 goal_evidence['potential_shift']=goal_constant
-            residual('speed',current[:,3]-target,lambda c:c['sens'][:,3]-np.einsum('ni,nij->nj',target_direction,c['sens'][:,:2]),weights.get('speed',1),scales['speed_mps'])
+            residual('speed',current[:,3]-target,lambda c:c['sens'][:,3]-np.einsum('ni,nij->nj',speed_direction,c['sens']),weights.get('speed',1),scales['speed_mps'])
             for index,key,scale,selector in [(0,'acceleration','acceleration_mps2',accel_selector),(1,'steering','steering_rad',steer_selector)]:
-                residual('control',controls[:,index],selector,weights.get(key,.1 if index==0 else .2),scales[scale])
-            residual('control',delta[:,0]/dt,difference@accel_selector/dt,weights.get('jerk',.2),scales['jerk_mps3'])
-            residual('control',delta[:,1]/dt,difference@steer_selector/dt,weights.get('steering_rate',.2),scales['steering_rate_radps'])
+                residual(key,controls[:,index],selector,weights.get(key,.1 if index==0 else .2),scales[scale])
+            residual('jerk',delta[:,0]/dt,difference@accel_selector/dt,weights.get('jerk',.2),scales['jerk_mps3'])
+            residual('steering_rate',delta[:,1]/dt,difference@steer_selector/dt,weights.get('steering_rate',.2),scales['steering_rate_radps'])
             field_invalid=int((~field_query['valid']).sum())
             geometry_started=time.perf_counter()
             for actor,sample,other_vertices in targets:
@@ -785,7 +885,7 @@ class Planner:
                     gap,partial=circle_gap(current,sample[1:,:2],actor.radius or actor.width/2,scene.ego.length,scene.ego.width)
                 else:
                     gap,partial=rectangle_gap(current,sample[1:],scene.ego.length,scene.ego.width,actor.length,actor.width)
-                penalty('actor_clearance',gap-clearance+tolerance,
+                penalty('actor_clearance',gap-clearance,
                         lambda c,partial=partial:np.einsum('ni,nij->nj',partial,c['sens']))
                 minima.append(float((gap-clearance).min()))
                 source_projection={key:value[1:] for key,value in source_projections[actor.id].items()}
@@ -836,7 +936,7 @@ class Planner:
                 if len(intermediate_indices):
                     rows.append(lambda c,partial=line_partial:np.einsum(
                         'ni,nij->nj',partial()[intermediate_indices],c['dense'][intermediate_indices]))
-                    lower.append(clearance-signed[intermediate_indices])
+                    lower.append(clearance+tolerance-signed[intermediate_indices])
                     upper.append(np.full(len(intermediate_indices),np.inf))
                 line_minimum=min(line_minimum,float((signed-clearance).min()))
             if physical_lines:minima.append(line_minimum)
@@ -856,30 +956,35 @@ class Planner:
                 minima.append(float(gap.min()))
             # 时域末端仍保留停车空间。车体前缘而非中心到障碍物的距离。
             terminal_margins=[]
-            if np.isfinite(lead_rear[-1]):
-                gap_end=lead_rear[-1]-s[-1]-scene.ego.length/2-follow_gap
+            if np.isfinite(net_gap[-1]):
+                gap_end=net_gap[-1]-follow_gap
                 stopping_difference=max(0.,(current[-1,3]**2-lead_speed[-1]**2)/(2*terminal_braking))
                 terminal_gap=gap_end-stopping_difference
                 def terminal_follow_jac(c):
                     dv=current[-1,3]/terminal_braking if current[-1,3]>lead_speed[-1] else 0.
-                    return (-c['sj'][-1]-dv*c['sens'][-1,3])[None,:]
+                    return (-front_jac(c)[-1]-dv*c['sens'][-1,3])[None,:]
                 penalty('terminal_stopping',np.array([terminal_gap]),terminal_follow_jac)
                 terminal_margins.append(terminal_gap)
             if stop_local is not None:
-                terminal_gap=float(gap[-1]-current[-1,3]**2/(2*terminal_braking))
+                # 两个前角同时到达时约束二者，避免QP交替牺牲另一角的停车空间。
+                terminal_gaps=stop_local-corner_s[-1]-current[-1,3]**2/(2*terminal_braking)
+                units=np.column_stack((np.cos(corner_heading[-1]),np.sin(corner_heading[-1])))
+                arms_end=vertices[-1]-current[-1,:2]
+                end_partial=np.c_[units,units[:,1]*arms_end[:,0]-units[:,0]*arms_end[:,1],np.zeros(4)]
+                end_partial[(corner_s[-1]<=1e-9)|(corner_s[-1]>=global_arc[-1]-1e-9)]=0.
                 def terminal_line_jac(c):
-                    return (-front_partial[-1]@c['sens'][-1]-current[-1,3]/terminal_braking*c['sens'][-1,3])[None,:]
-                penalty('terminal_stopping',np.array([terminal_gap]),terminal_line_jac)
-                terminal_margins.append(terminal_gap)
+                    return -end_partial@c['sens'][-1]-current[-1,3]/terminal_braking*c['sens'][-1,3]
+                penalty('terminal_stopping',terminal_gaps,terminal_line_jac)
+                terminal_margins.append(float(terminal_gaps.min()))
             evaluations['geometry_seconds']+=time.perf_counter()-geometry_started
-            # 进度属于导航，横向/航向跟踪属于局部参考，坐标用途不混用。
+            # 进度始终沿公开导航计算。
             progress=-float(weights.get('progress',1))*(navigation_s[-1]-(ego_s-start_arc))/scales['progress_m'];components['progress']=progress
             residual_vector=np.concatenate(residuals)
             objective=float(residual_vector@residual_vector+progress-goal_constant)
-            for key in ('actor_risk','line_risk','goal_attraction','contour','heading'):components.setdefault(key,0.)
+            for key in ('actor_risk','goal_attraction','heading'):components.setdefault(key,0.)
             metrics={name:value for name,value in zip(labels,minima)}
-            metrics['tracking_corridor']=float(tracking_margin.min())
             metrics['potential_domain']=float(domain_margin.min())
+            metrics['brake_release']=float(release_speed.min())
             if terminal_margins:metrics['terminal_stopping']=float(min(terminal_margins))
             control_margin=float(min(np.min(controls[:,0]-min_a),np.min(max_a-controls[:,0]),
                                      np.min(max_delta-np.abs(controls[:,1]))))
@@ -887,14 +992,17 @@ class Planner:
             valid=(np.isfinite(states).all() and np.isfinite(controls).all() and minima[1]>=-1e-8
                    and control_margin>=-1e-8 and np.isfinite(objective))
             dense=dense_check(controls,dense_states)
-            safety_feasible=(all(initial_safety.values()) and all(value>=-(speed_tolerance if key=='speed_limit' else tolerance) for key,value in metrics.items()
-                             if key!='tracking_corridor' or not is_brake)
+            safety_feasible=(all(initial_safety.values()) and all(value>=-(speed_tolerance if key=='speed_limit' else
+                             tolerance if key in ('road_clearance','yield_stop_line') else 1e-7)
+                             for key,value in metrics.items())
                              and dense['valid']
                              and bool(domain_inside.all()) and field_invalid==0
                              and (goal_evidence is None or goal_evidence['potential_valid'])
                              and bool(np.all(shapely.covers(accepted_road,polygons))))
             result=dict(states=states,controls=controls.copy(),objective=objective,components=components,
                 lower=np.concatenate(lower),upper=np.concatenate(upper),minima=metrics,valid=bool(valid),polygons=polygons,
+                lead_ids=first_ids+lead_ids, speed_target=dict(values=target.tolist(),active=active.tolist(),
+                    bounds={key:[float(v) if np.isfinite(v) else None for v in values] for key,values in bounds.items()}),
                 following_headway_minimum=(float(np.min(headway_margin)) if np.isfinite(headway_margin).any() else None),
                 safety_feasible=bool(safety_feasible),dense_validation=dense,is_brake=bool(is_brake),
                 violation=max(0.,-min(metrics.values()),-control_margin),goal_evidence=goal_evidence,
@@ -906,7 +1014,7 @@ class Planner:
                 sj=np.einsum('ni,nij->nj',s_tangent,sens[:,:2])
                 sj[~s_interior]=0.
                 context={'all':sensitivity,'sens':sens,'sj':sj}
-                if physical_lines and len(intermediate_indices):
+                if len(edges) or len(near_domain) or (physical_lines and len(intermediate_indices)):
                     context['dense']=self.dynamics.dense_sensitivity(controls,initial)[1:]
                 jacobian=np.vstack([(jac(context) if callable(jac) else np.asarray(jac))*factor for jac,factor in jacobians])
                 navigation_jac=navigation_tangent[-1]@sens[-1,:2] if navigation_interior[-1] else np.zeros(2*n)
@@ -932,25 +1040,6 @@ class Planner:
             initial_diagnostics.append({'source':source,'minimum':min(value['minima'].values()),
                 'minimum_by_group':value['minima'],'cost':value['objective'],'cost_terms':value['components']})
         record_initial(nominal,nominal_source)
-        initial_reselection={'evaluated':False,'selected':False}
-        if not nominal['safety_feasible']:
-            initial_reselection.update(evaluated=True,original_violation=nominal['violation'])
-            alternatives=[(nominal_source,nominal)]
-            if warm:
-                navigation=terms(project(seed()));record_initial(navigation,'navigation_seed')
-                alternatives.append(('navigation_seed',navigation))
-            # 风险较高时比较同一MPC的减速初值；每条均在本帧重新积分、验收并计价。
-            if not any(value['safety_feasible'] for _,value in alternatives):
-                slower=terms(project(seed(0.)));record_initial(slower,'braking_navigation_seed')
-                alternatives.append(('braking_navigation_seed',slower))
-            feasible=[item for item in alternatives if item[1]['valid']]
-            if not feasible:
-                raise ValueError('MPC输入或初值包含非法数值，无法形成有界控制轨迹')
-            chosen=min(feasible,key=lambda item:preference(item[1]))
-            initial_reselection.update(selected=chosen[0]!=nominal_source,selected_source=chosen[0],
-                selected_violation=chosen[1]['violation'],selected_executable=chosen[1]['valid'],
-                selected_safety_feasible=chosen[1]['safety_feasible'])
-            nominal_source,nominal=chosen;controls=nominal['controls']
         initial_guess_source=nominal_source
         if not nominal['valid']:
             raise ValueError('MPC当前帧初值未通过动力学与控制边界验收')
@@ -958,27 +1047,11 @@ class Planner:
         nominal['initialization_source']=nominal_source
         nominal['candidate_source']='validated_current_initialization'
         accepted=nominal
-        restoration={'eligible':False,'source':None}
-        if (not _brake_only and active_goal is None and seed_connections and
-                domain_evidence.get('current_lane_association') and initial_reselection['evaluated']):
-            # 制动是可执行后备，不必同时成为SQP的线性化点。零速制动点
-            # 的横纵耦合灵敏度会退化，难以修正连接上几厘米的跟踪偏差。
-            # 仅用已验证导航连接的有限前进初值做原SQP可行性恢复；
-            # accepted始终独立保留验收后的后备，未验收初值绝不执行。
-            forward=[item for item in alternatives if item[0]=='navigation_seed' and
-                     item[1]['valid'] and not item[1]['safety_feasible']]
-            if forward and accepted['safety_feasible']:
-                nominal_source,nominal=forward[0]
-                controls=nominal['controls']
-                nominal['initialization_source']=nominal_source
-                nominal['candidate_source']='initialization_restoration_only'
-                restoration.update(eligible=True,source=nominal_source)
         trust=np.tile([float(p.get('sqp_trust_acceleration_mps2',1.5)),float(p.get('sqp_trust_steering_rad',.15))],n)
         last_iteration_seconds=0.;iteration_history=[];termination='iteration_limit'
-        recovery_speed=float(p.get('warm_start_recovery_speed_mps',.3))
-        recovery={'eligible':bool(warm and stop_local is None and speed<recovery_speed),
-                  'speed_threshold_mps':recovery_speed,'evaluated':False,'selected':False}
-        for iteration in range(0 if _brake_only else int(p.get('solver_max_iterations',4))):
+        mode=self.config.get('memory',{}).get('mode','collect')
+        max_iterations=p['formal_sqp_max_iterations' if mode=='formal' else 'development_sqp_max_iterations']
+        for iteration in range(0 if _brake_only else max_iterations):
             # 至少尝试一次QP；随后预算到期即返回已验收的本帧最佳候选。
             if iteration and time.perf_counter()>=deadline:
                 termination='wall_budget';break
@@ -998,10 +1071,10 @@ class Planner:
                 termination='qp_failure';break
             candidates=[]
             evaluation_seconds=0.
-            for search in range(int(p.get('sqp_line_search_steps',3))):
+            for search,step_size in enumerate(p['line_search']):
                 if search and time.perf_counter()+evaluation_seconds*1.2+.001>=deadline:break
                 evaluation_started=time.perf_counter()
-                proposed=controls+(step.reshape(n,2)*(.5**search))
+                proposed=controls+(step.reshape(n,2)*step_size)
                 proposed=project(proposed)
                 candidate=terms(proposed)
                 candidate['initialization_source']=nominal_source
@@ -1013,9 +1086,7 @@ class Planner:
                 if exact and preference(candidate)<=preference(nominal):break
             if not candidates:
                 termination='control_projection_infeasible';break
-            # 恢复阶段允许继续线性化仍有微小违约的改进点；可执行解
-            # 单独放在accepted中。否则每步都会又被静止后备拉回零速。
-            pool=([nominal] if restoration['eligible'] and not nominal['safety_feasible'] else [accepted])
+            pool=[accepted]
             next_nominal=min([*pool,*[value for value in candidates if value['valid']]],key=preference)
             improvement=abs(next_nominal['objective']-nominal['objective'])
             step_norm=float(np.linalg.norm(step,np.inf))
@@ -1026,33 +1097,16 @@ class Planner:
                 'candidate_safety_feasible':next_nominal['safety_feasible'],
                 'candidate_dense_validation':next_nominal['dense_validation'],
                 'qp_residuals':dict(getattr(self.qp,'last_diagnostics',{}))})
+            unchanged=next_nominal is nominal
             controls=next_nominal['controls'];nominal=next_nominal;last=nominal
             last_iteration_seconds=time.perf_counter()-iteration_started
-            # 低速暖解可能把加速持续推迟到时域尾部。先保留本帧已优化、
-            # 已验收的候选，再比较同一目标下的导航初值，且共享原预算。
-            if iteration==0 and recovery['eligible'] and accepted is not None:
-                if iteration+1>=int(p.get('solver_max_iterations',4)):
-                    recovery['reason']='iteration_limit'
-                elif time.perf_counter()+last_iteration_seconds*1.3+.002>=deadline:
-                    recovery['reason']='wall_budget'
-                else:
-                    alternative=terms(project(seed()));recovery['evaluated']=True
-                    exact=alternative['valid']
-                    recovery.update(navigation_seed_valid=bool(exact),navigation_seed_cost=alternative['objective'],
-                                    warm_candidate_cost=accepted['objective'])
-                    if exact and preference(alternative)<preference(accepted):
-                        controls=alternative['controls'];nominal=alternative
-                        nominal_source='navigation_seed_recovery';recovery['selected']=True
-                        alternative['initialization_source']=nominal_source
-                        alternative['candidate_source']='validated_current_initialization'
-                        accepted=alternative
-                        continue
-                    recovery['reason']='not_a_better_feasible_initialization'
             # 目标变化很小也可能只是停在低速平台，不能据此宣布收敛。
             # 小优化步才允许提前结束；QP残差同时保存以便核查原因。
             if step_norm<1e-5:
                 termination='small_qp_step';break
-        emergency_candidates=[]
+            if unchanged:
+                # 没有可接受步长，重复解完全相同的QP不会产生新候选。
+                termination='no_improving_step';break
         if _brake_only or not accepted['safety_feasible']:
             # 与语义目标无关的本车道制动，重新积分本帧，不复用未经验收的旧控制。
             brake_reference=global_reference
@@ -1066,17 +1120,17 @@ class Planner:
             brake_arc=polyline_lengths(brake_reference)
             brake_tangents=np.unwrap(np.arctan2(np.gradient(brake_reference[:,1]),np.gradient(brake_reference[:,0])))
             brake_curvature=np.gradient(brake_tangents,brake_arc+np.arange(len(brake_arc))*1e-9)
-            def brake_controls(deceleration,follow_lane):
+            def brake_controls():
                 trajectory=[];state=initial.copy();last=previous_control.copy();release_conflicts=[]
                 for step_index in range(n):
-                    s,offset,_=project_polyline(state[:2],brake_reference,heading=state[2])
+                    s,_,_=project_polyline(state[:2],brake_reference,heading=state[2])
                     # 弯中制动仍需曲率前馈和质心侧偏补偿；仅反馈航向误差会
                     # 在已对齐切向时把转角拉回零，使制动轨迹驶向弯道外缘。
                     kappa=float(np.interp(s,brake_arc,brake_curvature))
                     feed=np.arctan(wheelbase*kappa/np.sqrt(max(.01,1-(rear*kappa)**2)))
                     target_heading=float(np.interp(s,brake_arc,brake_tangents))-np.arctan(axle_ratio*np.tan(feed))
-                    desired_steer=(feed+1.2*float(wrap_angle(target_heading-state[2]))-.3*np.arctan(offset/max(state[3],2.))) if follow_lane else 0.
-                    acceleration=-min(deceleration,1.8*max(0.,state[3]))
+                    desired_steer=feed+float(wrap_angle(target_heading-state[2]))
+                    acceleration=min_a
                     release_limit=brake_acceleration_limit(max(0.,state[3]),dt,max_jerk)
                     lower=max(min_a,last[0]-max_jerk*dt,-release_limit)
                     upper=min(max_a,last[0]+max_jerk*dt)
@@ -1097,39 +1151,22 @@ class Planner:
                     command=np.clip(command,[min_a,-max_delta],[max_a,max_delta])
                     trajectory.append(command);state=propagate(state,command,scene.ego.length,dt,self.substeps,wheelbase,rear);last=command
                 return np.asarray(trajectory),release_conflicts
-            for label,deceleration,follow_lane in [('lane_service_brake',min(braking,-min_a),True),
-                    ('lane_maximum_brake',-min_a,True),('heading_maximum_brake',-min_a,False)]:
-                braking_controls,release_conflicts=brake_controls(deceleration,follow_lane)
-                value=terms(braking_controls,is_brake=True)
-                value['braking_release_conflicts']=release_conflicts
-                if release_conflicts:value['safety_feasible']=False
-                if not value['valid']:continue
-                value['initialization_source']=label;value['candidate_source']='current_state_braking'
-                evidence=value['dense_validation'];contacts=evidence['predicted_contacts']
-                _,lateral,route_heading=project_polyline(value['states'][:,:2],brake_reference)
-                # 用实际动力学的速度积分比较制动行程；不能用沿导航投影，
-                # 否则拉直偏离弯道反而会因“少前进”获得更低的停止线亏量。
-                travel=float(dt*np.sum(value['states'][:-1,3]+.5*(1.-1./self.substeps)*dt*braking_controls[:,0]))
-                beta=np.r_[np.arctan(axle_ratio*np.tan(braking_controls[:,1])),np.arctan(axle_ratio*np.tan(braking_controls[-1,1]))]
-                braking_metrics={'distance_m':travel,'terminal_speed_mps':float(value['states'][-1,3]),
-                    'navigation_lateral_rms_m':float(np.sqrt(np.mean(lateral**2))),
-                    'navigation_direction_rms_rad':float(np.sqrt(np.mean(wrap_angle(route_heading-value['states'][:,2]-beta)**2))),
-                    'distance_comparison_resolution_m':.001,'speed_comparison_resolution_mps':.001}
-                value['braking_risk_metrics']=braking_metrics
-                # 仅有限制动集合内排序：物理危险优先，再比较停车能力，
-                # 同级才保持导航；不让毫米以下积分噪声压过转向连续性。
-                risk_order=(not value['safety_feasible'],len(contacts)>0,
-                    max([row['closing_speed_mps'] for row in contacts],default=0.),
-                    -min([row['time_s'] for row in contacts],default=n*dt),
-                    evidence['offroad_samples']+evidence['line_violation_samples'],evidence['stop_line_passed'],
-                    round(travel,3),round(braking_metrics['terminal_speed_mps'],3),
-                    braking_metrics['navigation_lateral_rms_m'],braking_metrics['navigation_direction_rms_rad'],value['violation'])
-                emergency_candidates.append((risk_order,value))
-            if not emergency_candidates:
+            # 不枚举停车模式。仅保留一组jerk受限的最大可释放制动，单列紧急状态。
+            braking_controls,release_conflicts=brake_controls()
+            accepted=terms(braking_controls,is_brake=True)
+            if not accepted['valid']:
                 raise RuntimeError('当前状态不能形成有限有界制动控制，拒绝伪造有效轨迹')
-            accepted=min(emergency_candidates,key=lambda item:item[0])[1]
+            accepted['braking_release_conflicts']=release_conflicts
+            if release_conflicts:
+                accepted['safety_feasible']=False
+            accepted['initialization_source']='lane_maximum_brake'
+            accepted['candidate_source']='current_state_braking'
+            accepted['braking_risk_metrics']={
+                'distance_m':float(dt*np.sum(accepted['states'][:-1,3]
+                    +.5*(1.-1./self.substeps)*dt*braking_controls[:,0])),
+                'terminal_speed_mps':float(accepted['states'][-1,3])}
             termination='validated_brake' if accepted['safety_feasible'] else 'emergency_braking_no_certified_solution'
-        execution_mode=('safe_brake' if accepted.get('is_brake') else 'normal') if accepted['safety_feasible'] else 'emergency_unverified'
+        execution_mode='emergency_brake' if accepted.get('is_brake') else 'normal'
         elapsed=time.perf_counter()-started
         diagnostics={'solver_seconds':time.perf_counter()-solver_started,'planning_seconds':elapsed,'solver_status':statuses,
             'planning_object_selection':object_selection,'execution_mode':execution_mode,
@@ -1147,45 +1184,36 @@ class Planner:
                 'source_anchors':source_anchors,
                 'collision_constraint_ids':sorted(actor.id for actor,_,_ in targets),
                 'outer_risk_weight':float(weights.get('risk',2)),
-                'goal_event':'legacy_frozen_polyline_first_crossing; energy_on_same_smooth_Frenet_projection'},
-            'emergency':execution_mode=='emergency_unverified',
+                'goal_event':'first_crossing_in_frozen_lane_chart'},
+            'emergency':execution_mode=='emergency_brake',
             'braking_release_conflicts':accepted.get('braking_release_conflicts',[]),
             'braking_risk_metrics':accepted.get('braking_risk_metrics'),
-            'braking_risk_order_fields':['not_safety_feasible','predicted_contact','maximum_contact_closing_speed_mps',
-                'negative_first_contact_time_s','offroad_plus_line_violation_samples','stop_line_passed',
-                'speed_integral_distance_m_rounded_3','terminal_speed_mps_rounded_3',
-                'navigation_lateral_rms_m','navigation_direction_rms_rad','maximum_constraint_deficit'],
             'dense_validation':accepted['dense_validation'],
-            'following':{'lead_ids':lead_ids,'minimum_gap_m':follow_gap,'time_headway_s':headway,'terminal_braking_mps2':terminal_braking,
+            'following':{'lead_ids':accepted['lead_ids'],'minimum_gap_m':follow_gap,'time_headway_s':headway,'terminal_braking_mps2':terminal_braking,
                 'version':'bumper-gap-time-headway-1.0','headway_is_soft_target':True,
-                'initial_net_gap_m':float(lead_rear[0]-local_s0-scene.ego.length/2) if np.isfinite(lead_rear[0]) else None,
-                'desired_initial_net_gap_m':follow_gap+headway*speed if np.isfinite(lead_rear[0]) else None,
+                'initial_net_gap_m':float(first_gap[0]) if np.isfinite(first_gap[0]) else None,
+                'desired_initial_net_gap_m':follow_gap+headway*speed if np.isfinite(first_gap[0]) else None,
                 'minimum_predicted_headway_margin_m':accepted['following_headway_minimum'],
                 'eligibility_rule':'moving_longitudinal_velocity_gt_abs_lateral_velocity_or_stationary_corridor_blocker',
-                'stationary_speed_threshold_mps':stationary_speed,'candidate_classification':lead_classification,
+                'stationary_speed_threshold_mps':stationary_speed,
                 'entity_collision_target_ids':[actor.id for actor,_,_ in targets]},
-            'tracking_policy':{'before_goal_or_no_goal_max_error_m':float(p.get('tracking_max_error_m',.25)),
-                'initial_offset_recovery_distance_m':float(p.get('tracking_recovery_distance_m',15.)),
-                'after_predicted_goal_crossing':'实际同向车道内车体可容纳范围，保留基础中心/方向代价，不保留目标吸引',
-                'after_actual_goal_pass':'GoalManager释放；下一周期从实际状态生成基础参考'},
-            'emergency_candidates':[{'source':value['initialization_source'],'safety_feasible':value['safety_feasible'],
-                'risk_order':list(order),'dense_validation':value['dense_validation'],
-                'braking_risk_metrics':value.get('braking_risk_metrics'),
-                'braking_release_conflicts':value.get('braking_release_conflicts',[])} for order,value in emergency_candidates],
+            'strategy':strategy,'semantic_rejection':semantic_reason,'semantic_modules':dict(modules),
+            'requested_pair':list(pair) if answer else None,
+            'strategy_since':self.intent_since,'model_source_frame':answer.frame_id if answer else None,
+            'model_target_lane':answer.target_lane_id if answer else None,
+            'speed_target':accepted['speed_target'],'max_sqp_iterations':max_iterations,
             'vehicle_dynamics':{'reference_point':'geometric_center','wheelbase_m':wheelbase,
                 'rear_axle_to_center_m':rear,'geometry_source':'platform' if scene.ego.wheelbase_m is not None else 'highway_legacy'},
             'solver_backend':'casadi_osqp_realtime_sqp','symbolic_build_seconds':build_seconds,'qp_seconds':qp_seconds,'sqp_iterations':iterations,
             'optimizer_termination':termination,'iteration_history':iteration_history,
-            'warm_start_recovery':recovery,
-            'initial_guess_source':initial_guess_source,'infeasible_initial_reselection':initial_reselection,
-            'navigation_initialization_restoration':restoration,
+            'initial_guess_source':initial_guess_source,
             'qp_cache_builds':self.qp.cache_builds-qp_before[0],'qp_cache_hits':self.qp.cache_hits-qp_before[1],
             'qp_setup_seconds':self.qp.setup_seconds-qp_before[2],
             'value_evaluations':evaluations['values'],'linearization_evaluations':evaluations['linearizations'],
             'value_evaluation_seconds':evaluations['value_seconds'],'linearization_seconds':evaluations['linearization_seconds'],
             'geometry_evaluation_seconds':evaluations['geometry_seconds'],
             'cold_start':cold_start,
-            'local_reference':selection.diagnostics,'reference_state_before':reference_state_before,
+            'local_reference':selection.diagnostics,'maneuver_before':reference_state_before['local_reference'],
             'goal_state':self.goals.diagnostics(),'goal_events':self.goals.events,
             'goal_state_before':reference_state_before['goals'],
             'local_reference_revision':selection.revision,'reference_changed':reference_changed,
@@ -1207,11 +1235,11 @@ class Planner:
             accepted_initialization_source=accepted['initialization_source'],
             minimum_constraint=min(accepted['minima'].values()),constraint_minima=accepted['minima'],semantic_enabled=answer is not None,
             active_goal=active_goal is not None,goal_evaluation=accepted.get('goal_evidence'),
-            constraint_policy='safety_first_tracking_v2',trajectory_available=True,
+            constraint_policy='physical_lane_v3',trajectory_available=True,
             safety_feasible=accepted['safety_feasible'],initial_safety_checks=initial_safety,
             speed_numerical_tolerance_mps=speed_tolerance,
             hard_constraint_groups=['dynamics','acceleration','steering','nonnegative_speed','jerk','steering_rate',
-                'road','potential_domain','noncrossable_line','actor_clearance','speed_limit','lateral_acceleration','stop_line','terminal_stopping','tracking_corridor'],
+                'road','potential_domain','noncrossable_line','actor_clearance','speed_limit','lateral_acceleration','stop_line','terminal_stopping','brake_release'],
             soft_constraint_violations={key:max(0.,-value) for key,value in accepted['minima'].items()
                                         if key not in ('nonnegative_speed','control_box')},
             geometry_progress='closest_point_eliminated_free_progress')

@@ -1,36 +1,22 @@
-"""导航之外的局部几何参考；候选筛选不替代 MPC 的物理验收。"""
+"""车道拓扑和动作状态。输出实际道路中心线与终端区域，不生成换道路径。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from copy import deepcopy
 from time import perf_counter
 import numpy as np
-from shapely import covers, intersects, polygons, unary_union
 from shapely.geometry import LineString, Point, Polygon
 
 from .geometry import (actor_shape, clean_polyline, polyline_lengths,
                        project_polyline, sample_polyline, wrap_angle)
-from .quintic_reference import quintic_offsets, initial_lateral_state, spatial_samples
+from .strategy import defaults
 
-
-DEFAULTS = {
-    "lookahead_m": 140., "sample_m": .5, "blend_min_m": 30.,
-    "blend_time_s": 3., "minimum_gain_mps": 2.,
-    "front_gap_m": 8., "front_headway_s": 1.2,
-    "rear_gap_m": 8., "rear_closing_time_s": 1.5,
-    "prediction_check_s": 3., "prediction_min_gap_m": 4.,
-    "complete_lateral_m": .35, "complete_heading_rad": .1,
-    "complete_lateral_speed_mps": .25, "complete_hold_s": .3,
-    "dwell_s": 3., "abort_lateral_m": .25,
-    "candidate_period_s": .5,
-    "geometry_margin_m": .001,
-    "allow_right_overtake": False,
-}
+DEFAULTS = defaults()["local_reference"]
 
 
 @dataclass
 class LocalReferenceResult:
-    world_path: np.ndarray
+    road_center: np.ndarray
     revision: int
     diagnostics: dict
 
@@ -39,14 +25,12 @@ class LocalReferenceManager:
     """一个几何候选进入同一个 MPC；车道变换过程跨模型帧保持。"""
 
     def __init__(self, config):
+        self.config = config
         self.p = {**DEFAULTS, **config.get("local_reference", {})}
-        self.state = {"phase": "keep", "revision": 0, "source_lane_id": None,
-                      "target_lane_id": None, "path": None, "selected_source": "navigation",
-                      "started_at": None, "complete_since": None,
-                      "last_completed_at": None, "last_cancelled_at": None,
-                      "last_candidate_time": None,
-                      "candidate_diagnostics": [], "keep_path": None,
-                      "keep_lane_id": None}
+        self.state = dict(phase="keep", revision=0, source_lane_id=None, target_lane_id=None,
+                          return_lane_id=None, selected_source="navigation", started_at=None,
+                          complete_since=None, last_completed_at=None, last_cancelled_at=None,
+                          last_candidate_time=None, candidate_diagnostics=[], action=None)
 
     def export_state(self):
         """供原帧重放与求解失败回滚使用；不包含平台对象。"""
@@ -54,12 +38,6 @@ class LocalReferenceManager:
 
     def import_state(self, state):
         self.state = deepcopy(state)
-
-    def reset_intent(self):
-        """语义目标切换/释放时移除旧参考、车道锁、滞回及初值偏好。"""
-        revision = int(self.state["revision"])+1
-        self.__init__({"local_reference": self.p})
-        self.state["revision"] = revision
 
     @staticmethod
     def _segment(lane_id):
@@ -180,16 +158,14 @@ class LocalReferenceManager:
         return True
 
     def _legal(self, scene, source, target, lanes):
+        if target.width < scene.ego.width:
+            return "目标车道无法容纳车身"
         if target.id not in (source.left, source.right):
             return "不是同向相邻车道"
         if not self._shared_crossable(source, target, scene.ego.position):
             return "共享边界不可跨越或权限缺失"
         if not self._navigation_compatible(scene, source, target, lanes):
             return "目标车道与有序导航分支不兼容"
-        speed = np.linalg.norm(scene.ego.velocity)
-        distance = polyline_lengths(target.center)[-1]-project_polyline(scene.ego.position, target.center)[0]
-        if distance < max(self.p["blend_min_m"], speed*self.p["blend_time_s"])+8.:
-            return "目标车道剩余长度不足"
         return None
 
     def _navigation_change_needed(self, scene, source, target, lanes):
@@ -199,7 +175,8 @@ class LocalReferenceManager:
 
     def _right_overtake_reason(self, scene, source, target, lanes, traffic=None):
         """限制绕过慢前车的右侧超车，不把普通右变道或归右一并禁止。"""
-        if (target.id != source.right or self.p['allow_right_overtake']
+        if (target.id != source.right or scene.rules.get('allow_right_overtake', self.p['allow_right_overtake'])
+                or self.state['return_lane_id']==target.id
                 or self._navigation_change_needed(scene, source, target, lanes)):
             return None
         traffic = traffic if traffic is not None else self._traffic(scene, None, source, check_future=False)
@@ -289,85 +266,66 @@ class LocalReferenceManager:
                 "predicted_min_gap_m": None if not np.isfinite(predicted_gap) else predicted_gap,
                 "rejection": rejection}
 
-    def _path(self, scene, source, target, lanes):
-        """五次分段横向插值，终端沿目标中心线延伸，不指定到达时刻。"""
-        reference = self._continuation(scene, source, lanes)
-        if target is source:
-            # 普通循道沿已连接的导航中心线。按瞬时转角再生成长距离五次
-            # “归中”会把入弯时的曲率差放大成外鼓路径，甚至指向出口实线。
-            # 实际初始偏差由 MPC 的恢复包络处理，jerk/转角速率保持控制连续。
-            # 主动换道以及模型局部引导点仍使用各自的五次参考。
-            return reference
-        ego_s, d0, base_heading = project_polyline(scene.ego.position, reference,
-                                                  heading=scene.ego.heading)
-        total = polyline_lengths(reference)[-1]
-        speed = float(np.linalg.norm(scene.ego.velocity))
-        blend = max(self.p["blend_min_m"], speed*self.p["blend_time_s"])
-        end = min(total, ego_s+self.p["lookahead_m"])
-        ss = spatial_samples(max(0.,ego_s-15.),end,self.p['sample_m'],
-                             anchors=(ego_s,ego_s+blend))
-        base = sample_polyline(reference, ss)
-        headings = project_polyline(base, reference, previous_s=ego_s,
-                                     heading=base_heading,
-                                     window=self.p["lookahead_m"]+20.)[2]
-        normals = np.c_[-np.sin(headings), np.cos(headings)]
-        if target is source:
-            target_d = np.zeros(len(base))
-        else:
-            target_reference = self._continuation(scene, target, lanes)
-            target_ego_s = project_polyline(scene.ego.position, target_reference)[0]
-            target_s = project_polyline(base, target_reference, previous_s=target_ego_s,
-                                       window=self.p["lookahead_m"]+20.)[0]
-            target_points = sample_polyline(target_reference, target_s)
-            target_d = np.sum((target_points-base)*normals, axis=1)
-        relative = ss-ego_s
-        terminal = blend
-        terminal_d = float(np.interp(terminal, relative, target_d))
-        start=initial_lateral_state(scene,reference,ego_s,d0,base_heading)
-        first=np.gradient(target_d,ss);second=np.gradient(first,ss)
-        finish=(terminal_d,float(np.interp(ego_s+terminal,ss,first)),
-                float(np.interp(ego_s+terminal,ss,second)))
-        offsets=quintic_offsets(relative,terminal,start,finish)
-        # 身后点只支持参考投影，不能影响未来的边界状态与车体检查。
-        before=relative<0
-        offsets[before]=start[0]+relative[before]*start[1]+.5*relative[before]**2*start[2]
-        # 车道宽度或弯道半径变化时，终端继续精确目标车道，而非固定横向偏移。
-        after = relative >= terminal
-        offsets[after] = target_d[after]
-        return clean_polyline(base+normals*offsets[:, None])
+    def _at_origin(self, scene, source):
+        _, d, heading = project_polyline(scene.ego.position,source.center,heading=scene.ego.heading)
+        lateral = float(scene.ego.velocity @ np.array([-np.sin(heading),np.cos(heading)]))
+        return (source.id==self.state["source_lane_id"] and abs(d)<=self.p["abort_lateral_m"]
+                and abs(lateral)<=self.p["complete_lateral_speed_mps"]
+                and abs(float(wrap_angle(scene.ego.heading-heading)))<=self.p["complete_heading_rad"])
 
-    def _road_ok(self, scene, path):
-        if len(path)<2:
-            return False
-        headings = np.arctan2(np.gradient(path[:, 1]), np.gradient(path[:, 0]))
-        # 批量使用完整矩形；只扫描局部包围盒内的实线，避免身体×全地图循环。
-        indices = np.arange(0, len(path), max(1, int(2./self.p["sample_m"])))
-        positions = path[indices]; angles = headings[indices]
-        c, s = np.cos(angles)[:, None], np.sin(angles)[:, None]
-        local = np.array([[scene.ego.length/2, scene.ego.width/2],
-                          [scene.ego.length/2, -scene.ego.width/2],
-                          [-scene.ego.length/2, -scene.ego.width/2],
-                          [-scene.ego.length/2, scene.ego.width/2]])
-        corners = np.stack((positions[:, 0, None]+c*local[:, 0]-s*local[:, 1],
-                            positions[:, 1, None]+s*local[:, 0]+c*local[:, 1]), axis=-1)
-        bodies = polygons(corners)
-        if not np.all(covers(scene.drivable.buffer(self.p["geometry_margin_m"]), bodies)):
-            return False
-        lo = np.min(corners, axis=(0, 1)); hi = np.max(corners, axis=(0, 1))
-        lines = []
-        for lane in scene.lanes:
-            for boundary in lane.boundaries:
-                if boundary.get("crossable", False):
+    def permissions(self, scene, source_id, rule_stop=None):
+        """静态语义许可，动态间隙的可行性由逐时碰撞与让行约束判定。"""
+        lanes = {lane.id:lane for lane in scene.lanes}
+        source = lanes.get(source_id)
+        targets = {}
+        active = self.state["phase"] in ("initiate", "hold")
+        returning = active and self.state["action"] == "T6"
+        origin = self.state["return_lane_id"] or scene.rules.get("return_lane_id")
+        stopped = np.linalg.norm(scene.ego.velocity) <= self.config.get("quality", defaults()["quality"])["stopped_speed_mps"]
+        front = None
+        if source is not None:
+            if source.width >= scene.ego.width:
+                targets.update(T0=source.id, T3=source.id)
+                if (active and self.state["target_lane_id"] != source.id and
+                        not self._at_origin(scene,source)):
+                    # 横向正在执行时不允许借T0或T3把目标瞬间改回原车道。
+                    # 停车/保持仍可选择T0，沿用已经开始的合法通行车道。
+                    targets.pop("T3")
+                    if self.state["target_lane_id"] in lanes and not self._legal(
+                            scene,source,lanes[self.state["target_lane_id"]],lanes):
+                        targets["T0"]=self.state["target_lane_id"]
+            front = self._traffic(scene,None,source,False)["front"]
+            for key, codes in ((source.left, ("T1","T4")), (source.right, ("T2","T5"))):
+                if key not in lanes or self._legal(scene,source,lanes[key],lanes):
                     continue
-                points = np.asarray(boundary.get("points", []), float)
-                if len(points)<2 or np.any(np.max(points, axis=0)<lo) or np.any(np.min(points, axis=0)>hi):
-                    continue
-                lines.append(LineString(points))
-        if lines and np.any(intersects(unary_union(lines), bodies)):
-            return False
-        return True
+                if key == origin:
+                    targets["T6"] = key
+                repeat = (self.state.get("completed_direction") in codes and
+                          self.state["target_lane_id"] == source.id and key != origin and
+                          not self._navigation_change_needed(scene,source,lanes[key],lanes))
+                if not repeat and (not active or key == self.state["target_lane_id"]):
+                    targets.update(dict.fromkeys(codes,key))
+            if active and self.state["target_lane_id"] == source.id and self.state["action"]:
+                targets[self.state["action"]] = source.id
+            if active and origin == source.id and (returning or not stopped):
+                targets["T6"] = source.id
+        blocker = next((a for a in scene.actors if front and a.id == front["id"] and
+                        (a.kind == "static_obstacle" or np.linalg.norm(a.velocity) <=
+                         self.config.get("quality", defaults()["quality"])["stopped_speed_mps"])), None)
+        stop = rule_stop if rule_stop is not None else scene.rules.get("stop_s")
+        right = scene.rules.get("allow_right_overtake", self.p["allow_right_overtake"])
+        bypass = (scene.rules.get("allow_right_bypass", True) and blocker is not None and
+                  blocker.kind in ("static_obstacle","vehicle","bicycle") and stop is None)
+        facts = dict(targets=targets, phase=self.state["phase"], source_lane_id=source_id,
+                     target_lane_id=self.state["target_lane_id"], return_lane_id=origin,
+                     action=self.state["action"], return_in_motion=bool(returning and not stopped),
+                     right_pass=bool(right or bypass), right_overtake=bool(right),
+                     stationary_blocker=blocker.id if blocker else None,
+                     stop_basis="rule" if stop is not None else ("blocker" if blocker else None),
+                     stop_s=stop)
+        return facts
 
-    def select(self, scene, predictions):
+    def select(self, scene, predictions, answer=None, *, hazard=False):
         started = perf_counter()
         lanes = {lane.id: lane for lane in scene.lanes}
         current = self._lane(scene, lanes) if lanes else None
@@ -396,17 +354,22 @@ class LocalReferenceManager:
                     if scene.time-self.state["complete_since"]>=self.p["complete_hold_s"]-1e-8:
                         self.state["phase"] = "complete"
                         self.state["last_completed_at"] = float(scene.time)
+                        self.state["completed_direction"] = self.state["action"]
                         event = "complete"
                 else:
                     self.state["complete_since"] = None
                 _, source_d, _ = project_polyline(scene.ego.position, source.center)
                 traffic = self._traffic(scene, predictions, target)
                 # 仅在尚未离开原车道中心附近时取消；已跨出的车体不能突然被拉回。
-                if (not complete and abs(source_d)<=self.p["abort_lateral_m"]
-                        and traffic["rejection"] is not None):
+                keep_origin = (answer is not None and answer.target_lane_id==source.id
+                               and answer.lateral_strategy in ("T0","T3") and self._at_origin(scene,source))
+                if (not complete and abs(source_d)<=self.p["abort_lateral_m"] and
+                        (keep_origin or hazard or (self.state["selected_source"] != "semantic"
+                                                   and traffic["rejection"] is not None))):
                     self.state["phase"] = "cancel"
+                    if self.state["action"]!="T6":
+                        self.state["return_lane_id"]=None
                     self.state["target_lane_id"] = source.id
-                    self.state["path"] = None
                     self.state["last_cancelled_at"] = float(scene.time)
                     self.state["revision"] = int(self.state["revision"])+1
                     event = "cancel"
@@ -414,38 +377,34 @@ class LocalReferenceManager:
                 else:
                     if self.state["phase"] != "complete":
                         self.state["phase"] = "hold"
-                    path = (np.asarray(self.state["path"], float)
-                            if self.state["path"] is not None
-                            else self._path(scene, source, target, lanes))
-                    self.state["path"] = path.tolist()
                     if self.state["phase"] == "complete":
-                        path = self._path(scene, target, target, lanes)
-                        self.state["path"] = path.tolist()
-                    return self._result(path, candidates, started, event)
+                        if self.state["action"] == "T6":
+                            self.state["return_lane_id"] = None
+                    returning = (answer is not None and answer.lateral_strategy == "T6"
+                                 and answer.target_lane_id != target.id)
+                    if not returning:
+                        return self._result(self._continuation(scene,target,lanes), candidates, started, event)
             else:
                 self.state["phase"] = "cancel"
-                self.state["path"] = None
                 self.state["last_cancelled_at"] = float(scene.time)
                 self.state["revision"] = int(self.state["revision"])+1
                 event = "cancel_map_changed"
-        # 基础换道完成后采用实际目标车道，不固定返回原车道。
-        cached_keep = self.state.get("keep_path")
-        completed_target = (self.state["phase"] == "complete"
-                            and self.state["target_lane_id"] == current.id)
-        same_navigation_road=any(self._segment(current.id)==self._segment(key) for key in scene.route_lane_ids)
-        if not same_navigation_road and not completed_target:
-            # 路口车道关联可能暂指向重叠的另一分支。无主动换道承诺时，
-            # 始终保留已知导航连接，不能把该关联自动变成局部转向意图。
-            path = np.asarray(scene.route, float).copy()
-        elif cached_keep is not None and self.state.get("keep_lane_id") == current.id:
-            path = np.asarray(cached_keep, float)
-            along = project_polyline(scene.ego.position, path, heading=scene.ego.heading)[0]
-            if polyline_lengths(path)[-1]-along<60.:
-                path = self._path(scene, current, current, lanes)
-        else:
-            path = self._path(scene, current, current, lanes)
-        self.state["keep_path"] = path.tolist()
-        self.state["keep_lane_id"] = current.id
+        if answer is not None:
+            target = lanes.get(answer.target_lane_id, current)
+            if target.id != current.id or answer.lateral_strategy=="T6":
+                self.state.update(phase="initiate",source_lane_id=current.id,target_lane_id=target.id,
+                    return_lane_id=current.id if answer.lateral_strategy != "T6" else target.id,
+                    selected_source="semantic", action=answer.lateral_strategy, started_at=float(scene.time),
+                    complete_since=None,revision=self.state["revision"]+1)
+                event = "initiate"
+            elif event!="complete":
+                if answer.lateral_strategy in ("T0","T3"):
+                    self.state["completed_direction"]=None
+                self.state.update(source_lane_id=current.id,target_lane_id=current.id,phase="keep",
+                                  selected_source="semantic",action=answer.lateral_strategy)
+            return self._result(self._continuation(scene,target,lanes), candidates, started, event)
+        same_road=any(self._segment(current.id)==self._segment(key) for key in scene.route_lane_ids)
+        path=self._continuation(scene,current,lanes) if same_road else scene.route
         selected = current
         chosen_source = "navigation"
         can_change = (self.state["last_completed_at"] is None
@@ -479,14 +438,9 @@ class LocalReferenceManager:
                 item = {"lane_id": key, "source": "base", **traffic, "gain_mps": float(gain),
                         "navigation_required":navigation_required, "keep_right": keep_right}
                 item["rejection"] = reason or traffic["rejection"]
-                proposed = None
                 preferred = priority > selected_priority or (priority == selected_priority == 2 and gain > best_gain+1e-9)
                 if item["rejection"] is None and preferred:
-                    proposed = self._path(scene, current, lane, lanes)
-                    if not self._road_ok(scene, proposed):
-                        item["rejection"] = "完整车体粗检超出合法走廊或跨越实线"
-                if item["rejection"] is None and preferred and proposed is not None:
-                    selected = lane; path = proposed; best_gain = gain
+                    selected = lane; path = self._continuation(scene,lane,lanes); best_gain = gain
                     selected_priority = priority
                     chosen_source = ("navigation_lane_change" if navigation_required else
                                      "base_keep_right" if priority == 1 else "base_lane_change")
@@ -498,7 +452,8 @@ class LocalReferenceManager:
             candidates = deepcopy(self.state.get("candidate_diagnostics", []))
         if selected is not current:
             self.state.update(phase="initiate", source_lane_id=current.id,
-                              target_lane_id=selected.id, path=path.tolist(),
+                              target_lane_id=selected.id, return_lane_id=current.id,
+                              action="T1" if selected.id==current.left else "T2",
                               selected_source=chosen_source, started_at=float(scene.time),
                               complete_since=None, revision=int(self.state["revision"])+1)
             event = "initiate"
@@ -507,7 +462,7 @@ class LocalReferenceManager:
                 self.state["phase"] = "keep"
             self.state.update(source_lane_id=current.id, target_lane_id=current.id,
                               selected_source=chosen_source)
-            self.state["path"] = None
+            self.state["action"] = None
         return self._result(path, candidates, started, event)
 
     def _result(self, path, candidates, started, event):
@@ -517,8 +472,8 @@ class LocalReferenceManager:
             "source_lane_id": self.state["source_lane_id"],
             "target_lane_id": self.state["target_lane_id"],
             "selected_source": self.state["selected_source"],
-            "reference_geometry": ("quintic_lane_change" if self.state["phase"] in ("initiate", "hold")
-                                   else "connected_lane_center_with_mpc_offset_recovery"),
+            "reference_geometry": "public_lane_center",
+            "return_lane_id": self.state["return_lane_id"], "action": self.state["action"],
             "candidates": candidates,
             "candidate_evaluated_at": self.state.get("last_candidate_time"),
             "event": event, "selection_wall_s": perf_counter()-started})

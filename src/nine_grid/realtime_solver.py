@@ -117,7 +117,8 @@ class QuadraticSolver:
         # 加速度与转角量纲相差明显；只作变量变换，不改变目标或约束。
         rr,cc=sparsity.get_triplet()
         scaled_hessian=hessian*scale[:,None]*scale[None,:];scaled_gradient=gradient*scale
-        result=solver(h=scaled_hessian,g=scaled_gradient,
+        result=solver(h=scaled_hessian,g=scaled_gradient,x0=np.zeros(len(scale)),
+            lam_a0=np.zeros(rows),lam_x0=np.zeros(len(scale)),
             a=ca.DM(sparsity,scaled[rr,cc]),lba=lower,uba=upper,lbx=low_box,ubx=high_box)
         z=result['x'].full().ravel();step=z*scale
         dual_rows=result['lam_a'].full().ravel();dual_box=result['lam_x'].full().ravel()

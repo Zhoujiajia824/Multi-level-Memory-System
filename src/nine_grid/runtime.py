@@ -52,6 +52,8 @@ def make_record(scene,reps,answer,quality,asset_path=None):
         situation['观测来源']=scene.diagnostics['observation_policy']
     situation['对象输入范围']={'version':scope['version'], **scope['settings']}
     selected={'attention':answer.attention,'local_goal':answer.local_goal,'explanation':answer.explanation}
+    if answer.output_protocol_version=='driving-decision-3.0':
+        selected['strategy']={'longitudinal':answer.longitudinal_strategy,'lateral':answer.lateral_strategy}
     assets={**scene.assets}
     if asset_path:
         assets['original_scene']=asset_path
