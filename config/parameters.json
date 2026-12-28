@@ -1,6 +1,6 @@
 {
   "theory_version": "nine-grid-rag-mpc-1.0",
-  "parameter_version": "development-2.0.0-ep-plan",
+  "parameter_version": "development-2.1.0-frenet-idm",
   "status": "initial_validation_values_not_optimal",
   "clock": {
     "physics_hz": 50,
@@ -120,6 +120,18 @@
     "step_s": 0.1,
     "integration_step_s": 0.02,
     "low_speed_mps": 0.3,
+    "vehicle_motion": {
+      "acceleration_decay_s": 1.0,
+      "turn_decay_s": 0.5,
+      "lateral_response_s": 0.8,
+      "idm_acceleration_mps2": 3.0,
+      "idm_comfort_braking_mps2": 5.0,
+      "idm_max_braking_mps2": 6.0,
+      "idm_min_gap_m": 5.0,
+      "idm_headway_s": 1.5,
+      "idm_exponent": 4.0,
+      "same_direction_rad": 0.7853981633974483
+    },
     "ctra_jerk_psd": 1.0,
     "ctra_yaw_accel_psd": 0.04,
     "measurement_std": {

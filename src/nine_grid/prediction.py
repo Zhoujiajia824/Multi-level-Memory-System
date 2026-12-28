@@ -11,6 +11,7 @@ from scipy.interpolate import CubicSpline
 import shapely
 from shapely.geometry import Polygon
 from .contracts import Actor, PredictionBundle, SceneSnapshot
+from .vehicle_motion import Occupancy, free_motion, interact, motion_parameters, queue_releases
 
 _CTRA_PREPARATION_SECONDS=0.
 
@@ -89,25 +90,6 @@ def ctra_propagate(z, covariance, dt, qj=1., qw=.04, integration_step=.02):
     return result[:6],result[6:].reshape(6,6,order='F')
 
 
-@lru_cache(maxsize=32)
-def _ctra_accumulator(dt,count,qj,qw,integration_step):
-    """完整参数标识缓存批量传播；每个逻辑步仍单独wrap和协方差对称化。"""
-    global _CTRA_PREPARATION_SECONDS
-    kernel=_ctra_kernel(_ctra_substeps(dt,integration_step))
-    started=time.perf_counter()
-    function=kernel.mapaccum(count)
-    settings=np.tile(np.array([dt,integration_step,qj,qw])[:,None],(1,count))
-    _CTRA_PREPARATION_SECONDS+=time.perf_counter()-started
-    return function,settings
-
-
-def _ctra_sequence(z,covariance,dt,count,qj=1.,qw=.04,integration_step=.02):
-    if not count:
-        return np.empty((0,42))
-    function,settings=_ctra_accumulator(float(dt),int(count),float(qj),float(qw),float(integration_step))
-    return np.asarray(function(np.r_[z,np.asarray(covariance).reshape(-1,order='F')],settings)).T
-
-
 def joseph_update(z, p, measurement, indices, variances, angle_index=None):
     h = np.eye(len(z))[indices]
     # 同一速度、加速度推导出的运动观测存在相关噪声，不能强行独立。
@@ -136,7 +118,8 @@ def motion_measurement(actor, cfg):
     velocity=np.asarray(actor.velocity,float);acceleration=np.asarray(actor.acceleration,float)
     speed=float(np.linalg.norm(velocity))
     moving=speed>=cfg.get('low_speed_mps',.3)
-    chi=float(np.arctan2(velocity[1],velocity[0])) if moving else float(actor.heading)
+    # 速率始终非负。即使慢速倒行也沿实际速度投影加速度，不把车身角当作运动角。
+    chi=float(np.arctan2(velocity[1],velocity[0])) if speed>1e-8 else float(actor.heading)
     unit=np.array([np.cos(chi),np.sin(chi)]);normal=np.array([-unit[1],unit[0]])
     longitudinal=float(unit@acceleration)
     omega=float(normal@acceleration/speed) if moving else 0.
@@ -319,6 +302,7 @@ class Predictor:
     """每个 track 保存滤波状态；不保存遮挡对象的可执行预测。"""
     def __init__(self, config=None):
         self.cfg = (config or {}).get('prediction', {})
+        self.motion = motion_parameters(self.cfg)
         self.tracks = {}
         self.preparation_seconds=0.
 
@@ -328,6 +312,10 @@ class Predictor:
         rv=noise.get('speed_mps',.1)**2
         ra=noise.get('acceleration_mps2',.2)**2
         old = self.tracks.get(actor.id)
+        if old is not None and (time < old['time'] or old['kind'] != actor.kind
+                                or time-old['time'] > self.cfg.get('horizon_s',3.)):
+            old = None
+        speed = float(np.linalg.norm(actor.velocity))
         if actor.kind == 'pedestrian':
             measurement = np.array([actor.position[0], actor.velocity[0], actor.acceleration[0], actor.position[1], actor.velocity[1], actor.acceleration[1]])
             z, p = measurement.copy(), np.diag(self.cfg.get('pedestrian_initial_variances',[.1]*6))
@@ -343,29 +331,44 @@ class Predictor:
         else:
             measurement,measurement_covariance,moving=motion_measurement(actor,self.cfg)
             z,p=measurement.copy(),measurement_covariance.copy()
-            if old is not None:
+            # 重新起步及方向反转时重置已失去意义的运动角和转率协方差。
+            if (moving and old is not None and old['moving']
+                    and abs(wrap(old['z'][4]-measurement[4])) <= np.pi/2):
                 dt = time-old['time']
                 if dt > 0:
                     z, p = ctra_propagate(old['z'], old['p'], dt, self.cfg.get('ctra_jerk_psd', 1.), self.cfg.get('ctra_yaw_accel_psd', .04),self.cfg.get('integration_step_s',.02))
-                    inds=[0,1,2,3,4,5] if moving else [0,1,2,3]
-                    z,p=joseph_update(z,p,measurement[inds],inds,measurement_covariance[np.ix_(inds,inds)],4)
+                    z,p=joseph_update(z,p,measurement,[0,1,2,3,4,5],measurement_covariance,4)
                     z[4] = wrap(z[4])
                 else:
                     z, p = old['z'], old['p']
         track = dict(old or {})
         track['observation_dt'] = max(0.,time-old['time']) if old else 0.
-        track.update(z=z, p=p, time=time)
+        sample=None
+        if old is not None and track['observation_dt']>0:
+            sample=old
+        elif old is None:
+            previous = [h for h in actor.history if h.get('observed',True)
+                        and all(k in h for k in ('position','velocity','time'))
+                        and 0 < time-h['time'] <= self.cfg.get('horizon_s',3.)]
+            if previous:
+                sample=max(previous,key=lambda h:h['time'])
+        if sample is not None:
+            dv=(speed-float(np.linalg.norm(sample['velocity'])))/(time-sample['time'])
+            track['measured_dv_dt']=dv
+            track['advancing']=bool(np.dot(actor.position-sample['position'],actor.velocity)>0)
+        track.update(z=z, p=p, time=time, position=actor.position.copy(), velocity=actor.velocity.copy(), kind=actor.kind,
+                     moving=speed>=self.cfg.get('low_speed_mps',.3))
         self.tracks[actor.id] = track
         return track
 
-    def _mapped(self, actor, scene, track, free, times):
+    def _mapped(self, actor, scene, track, free, times, distance):
         # vT 仅用于首轮准备参考；内侧偏移的实际参考弧长可能更长。若公开
         # 后继仍在，补齐后用同一观测重算，不重复累计变道计时或篡改初态。
         original=dict(track)
         required_distance=0.
         for retries in range(len(scene.lanes)+1):
             working=dict(original)
-            result,diagnostic=self._mapped_once(actor,scene,working,free,times,required_distance)
+            result,diagnostic=self._mapped_once(actor,scene,working,free,times,required_distance,distance)
             if not diagnostic.get('reference_extension_available',False):
                 track.update(working)
                 diagnostic['reference_extension_recomputations']=retries
@@ -374,7 +377,7 @@ class Predictor:
                                   diagnostic['available_reference_parameter_m'])+5.
         raise RuntimeError('公开参考补充未收敛；车道图或参考长度异常')
 
-    def _mapped_once(self, actor, scene, track, free, times, required_distance):
+    def _mapped_once(self, actor, scene, track, free, times, required_distance,distance):
         lanes = {l.id: l for l in scene.lanes}
         if actor.lane_id not in lanes or actor.kind == 'pedestrian':
             return free, {'map_applied': False, 'valid':True,'reason':'行人或无机动车道关联，使用观测物理运动'}
@@ -397,8 +400,9 @@ class Predictor:
             if migrated and migrated.get('target_lane') is None:
                 track.update(source_lane=None,target_lane=None,lateral_duration=0.,settled=0.,observation_dt=0.)
         track['observed_lane']=lane.id
-        if np.max(free[:,3])<1e-8:
+        if free[0,3] == 0:
             # 停车不意味着向车道中心横移；静止车体朝向仍是可观测状态。
+            track.update(lateral_candidate=None,lateral_duration=0.,settled=0.)
             return np.tile([*actor.position,actor.heading,0.],(len(times),1)), {'map_applied':True,'valid':True,'successors':[],'stopped':True}
         line = lane.center.copy()
         predecessors=[candidate for candidate in lanes.values() if lane.id in candidate.successors and candidate.id!=lane.id]
@@ -416,9 +420,15 @@ class Predictor:
             prefix=predecessor.center[-min(12,len(predecessor.center)):]
             line=np.vstack([prefix,line[1:] if np.linalg.norm(prefix[-1]-line[0])<1e-6 else line])
         s, d, heading = _projection(actor.position, line)
+        alignment = np.dot(actor.velocity,[np.cos(heading),np.sin(heading)])
+        if alignment <= 0 or np.dot(actor.velocity,[np.cos(actor.heading),np.sin(actor.heading)]) < 0:
+            return free, {'map_applied':False,'valid':False,'reason':'观测反向运动，保留运动方向和车身朝向'}
+        if abs(d) > lane.width/2 + actor.width/2:
+            return free, {'map_applied':False,'valid':False,'reason':'观测车体偏离关联车道'}
         # 当前公开车道的后继以短时运动几何选取，绝不读取真实路线。
         visited = {lane.id} | ({predecessor.id} if predecessor is not None else set())
         successors = []
+        forks = []
         while np.sum(np.linalg.norm(np.diff(line, axis=0), axis=1))-s < max(20., float(free[:, 3].max())*times[-1]+5,required_distance):
             options = [lanes[k] for k in lane.successors if k in lanes and k not in visited]
             if not options:
@@ -440,7 +450,7 @@ class Predictor:
                 errors=(distance/max(candidate.width/2,.1))**2+(
                     wrap(ph-free[indexes,2])/self.cfg.get('map_successor_heading_scale_rad',np.pi/6))**2
                 return float(np.mean(errors)),*geometry_cost(candidate)
-            if not successors:
+            if len(options)>1:
                 # 同一后继道路的平行车道只留一个几何延续；已锁定的横向
                 # 收敛负责换道，不能在参考选择中再叠加一次横移。
                 remaining={candidate.id for candidate in options}
@@ -455,9 +465,13 @@ class Predictor:
                         group.update(found);pending.extend(found)
                     remaining-=group
                     representatives.append(min((lanes[identity] for identity in group),key=geometry_cost))
-                # 仅第一层真实分叉使用当前运动证据；远端不能重复使用原
-                # 时刻的短前缀，也不能让合法出口间隙绝对压倒驶出证据。
-                lane=min(representatives,key=motion_cost)
+                # 短时前缀真正覆盖的分叉才用运动证据；远端只记几何假设。
+                near = _curve(line).arc[-1]-s <= distance[prefix]
+                selected=min(representatives,key=motion_cost if near and len(representatives)>1 else geometry_cost)
+                if len(representatives)>1:
+                    forks.append(dict(lane=lane.id, alternatives=sorted(x.id for x in representatives),
+                                      selected=selected.id, motion_evidence=bool(near)))
+                lane=selected
             else:
                 lane=min(options,key=geometry_cost)
             visited.add(lane.id)
@@ -467,6 +481,9 @@ class Predictor:
         # 后继拼接会影响接缝附近的样条导数，初态须按最终同一参考重新投影。
         reference=_curve(line)
         s,d,heading=_projection(actor.position,reference)
+        residual=actor.position-_at(reference,s)[0]
+        if abs(residual @ [math.cos(heading),math.sin(heading)])>1.e-3:
+            return free, {'map_applied':False,'valid':False,'reason':'车道端点不能重建观测位置'}
         vd = float(np.dot(actor.velocity, [-np.sin(heading), np.cos(heading)]))
         _,_,curvature,metric=_curve_state(reference,s)
         curvature,metric=float(curvature),float(metric)
@@ -475,6 +492,8 @@ class Predictor:
             return free, {'map_applied':False,'valid':False,'reason':'Frenet 投影奇异'}
         tangential_speed=float(np.dot(actor.velocity,[np.cos(heading),np.sin(heading)]))
         sd=tangential_speed/(q*metric)
+        if sd <= 0:
+            return free, {'map_applied':False,'valid':False,'reason':'拼接后切向速度与车道方向不符'}
         # d 的二阶导数由同一连续曲线得到；不可将向心加速度当作横向换道加速度。
         ad = float(np.dot(actor.acceleration, [-np.sin(heading), np.cos(heading)]))-curvature*tangential_speed**2/q
         target_id = track.get('target_lane')
@@ -484,18 +503,21 @@ class Predictor:
             if abs(offset) < self.cfg.get('lane_change_finish_offset_m',.35) and abs(vd) < self.cfg.get('lane_change_finish_lateral_speed_mps',.2):
                 track['settled'] = track.get('settled', 0.) + elapsed
                 if track['settled'] >= self.cfg.get('lane_change_finish_hold_s',.5):
-                    track['target_lane'] = None
+                    track.update(target_lane=None,source_lane=None,lateral_duration=0.,settled=0.)
+                    target_id=None
             else:
                 track['settled'] = 0.
         elif abs(vd) >= self.cfg.get('lane_change_min_lateral_speed_mps',.3):
-            track['lateral_duration'] = track.get('lateral_duration', 0.)+elapsed
             candidate = lane.left if vd > 0 else lane.right
+            same_direction = track.get('lateral_candidate') == candidate
+            track['lateral_duration'] = track.get('lateral_duration', 0.)+elapsed if same_direction else 0.
+            track['lateral_candidate'] = candidate
             if track['lateral_duration'] >= self.cfg.get('lane_change_detect_hold_s',.3) and candidate in lanes:
                 track['target_lane'] = candidate
                 track['source_lane'] = lane.id
                 target_id = candidate
         else:
-            track['lateral_duration'] = 0.
+            track.update(lateral_candidate=None,lateral_duration=0.)
         cancelled_target=None
         target_side='left' if target_id==lane.left and target_id else 'right' if target_id==lane.right and target_id else None
         if target_side and target_id in lanes:
@@ -515,37 +537,45 @@ class Predictor:
             target_point = _at(lanes[target_id].center, _projection(actor.position, lanes[target_id].center)[0])[0]
             target_d = _projection(target_point, reference)[1]
         lateral,lateral_diagnostic=lateral_convergence(d,vd,ad,target_d,times,self.cfg)
-        geometry_diagnostic={'reference_curvature_per_m':curvature,'reference_parameter_scale':metric,
+        geometry_diagnostic={'reference_curvature_per_m':curvature,'reference_parameter_scale':metric,'forks':forks,
                              'reference_heading_rad':float(heading),'predecessor':predecessor.id if predecessor else None,
                              'successors':successors,'lateral':lateral_diagnostic,
                              'cancelled_target_lane':cancelled_target}
-        if lateral is None:
-            return free, {'map_applied': False, 'valid':False,'reason': '横向收敛无可行参数',**geometry_diagnostic}
-        ds,lateral_speeds,_=lateral
-        stopped=np.flatnonzero(free[:,3]<=1e-8)
-        if len(stopped) and stopped[0]>0:
-            # 预测制动至停车后，横向收敛同样停止，不让矩形原地漂移。
-            stop=int(stopped[0])
-            ds[stop:]=ds[stop]
-            lateral_speeds[stop:]=0.
-        # 对非严格弧长样条参数逐步积分；曲率与参数尺度随位置更新。
         speeds = free[:, 3]
-        if np.any(abs(lateral_speeds)>speeds+1e-6):
-            return free,{'map_applied':False,'valid':False,'reason':'横向恢复速度超过滤波总速度',**geometry_diagnostic}
+        if lateral is None:
+            # 瞬时横向加速度异常时采用临界阻尼恢复，先保留真实车道形状。
+            tau=self.motion['lateral_response_s']
+            offset=d-target_d
+            desired=target_d+(offset+(vd+offset/tau)*times)*np.exp(-times/tau)
+            lateral_diagnostic['fallback']='damped_offset'
+        else:
+            desired=lateral[0]
+        # 横向回正要有纵向行程支持。低速时延续观测横移，随实际行程逐渐回中。
+        coast=d+vd*self.motion['lateral_response_s']*(-np.expm1(-times/self.motion['lateral_response_s']))
+        progress=np.minimum(1.,distance/max(actor.length,lane.width))
+        blend=progress**2*(3.-2.*progress)
+        desired=coast+blend*(desired-coast)
+        # 用衰减模型的解析行程积分，限制横移占比，停车后车体不再漂移。
+        steps=np.diff(distance)
+        side_limit=max(abs(vd)/speeds[0],min(self.cfg.get('lateral_speed_limit_mps',3.)/speeds[0],
+                                           math.sin(math.atan2(lane.width,actor.length))))
+        lateral_steps=np.clip(np.diff(desired),-side_limit*steps,side_limit*steps)
+        ds=np.r_[d,d+np.cumsum(lateral_steps)]
+        forward_steps=np.sqrt(np.maximum(0.,steps**2-lateral_steps**2))
         longitudinal=np.empty(len(times));longitudinal[0]=s
         def parameter_rate(position,index):
             kap,g=reference.metric(position)
             denominator=(1-kap*ds[index])*g
             if denominator<.1:return None
-            return float(np.sqrt(max(0.,speeds[index]**2-lateral_speeds[index]**2))/denominator)
-        for index,dt in enumerate(np.diff(times)):
-            first=max(0.,sd) if index==0 else parameter_rate(longitudinal[index],index)
+            return 1./denominator
+        for index,travel in enumerate(forward_steps):
+            first=parameter_rate(longitudinal[index],index)
             if first is None:
                 return free,{'map_applied':False,'valid':False,'reason':'预测路径进入 Frenet 奇异区域',**geometry_diagnostic}
-            last=parameter_rate(longitudinal[index]+dt*first,index+1)
+            last=parameter_rate(longitudinal[index]+travel*first,index+1)
             if last is None:
                 return free,{'map_applied':False,'valid':False,'reason':'预测路径进入 Frenet 奇异区域',**geometry_diagnostic}
-            longitudinal[index+1]=longitudinal[index]+dt*(first+last)/2
+            longitudinal[index+1]=longitudinal[index]+travel*(first+last)/2
         length = reference.arc[-1]
         if longitudinal[-1] > length+.1:
             terminal=lanes[successors[-1]] if successors else lane
@@ -556,13 +586,17 @@ class Predictor:
                           'required_reference_parameter_m':float(longitudinal[-1]-s),**geometry_diagnostic}
         xy, tangents = _at(reference, longitudinal)
         xy = xy+np.stack([-np.sin(tangents),np.cos(tangents)],axis=1)*ds[:,None]
-        direction = np.gradient(xy, times, axis=0)
-        chi = np.arctan2(direction[:,1],direction[:,0])
-        body_offset = wrap(actor.heading-track['z'][4])
-        headings=wrap(chi+body_offset)
-        for i in range(len(headings)):
-            if np.linalg.norm(direction[i])<self.cfg.get('low_speed_mps',.3):
-                headings[i]=actor.heading if i==0 else headings[i-1]
+        # 车身方向从实测值连续过渡到行车方向，低速时不从微小位移估角。
+        rel=wrap(actor.heading-heading)
+        slip=wrap(rel-math.atan2(vd,tangential_speed))
+        headings=np.empty_like(times)
+        headings[0]=actor.heading
+        for i in range(1,len(times)):
+            if speeds[i]<self.cfg.get('low_speed_mps',.3):
+                headings[i]=headings[i-1]
+            else:
+                lateral_angle=math.atan2(lateral_steps[i-1],forward_steps[i-1])
+                headings[i]=wrap(tangents[i]+lateral_angle+slip*math.exp(-times[i]/self.motion['turn_decay_s']))
         result = np.column_stack([xy, headings, speeds])
         result[0] = [*actor.position,actor.heading,np.linalg.norm(actor.velocity)]
         allowed_ids=visited|{identity for identity in (track.get('source_lane'),track.get('target_lane')) if identity in lanes}
@@ -576,44 +610,142 @@ class Predictor:
         if not np.all(legal):
             return free,{'map_applied':False,'valid':False,'reason':'连续地图预测越出所选公开车道区域',
                          'first_outside_time_s':float(times[np.flatnonzero(~legal)[0]]),**geometry_diagnostic}
-        return result, {'map_applied': True, 'valid':True,'target_lane': track.get('target_lane'),**geometry_diagnostic}
+        return result, {'map_applied': True, 'valid':True,'target_lane': track.get('target_lane'),
+                        '_projection':(reference,longitudinal,ds,tangents,allowed_ids),**geometry_diagnostic}
 
-    def predict(self, scene: SceneSnapshot, horizon=None, step=None):
+    def _corridors(self, scene, participants, paths, projections, diagnostics):
+        """投影到跟驰车的同一有向车道链；车道编号不能代替实际车体重叠。"""
+        lanes={lane.id:lane for lane in scene.lanes}
+        corridors={}
+        for key,(reference,s,d,tangent,chain) in projections.items():
+            follower=participants[key]
+            own=Occupancy.projected(follower,paths[key],s,d,tangent)
+            adjacent={k for lane_id in chain for k in (lanes[lane_id].left,lanes[lane_id].right) if k}
+            candidates=[]
+            for other,actor in participants.items():
+                if other==key or actor.kind=='pedestrian':
+                    continue
+                if actor.kind!='static_obstacle':
+                    other_chain=diagnostics.get(other,{}).get('successors',())
+                    if actor.lane_id not in chain and actor.lane_id not in adjacent and chain.isdisjoint(other_chain):
+                        continue
+                    if np.dot(actor.velocity,[math.cos(actor.heading),math.sin(actor.heading)])<0:
+                        continue
+                candidates.append(other)
+            if not candidates:
+                continue
+            # 仅有向链内、实际在前、车体横向相交才会触发IDM。横穿车仍独立参与碰撞检查。
+            neighbors={}
+            for other in candidates:
+                actor=participants[other]
+                trajectory=paths[other]
+                ls,ld,lh=_projections(trajectory[:,:2],reference)
+                # 折线端点的正交投影会截断。保留真实纵向残差，避免虚假近距离前车。
+                end=(ls<1e-8)|(ls>=reference.arc[-1]-1e-8)
+                if np.any(end):
+                    feet,_=_at(reference,ls[end])
+                    ls[end]+=np.sum((trajectory[end,:2]-feet)*np.column_stack(
+                        (np.cos(lh[end]),np.sin(lh[end]))),axis=1)
+                occ=Occupancy.projected(actor,trajectory,ls,ld,lh)
+                if actor.kind=='static_obstacle':
+                    occ.alignment.fill(1.)
+                if (np.max(ls)>s[0] and np.max(occ.alignment)>=math.cos(self.motion['same_direction_rad'])
+                        and np.min(ld-occ.width)<np.max(d+own.width)
+                        and np.max(ld+occ.width)>np.min(d-own.width)):
+                    neighbors[other]=occ
+            if neighbors:
+                limit=lanes[follower.lane_id].speed_limit
+                desired=max(float(limit or 0.),float(paths[key][0,3]))
+                corridors[key]=(own,neighbors,desired)
+                diagnostics[key]['idm']['desired_speed_mps']=desired
+        return corridors
+
+    def predict(self, scene: SceneSnapshot, horizon=None, step=None, *, frozen_paths=None,
+                frozen_diagnostics=None):
         preparation_before=_CTRA_PREPARATION_SECONDS
         horizon=self.cfg.get('diagnostic_horizon_s',3.9) if horizon is None else horizon
         step=self.cfg.get('step_s',.1) if step is None else step
-        times = np.arange(round(horizon/step)+1)*step
-        trajectories, actors, diag = {}, {}, {}
-        for actor in scene.actors:
-            if not actor.visible:
+        if step<=0 or horizon<step:
+            raise ValueError('预测时域应至少包含一个正采样间隔')
+        times = np.arange(round(horizon/step)+1,dtype=float)*step
+        trajectories, diag, projections, distances = {}, {}, {}, {}
+        observed_tracks = {}
+        low_speed = self.cfg.get('low_speed_mps',.3)
+        actors={actor.id:actor for actor in scene.actors if actor.visible}
+        participants=dict(actors)
+        if scene.ego.id in actors:
+            raise ValueError('自车ID不能与周车相同')
+        # 自车只以当前公开状态作为潜在前车。禁止读候选控制、规划结果或未来状态。
+        if actors:
+            participants[scene.ego.id]=scene.ego
+        for actor in participants.values():
+            if frozen_paths is not None and actor.id in frozen_paths and actor is not scene.ego:
+                # 补算原帧时只读复用已验过的周车，不能日后重算前车影响后车。
+                path=np.asarray(frozen_paths[actor.id],float)
+                if path.shape!=(len(times),4) or not np.isfinite(path).all() or np.any(path[:,3]<0):
+                    raise ValueError('冻结前车预测无效或时间轴不一致')
+                trajectories[actor.id]=path.copy()
+                if frozen_diagnostics and actor.id in frozen_diagnostics:
+                    diag[actor.id]=dict(frozen_diagnostics[actor.id])
                 continue
-            actors[actor.id] = actor
             if actor.kind == 'static_obstacle':
                 trajectories[actor.id] = np.tile([*actor.position,actor.heading,0.],(len(times),1))
                 continue
-            track = self._observe(actor,scene.time)
-            z, p = track['z'].copy(), track['p'].copy()
-            output = [[*actor.position,actor.heading,float(np.linalg.norm(actor.velocity))]]
+            if actor is scene.ego:
+                # 不给自车创建周车滤波轨迹或利用预设的导航分支。
+                track={'z':motion_measurement(actor,self.cfg)[0],'observation_dt':0.}
+            else:
+                track = self._observe(actor,scene.time)
             if actor.kind == 'pedestrian':
+                z, p = track['z'].copy(), track['p'].copy()
+                output = [[*actor.position,actor.heading,float(np.linalg.norm(actor.velocity))]]
                 f,q = singer_matrices(step,self.cfg.get('singer_tau_s',1.),self.cfg.get('singer_accel_std_mps2',1.5))
                 ff=np.kron(np.eye(2),f);qq=np.kron(np.eye(2),q)
                 for _ in times[1:]:
                     z,p=ff@z,ff@p@ff.T+qq
                     output.append([z[0],z[3],np.arctan2(z[4],z[1]),np.hypot(z[1],z[4])])
+                output=np.asarray(output)
+                info={'map_applied':False,'valid':True,'trajectory_source':'singer'}
             else:
-                sequence=_ctra_sequence(z,p,step,len(times)-1,self.cfg.get('ctra_jerk_psd',1.),
-                                        self.cfg.get('ctra_yaw_accel_psd',.04),self.cfg.get('integration_step_s',.02))
-                headings=wrap(sequence[:,4]+wrap(actor.heading-track['z'][4]))
-                output.extend(np.column_stack([sequence[:,:2],headings,sequence[:,2]]))
-            output,info=self._mapped(actor,scene,track,np.array(output),times)
+                free,distance,motion=free_motion(actor,track,times,low_speed,self.motion)
+                observed_tracks[actor.id]=dict(track)
+                output,info=self._mapped(actor,scene,track,free,times,distance)
+                projection=info.pop('_projection',None)
+                if projection is not None and actor is not scene.ego:
+                    projections[actor.id]=projection
+                distances[actor.id]=distance
+                info['motion']=motion
+                info['idm']={'leaders':[],'limited_steps':0}
+                info['trajectory_source']='frenet_decay_idm' if info['map_applied'] else 'decay_free'
             # 地图先验失败不等于基础物理预测不存在；保留对象和失败原因，明确实际来源。
             info['map_valid']=bool(info.get('map_applied') and info.get('valid'))
-            info['trajectory_source']='map_conditioned_ekf' if info['map_valid'] else ('singer' if actor.kind=='pedestrian' else 'ctra_ekf')
+            trajectories[actor.id],diag[actor.id]=output,info
+        corridors=self._corridors(scene,participants,trajectories,projections,diag)
+        # 先冻结起步证据，再同步扩展可走行程。重算沿用映射前的状态，不累计两次变道时间。
+        releases=list(queue_releases(trajectories,corridors,diag,times,self.motion))
+        for key,leader,ceiling in releases:
+            actor,track=participants[key],observed_tracks[key]
+            free,distance,motion=free_motion(actor,track,times,low_speed,self.motion,release_ceiling=ceiling)
+            output,info=self._mapped(actor,scene,track,free,times,distance)
+            projection=info.pop('_projection',None)
+            if projection is None:
+                continue
+            motion['release_leader_id']=leader
+            info.update(motion=motion,idm={'leaders':[],'limited_steps':0},
+                        trajectory_source='frenet_decay_idm',map_valid=True)
+            trajectories[key],distances[key],projections[key],diag[key]=output,distance,projection,info
+            self.tracks[key]=track
+        if releases:
+            corridors=self._corridors(scene,participants,trajectories,projections,diag)
+        interact(trajectories,distances,corridors,diag,times,self.motion)
+        trajectories.pop(scene.ego.id,None)
+        diag.pop(scene.ego.id,None)
+        for key,info in diag.items():
+            output=trajectories[key]
             info['kinematic_valid']=bool(np.isfinite(output).all() and np.all(output[:,3]>=-1e-8))
             if not info['kinematic_valid']:
-                raise ValueError(f'对象 {actor.id} 的物理预测包含非法数值')
-            trajectories[actor.id],diag[actor.id]=output,info
+                raise ValueError(f'对象 {key} 的物理预测包含非法数值')
         # 留历史只用于再次观测滤波；从不为被遮挡对象输出当前预测。
-        self.tracks={k:v for k,v in self.tracks.items() if scene.time-v['time'] <= 3.}
+        self.tracks={k:v for k,v in self.tracks.items() if 0<=scene.time-v['time']<=self.cfg.get('horizon_s',3.)}
         self.preparation_seconds=_CTRA_PREPARATION_SECONDS-preparation_before
         return PredictionBundle(scene.frame_id,scene.time,times,trajectories,actors,diag)

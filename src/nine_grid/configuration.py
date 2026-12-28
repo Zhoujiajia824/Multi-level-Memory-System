@@ -335,7 +335,11 @@ def validate_config(config):
     # 重规划可以低于优化采样频率；执行器必须消费整数个已优化控制段。
     from .control_clock import execution_prefix_count
     execution_prefix_count(result)
-    prediction=result.get('prediction',{})
+    prediction=result.setdefault('prediction',{})
+    if not isinstance(prediction,dict):
+        raise ValueError('prediction必须为对象')
+    from .vehicle_motion import motion_parameters
+    prediction['vehicle_motion'] = motion_parameters(prediction)
     if not math.isclose(prediction.get('step_s',dt),dt,abs_tol=1e-8):raise ValueError('预测采样间隔必须与 MPC 步长一致')
     if not math.isclose(prediction.get('horizon_s',n*dt),n*dt,abs_tol=1e-8):
         raise ValueError('基础预测时域必须等于 MPC 时域；TTC 扩展由诊断时域单独定义')
