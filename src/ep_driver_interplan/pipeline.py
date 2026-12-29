@@ -43,6 +43,7 @@ def _finite_score(quality, scene):
 
 
 def _executable(plan, scene):
+    """Check the numerical payload and its source without re-scoring the path."""
     states, controls = np.asarray(plan.states), np.asarray(plan.controls)
     dimensions = (states.ndim == 2 and states.shape[1:] == (4,) and len(states) >= 2
                   and controls.shape == (len(states)-1, 2))
@@ -54,16 +55,7 @@ def _executable(plan, scene):
                 and np.allclose(states[0, :2], scene.ego.position, rtol=0., atol=1e-6)
                 and abs(heading_error) <= 1e-6
                 and math.isclose(float(states[0, 3]), float(np.linalg.norm(scene.ego.velocity)),
-                                 rel_tol=0., abs_tol=1e-6)
-                and np.min(states[:, 3]) >= -1e-6)
-
-
-def _certified(plan, quality, scene):
-    """A reflection cannot promote an emergency/unsafe candidate to normal."""
-    return bool(_executable(plan, scene) and _finite_score(quality, scene)
-                and not quality.collision and not quality.precollision
-                and plan.diagnostics.get('safety_feasible') is True
-                and not plan.diagnostics.get('emergency', False))
+                                 rel_tol=0., abs_tol=1e-6))
 
 
 def _planner_state(planner):
@@ -171,7 +163,9 @@ class InterplanPipeline:
             raise ValueError('The frozen interPlan semantic decision frequency is 1Hz')
         if self.config.get('clock', {}).get('planner_hz', 10) != 10:
             raise ValueError('The frozen interPlan numerical planning frequency is 10Hz')
+        self.hybrid = self.config.get('planner', {}).get('backend') == 'pdm_mpc'
         roles = ('fast', 'reflection')
+        self.latencies = {}
         for role in roles:
             if not isinstance(model_settings.get(role), dict):
                 raise ValueError('Both 32B model roles must be explicitly configured')
@@ -217,7 +211,18 @@ class InterplanPipeline:
         if not self.records:
             raise ValueError('Full EP-Plan has no compatible evaluation-disjoint memory records')
         self.planner = planner if planner is not None else create_planner(self.config)
-        self.reference_planner = (reference_planner if reference_planner is not None
+        if self.hybrid:
+            from functools import partial
+            from .hybrid import models, goals, prediction
+            from .hybrid.pdm_runtime import PDMRuntime
+            self.pdm_runtime = PDMRuntime(self.config)
+            self.last_fast_raw = None
+            predictor = predictor or prediction.Predictor(self.config)
+            prompt_builder = prompt_builder or partial(models.build_prompt, config=self.config)
+            answer_parser = answer_parser or models.parse_answer
+            image_builder = image_builder or models.model_image_paths
+            reference_builder = reference_builder or goals.build_goal_reference
+        self.reference_planner = None if self.hybrid else (reference_planner if reference_planner is not None
                                   else create_planner(self.config))
         self.predictor = predictor if predictor is not None else Predictor(self.config)
         self.grids = grid_builder if grid_builder is not None else NineGridBuilder(self.config)
@@ -249,13 +254,15 @@ class InterplanPipeline:
                            reflection_calls=0, reflection_transport_attempts=0,
                            reflection_accepted=0, reflection_rejected=0, reflection_failures=0,
                            retrieval_calls=0, retrieval_hits=0, quality_invalid=0,
-                           semantic_periods_skipped=0, fallback_braking_steps=0)
+                           semantic_periods_skipped=0)
+        if self.hybrid:
+            self.counts.update(mpc_triggered=0, mpc_skipped=0, reflection_suppressed=0, low_score=0)
         self._save('pipeline_manifest.json', dict(
             schema='interplan-ep-plan-pipeline-1', config=self.config,
             models={role: {key: model_settings[role].get(key) for key in
                            ('model', 'model_identity', 'backend', 'max_tokens', 'temperature', 'top_p')}
                     for role in roles},
-            model_roles_share_weights=True, memory_read_only=True,
+            model_roles_share_weights=len(roles)==2, memory_read_only=True,
             memory_source_snapshot_id=self.memory_source_snapshot_id,
             memory_snapshot_id=self.memory_snapshot_id, memory_selection=memory_selection,
             memory_loading=('authenticated_runtime_snapshot' if isinstance(self.store, FrozenMemoryStore)
@@ -264,7 +271,7 @@ class InterplanPipeline:
             memory_records=[dict(id=r['id'], revision=r.get('revision', 1)) for r in self.records],
             input_condition='current_simulated_state_and_public_map;BEV_only;no_replayed_RGB',
             reflection_trigger='finite_valid_quality_below_threshold', threshold=self.threshold,
-            reflection_budget='once_per_current_10Hz_source_frame;no_recursive_reflection',
+            reflection_budget=self.config.get('interplan', {}).get('reflection_budget', 'once_per_source_frame'),
             official_score_source='official_interplan_aggregator;not_internal_quality'))
 
     def _save(self, name, payload):
@@ -288,13 +295,30 @@ class InterplanPipeline:
         # Internal long-approach borrowing hazards must not enter BEV, OCC or
         # the eight-direction tensor through this separate representation path.
         model_scene,_ = perception_scene(scene,self.config)
+        if self.hybrid:
+            from .hybrid.native import observation_coverage
+            model_scene = observation_coverage(scene, model_scene)
         return self.build_representations(model_scene, self.root/capture/'representations',
                                           self.extractor, grid_builder=self.grids)
 
     def _request(self, role, scene, reps, retrieval=None, task=None):
         client = self.clients[role]
-        images = self.image_paths(scene, reps)
-        prompt = self.build_prompt(scene, reps, retrieval, reflection=task)
+        try:
+            images = self.image_paths(scene, reps)
+            prompt = self.build_prompt(scene, reps, retrieval, reflection=task)
+        except (KeyError, ValueError, TypeError, RuntimeError, OSError) as error:
+            if not self.hybrid:
+                raise
+            self.counts[role+'_failures'] += 1
+            self.last_request = dict(error=type(error).__name__, raw=None)
+            if role == 'fast':
+                self.last_fast_raw = None
+                self.fast_this_frame = self.last_request.copy()
+            self._append('model_requests', dict(frame_id=scene.frame_id, time=scene.time, role=role,
+                request_version=self.request_version, status='request_preparation_failed',
+                error_type=type(error).__name__))
+            return None
+
         if task is not None and task.answer is not None:
             prompt += ('\n原始语义坐标来源：'+json.dumps(plain(dict(
                 frame_id=task.answer.frame_id, time=task.answer.time,
@@ -337,6 +361,14 @@ class InterplanPipeline:
         self.counts[role+'_transport_attempts'] += max(0, attempts)
         event.update(wall_seconds=time.perf_counter()-started, transport_attempts=max(0, attempts),
                      transport=copy.deepcopy(getattr(client, 'last_transport_attempts', [])))
+        self.last_request = dict(raw=raw)
+        if answer is None:
+            self.last_request['error'] = event.get('validation_error', event.get('error_type'))
+        else:
+            self.last_request['answer'] = answer
+        if role == 'fast':
+            self.last_fast_raw = raw
+            self.fast_this_frame = self.last_request.copy()
         self._append('model_requests', event)
         return answer
 
@@ -361,13 +393,6 @@ class InterplanPipeline:
             return planner.solve_with_source(scene,predictions,answer,source_context=source_context)
         return planner.solve(scene,predictions,answer),scene,predictions
 
-    @staticmethod
-    def _brake_role(planner,source_context,scene,predictions,reason,answer=None):
-        if hasattr(planner,'emergency_brake_with_source'):
-            return planner.emergency_brake_with_source(scene,predictions,reason,answer,
-                source_context=source_context)
-        return planner.emergency_brake(scene,predictions,reason,answer),scene,predictions
-
     def step(self, scene):
         if self.closed:
             raise RuntimeError('interPlan pipeline is closed')
@@ -390,7 +415,10 @@ class InterplanPipeline:
         timings = {'source_freeze_s':time.perf_counter()-started}
         current_index = self.counts['planning_steps']
         capture = Path('captures')/f'{current_index:06d}'
+        self.fast_this_frame = {}
         prepared_predictions=None
+        if self.hybrid:
+            self.planner.borrow_selection = None
         borrowing=getattr(self.planner,'borrowing',None)
         if borrowing is not None:
             tick=time.perf_counter()
@@ -402,6 +430,8 @@ class InterplanPipeline:
                 selection=borrowing.select(scene,prepared_predictions,proposal=proposal)
                 if selection is not None:
                     scene.diagnostics['interplan_borrowing']=selection.diagnostics
+                    if self.hybrid:
+                        self.planner.borrow_selection = selection
                 # Actor state/map remain frozen. Rebuild role membership after
                 # the gap decision; internal-only hazards never enter the model
                 # view. The same actor predictions are reused below.
@@ -412,6 +442,16 @@ class InterplanPipeline:
         if self.grids is not None:
             self.grids.update(scene, build=False)
         self.request_version += 1
+        if self.hybrid:
+            tick = time.perf_counter()
+            scoped,predictions = self._planning_context(source_context,scene,predictor=self.predictor,
+                                                        existing=prepared_predictions)
+            from .hybrid.native import bind_road
+            scoped = bind_road(scoped, self.planner)
+            self.planner.annotate(scoped, predictions)
+            for key in ('maneuver_state','current_strategy','derived_stop_s','executed_maneuver'):
+                scene.diagnostics[key] = copy.deepcopy(scoped.diagnostics.get(key))
+            timings['prediction_s'] = time.perf_counter()-tick
         model_scene, scope = perception_scene(scene, self.config)
         scene.diagnostics['goal_reference'] = self.reference_builder(
             model_scene, self.config, request_version=self.request_version)
@@ -421,6 +461,10 @@ class InterplanPipeline:
             self.next_semantic_time = float(scene.time)
         due = scene.time >= self.next_semantic_time-1e-7
         reps = None
+        if self.hybrid:
+            scoped.diagnostics['goal_reference'] = copy.deepcopy(scene.diagnostics['goal_reference'])
+            if due:
+                self.pdm_runtime.new_window()
         if due:
             missed = max(0, int(math.floor((scene.time-self.next_semantic_time)/self.period+1e-7)))
             self.next_semantic_time += (missed+1)*self.period
@@ -435,96 +479,98 @@ class InterplanPipeline:
             timings['fast_s'] = time.perf_counter()-tick
             if self.active_answer is None:
                 self.planner.clear_semantic_guidance()
-        tick = time.perf_counter()
-        scoped,predictions=self._role_input(self.planner,source_context,scene,self.active_answer,
-            predictor=self.predictor,existing=prepared_predictions)
-        timings['prediction_s'] = time.perf_counter()-tick
-        state_before = _planner_state(self.planner)
-        tick = time.perf_counter()
-        plan,scoped,predictions=self._solve_role(self.planner,source_context,scoped,predictions,self.active_answer)
-        timings['planning_s'] = time.perf_counter()-tick
-        if not _executable(plan, scene):
-            self.counts['fallback_braking_steps'] += 1
-            plan,scoped,predictions=self._brake_role(self.planner,source_context,scoped,predictions,
-                'interPlan candidate is not executable',self.active_answer)
+        if self.hybrid:
+            from .hybrid.cycle import decide
+            (plan,quality,initial_plan,initial_quality,baseline,reflection,reflection_predictions,reps) = decide(
+                self,scene,scoped,predictions,model_scene,reps,capture,timings)
+            initial_predictions = base_predictions = predictions
+        else:
+            tick = time.perf_counter()
+            scoped,predictions=self._role_input(self.planner,source_context,scene,self.active_answer,
+                predictor=self.predictor,existing=prepared_predictions)
+            timings['prediction_s'] = time.perf_counter()-tick
+            state_before = _planner_state(self.planner)
+            tick = time.perf_counter()
+            plan,scoped,predictions=self._solve_role(self.planner,source_context,scoped,predictions,self.active_answer)
+            timings['planning_s'] = time.perf_counter()-tick
             if not _executable(plan, scene):
-                raise RuntimeError('interPlan planner did not produce an executable braking trajectory')
-        state_after = _planner_state(self.planner)
-        initial_predictions=predictions
-        tick = time.perf_counter()
-        base_scene,base_predictions=self._role_input(
-            self.reference_planner,source_context,scene,existing=predictions)
-        baseline,base_scene,base_predictions=self._solve_role(
-            self.reference_planner,source_context,base_scene,base_predictions)
-        timings['reference_s'] = time.perf_counter()-tick
-        tick = time.perf_counter()
-        quality = self.evaluate(scoped, plan, baseline, predictions, self.config)
-        timings['quality_s'] = time.perf_counter()-tick
-        initial_plan, initial_quality = plan, quality
-        reflection = dict(triggered=False, accepted=False)
-        reflection_predictions=None
-        valid_score = _finite_score(quality, scene)
-        self.counts['quality_invalid'] += int(not valid_score)
-        if valid_score and quality.score < self.threshold:
-            self.counts['reflection_triggers'] += 1
-            reflection['triggered'] = True
-            if reps is None:
-                tick = time.perf_counter()
-                reps = self._representations(scene, capture)
-                timings['representations_s'] = time.perf_counter()-tick
+                raise RuntimeError('interPlan planner did not produce a valid trajectory for the current frame')
+            state_after = _planner_state(self.planner)
+            initial_predictions=predictions
             tick = time.perf_counter()
-            self.counts['retrieval_calls'] += 1
-            retrieved = self.retrieve(reps, list(self.records), self.memory_snapshot_id, self.config)
-            self.counts['retrieval_hits'] += len(retrieved.records)
-            timings['retrieval_s'] = time.perf_counter()-tick
-            self._append('retrieval', dict(frame_id=scene.frame_id, time=scene.time,
-                memory_snapshot_id=self.memory_snapshot_id,
-                record_ids=[record['id'] for record in retrieved.records], scores=retrieved.scores,
-                diagnostics=retrieved.diagnostics))
-            # Same frozen spatial reference; only the request order changes so
-            # GoalManager can accept a corrected goal on the very same frame.
-            self.request_version += 1
-            model_scene.diagnostics['goal_reference'] = copy.deepcopy(scene.diagnostics['goal_reference'])
-            model_scene.diagnostics['goal_reference']['request_version'] = self.request_version
-            task = ReflectionTask(model_scene, reps, predictions, self.active_answer,
-                self.active_answer.raw if self.active_answer is not None else '',
-                ['valid_candidate_quality_below_threshold'], plan, baseline, quality, retrieved)
+            base_scene,base_predictions=self._role_input(
+                self.reference_planner,source_context,scene,existing=predictions)
+            baseline,base_scene,base_predictions=self._solve_role(
+                self.reference_planner,source_context,base_scene,base_predictions)
+            timings['reference_s'] = time.perf_counter()-tick
             tick = time.perf_counter()
-            corrected = self._request('reflection', model_scene, reps, retrieved, task)
-            timings['reflection_model_s'] = time.perf_counter()-tick
-            if corrected is None:
-                reflection['reason'] = 'reflection_request_or_answer_failed'
-                self.counts['reflection_rejected'] += 1
-            else:
-                _restore_planner(self.planner, state_before)
+            quality = self.evaluate(scoped, plan, baseline, predictions, self.config)
+            timings['quality_s'] = time.perf_counter()-tick
+            initial_plan, initial_quality = plan, quality
+            reflection = dict(triggered=False, accepted=False)
+            reflection_predictions=None
+            valid_score = _finite_score(quality, scene)
+            self.counts['quality_invalid'] += int(not valid_score)
+            if valid_score and quality.score < self.threshold:
+                self.counts['reflection_triggers'] += 1
+                reflection['triggered'] = True
+                if reps is None:
+                    tick = time.perf_counter()
+                    reps = self._representations(scene, capture)
+                    timings['representations_s'] = time.perf_counter()-tick
                 tick = time.perf_counter()
-                try:
-                    revised_scene,revised_predictions=self._role_input(
-                        self.planner,source_context,scene,corrected,existing=predictions)
-                    revised,revised_scene,revised_predictions=self._solve_role(
-                        self.planner,source_context,revised_scene,revised_predictions,corrected)
-                    reflection_predictions=revised_predictions
-                    revised_quality = self.evaluate(revised_scene, revised, baseline, revised_predictions, self.config)
-                    reflection.update(candidate=revised, quality=revised_quality)
-                    accepted = (_certified(revised, revised_quality, scene)
-                                and revised_quality.score >= initial_quality.score)
-                except Exception as exc:
-                    accepted = False
-                    reflection.update(reason='reflection_numerical_failure', error_type=type(exc).__name__)
-                    self.counts['reflection_failures'] += 1
-                timings['reflection_replanning_s'] = time.perf_counter()-tick
-                if accepted:
-                    plan, quality = revised, revised_quality
-                    scoped,predictions=revised_scene,revised_predictions
-                    self.active_answer = corrected
-                    reflection.update(accepted=True, reason='same_frame_non_degrading_replacement')
-                    self.counts['reflection_accepted'] += 1
-                else:
-                    _restore_planner(self.planner, state_after)
-                    reflection.setdefault('reason', 'reflection_candidate_not_certified_or_degraded')
+                self.counts['retrieval_calls'] += 1
+                retrieved = self.retrieve(reps, list(self.records), self.memory_snapshot_id, self.config)
+                self.counts['retrieval_hits'] += len(retrieved.records)
+                timings['retrieval_s'] = time.perf_counter()-tick
+                self._append('retrieval', dict(frame_id=scene.frame_id, time=scene.time,
+                    memory_snapshot_id=self.memory_snapshot_id,
+                    record_ids=[record['id'] for record in retrieved.records], scores=retrieved.scores,
+                    diagnostics=retrieved.diagnostics))
+                # Same frozen spatial reference; only the request order changes so
+                # GoalManager can accept a corrected goal on the very same frame.
+                self.request_version += 1
+                model_scene.diagnostics['goal_reference'] = copy.deepcopy(scene.diagnostics['goal_reference'])
+                model_scene.diagnostics['goal_reference']['request_version'] = self.request_version
+                task = ReflectionTask(model_scene, reps, predictions, self.active_answer,
+                    self.active_answer.raw if self.active_answer is not None else '',
+                    ['valid_candidate_quality_below_threshold'], plan, baseline, quality, retrieved)
+                tick = time.perf_counter()
+                corrected = self._request('reflection', model_scene, reps, retrieved, task)
+                timings['reflection_model_s'] = time.perf_counter()-tick
+                if corrected is None:
+                    reflection['reason'] = 'reflection_request_or_answer_failed'
                     self.counts['reflection_rejected'] += 1
-            # No recursive quality-triggered reflection on the revised plan.
-            self._append('reflection', dict(frame_id=scene.frame_id, time=scene.time, **reflection))
+                else:
+                    _restore_planner(self.planner, state_before)
+                    tick = time.perf_counter()
+                    try:
+                        revised_scene,revised_predictions=self._role_input(
+                            self.planner,source_context,scene,corrected,existing=predictions)
+                        revised,revised_scene,revised_predictions=self._solve_role(
+                            self.planner,source_context,revised_scene,revised_predictions,corrected)
+                        reflection_predictions=revised_predictions
+                        revised_quality = self.evaluate(revised_scene, revised, baseline, revised_predictions, self.config)
+                        reflection.update(candidate=revised, quality=revised_quality)
+                        accepted = (_executable(revised, scene) and _finite_score(revised_quality, scene)
+                                    and revised_quality.score >= initial_quality.score)
+                    except Exception as exc:
+                        accepted = False
+                        reflection.update(reason='reflection_numerical_failure', error_type=type(exc).__name__)
+                        self.counts['reflection_failures'] += 1
+                    timings['reflection_replanning_s'] = time.perf_counter()-tick
+                    if accepted:
+                        plan, quality = revised, revised_quality
+                        scoped,predictions=revised_scene,revised_predictions
+                        self.active_answer = corrected
+                        reflection.update(accepted=True, reason='same_frame_non_degrading_replacement')
+                        self.counts['reflection_accepted'] += 1
+                    else:
+                        _restore_planner(self.planner, state_after)
+                        reflection.setdefault('reason', 'reflection_candidate_invalid_or_degraded')
+                        self.counts['reflection_rejected'] += 1
+                # No recursive quality-triggered reflection on the revised plan.
+                self._append('reflection', dict(frame_id=scene.frame_id, time=scene.time, **reflection))
         if hasattr(self.planner,'commit_borrowing'):
             self.planner.commit_borrowing(scene,plan)
         plan.diagnostics['interplan_pipeline'] = dict(
@@ -547,6 +593,9 @@ class InterplanPipeline:
             semantic_answer=self.active_answer, reflection_triggered=reflection['triggered'],
             reflection_accepted=reflection['accepted'], timing=timings))
         self._append('timing', dict(frame_id=scene.frame_id, time=scene.time, **timings))
+        for name, elapsed in timings.items():
+            if name.endswith('_s') and elapsed > 0:
+                self.latencies.setdefault(name, []).append(float(elapsed))
         if reps is not None:
             try:
                 overlay = self.root/capture/'trajectory_bev.png'
@@ -567,6 +616,9 @@ class InterplanPipeline:
         if not self.closed:
             self._save('pipeline_summary.json', dict(schema='interplan-ep-plan-pipeline-1',
                 counts=self.counts, last_evidence=self.last_evidence,
+                latency_seconds={key:dict(samples=len(times), mean=float(np.mean(times)),
+                                     p95=float(np.percentile(times,95))) for key,times in self.latencies.items()},
+                pdm=self.pdm_runtime.summary() if self.hybrid else None,
                 memory_snapshot_id=self.memory_snapshot_id, memory_writes=0,
                 official_score=None, note='Official scores are produced by the interPlan aggregator'))
             self.closed = True

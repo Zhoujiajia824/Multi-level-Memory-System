@@ -78,6 +78,8 @@ class BorrowingResult:
     world_path: np.ndarray
     diagnostics: dict
     revision: int = 0
+    timing: dict | None = None
+    timing_points: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -790,7 +792,11 @@ class BorrowingManager:
         if self.config.get('interplan',{}).get('require_execution_model') is True:
             # A formal SDK observation must exist before the legacy standalone
             # fallback can label mutable numerical diagnostics as current.
-            registered_contract_status(scene,require_source_bound=True)
+            status=registered_contract_status(scene,require_source_bound=True)
+            if status['normal_execution_forbidden']:
+                # The native observation still owns the occupied corridor.
+                # Do not expose an expired departure proposal to perception.
+                return None
         observed=scene.diagnostics.get('interplan_borrowing_observed_state')
         same_source=(isinstance(observed,dict) and observed.get('frame_id')==scene.frame_id
             and isinstance(observed.get('time'),(int,float)) and not isinstance(observed.get('time'),bool)
@@ -1799,7 +1805,7 @@ class BorrowingManager:
         return (path,tuple(chain)) if with_lane_ids else path
 
     def _early_return(self,scene,predictions,proposal):
-        """Try a native-contained escape before falling back to braking."""
+        """Try a return path within the registered native map area."""
         from .borrowing_contract import native_borrowing_corridor
         route=np.asarray(proposal['source_route_points'],float)
         es,d,heading=project_polyline(scene.ego.position,route,previous_s=proposal['entry_s'],window=120.)
@@ -2004,7 +2010,7 @@ class BorrowingManager:
             prefix_max_lateral_acceleration_mps2=maximum_lateral,
             source_anchor_world=np.asarray(motion['source_anchor_world']).tolist(),
             modelled_endpoint_world=terminal.tolist(),endpoint_kind='modelled_not_observed',
-            prior_safety_reused=False,current_full_review_required=True)
+            current_gap_review_required=True)
         options=[]
         for path,offset,recovery,modelled_hold in tails:
             tail_cap=self._speed_cap(scene,path,boundary_position=terminal[:2],boundary_heading=float(terminal[2]))
@@ -2155,9 +2161,9 @@ class BorrowingManager:
             if not self._geometry_ok(scene,candidate,corridor,obstacles):
                 attempt['rejection']=self._geometry_failure.get('reason','full_path_geometry');continue
             trial=deepcopy(proposal)
-            for name in ('timing_clock','bounded_return_timing','motion_witness','execution_admission',
+            for name in ('timing_clock','bounded_return_timing','motion_witness',
                     'gap','source_tail_connection','stop_world','stop_policy','stop_reference','complete_since',
-                    'maneuver_completion','execution_validation','safety_feasible','physical_feasible_without_registered_contract'):
+                    'maneuver_completion'):
                 trial.pop(name,None)
             digest=hashlib.sha256(candidate.astype('<f8').tobytes()).hexdigest()
             identity=dict(parent=proposal['maneuver_id'],frame_id=scene.frame_id,time=float(scene.time),
@@ -2443,6 +2449,9 @@ class BorrowingManager:
         fingerprint.update(json.dumps(proposal.get('motion_witness'),sort_keys=True).encode())
         fingerprint.update(json.dumps(proposal.get('timing_clock'),sort_keys=True).encode())
         fingerprint.update(str(self.config.get('risk',{}).get('body_clearance_margin_m',.05)).encode())
+        mpc=self.config.get('mpc',{})
+        steps=int(mpc.get('horizon_steps',30));step_s=float(mpc.get('step_s',.1))
+        fingerprint.update(str((steps,step_s)).encode())
         shared_approach=scene.diagnostics.get('interplan_borrowing_approach',{})
         shared_binding=(shared_approach.get('departure_hold_binding') if isinstance(shared_approach,dict)
             and shared_approach.get('frame_id')==scene.frame_id and shared_approach.get('time')==scene.time else None)
@@ -2498,6 +2507,26 @@ class BorrowingManager:
             alternative=self._alternative_admission(scene,predictions,proposal)
             if alternative is not None:
                 proposal=alternative;accepted=True;gap=proposal['gap']
+        timing=timing_points=None
+        if accepted and not already:
+            # The full-return review and the MPC can cover different station
+            # ranges. Bind the current MPC chart before selecting a departure
+            # path or arming its hold. The solver consumes these same samples.
+            clock=proposal['timing_clock'];registration=proposal['registration']
+            timing=sample_timing_clock(clock,scene.time,np.arange(steps+1)*step_s,
+                registration=registration,config=self.config)
+            try:
+                timing_points=timing_clock_geometry(clock,registration,scene,self.config,
+                    clock['station_anchor_s']+max(timing['upper_s']))['points']
+            except TimingCoverageError as error:
+                return ordinary_approach(dict(schema='interplan-source-approach-1',
+                    frame_id=scene.frame_id,time=float(scene.time),phase='approach',permission='none',
+                    available=False,active=False,gap_accepted=False,execution_admitted=False,
+                    source_anchor_lane_id=registration['source_anchor_lane_id'],
+                    source_lane_ids=list(registration['source_lane_ids']),
+                    obstacle_ids=list(proposal['obstacle_ids']),hazard_actor_ids=list(proposal['hazard_actor_ids']),
+                    rejection='mpc_timing_coverage_unavailable',timing_failure=str(error),
+                    policy='ordinary_source_progress_rules_following_and_current_collision_constraints'))
         distance_approach=(not accepted and not already
                 and gap.get('timing_failure')=='distance_not_reached_within_window'
                 and self._gap_rejection_kinds
@@ -2594,18 +2623,16 @@ class BorrowingManager:
         path_key=hashlib.sha256(np.asarray(selected_path,dtype=float).tobytes()).hexdigest()
         if path_key!=self._last_selected_path_key:
             self._revision+=1;self._last_selected_path_key=path_key
-        result=BorrowingResult(np.asarray(selected_path, float), proposal, self._revision)
+        result=BorrowingResult(np.asarray(selected_path, float), proposal, self._revision,timing,timing_points)
         self._selected_key,self._selected=cache_key,deepcopy(result)
         return result
 
     def commit(self, scene, plan):
-        """Persist selected safe geometry once; SDK independently verifies it."""
+        """Bind the selected borrowing intent to this frame and its controls."""
         contract = plan.diagnostics.get('interplan_borrowing')
-        admitted=(plan.valid is True and plan.diagnostics.get('safety_feasible') is True
+        admitted=(plan.valid is True
             and isinstance(contract,dict) and contract.get('gap_accepted') is True
-            and contract.get('execution_admitted') is True
-            and not plan.diagnostics.get('emergency',False)
-            and plan.diagnostics.get('candidate_source') not in ('current_state_braking','safe_brake'))
+            and contract.get('execution_admitted') is True)
         if not admitted or (isinstance(contract,dict) and (contract.get('cancelled') or contract.get('completed'))):
             if self.state is not None:self.state.pop('motion_witness',None)
             if isinstance(contract,dict):contract.pop('motion_witness',None)

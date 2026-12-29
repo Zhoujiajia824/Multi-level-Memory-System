@@ -25,6 +25,8 @@
 !/config/models.interplan.example.yaml
 /config/interplan/*
 !/config/interplan/official.json
+!/config/interplan/hybrid.json
+!/config/interplan/prompts.yaml
 !/config/interplan/example.json
 !/config/interplan/planner/
 /config/interplan/planner/*
@@ -59,6 +61,9 @@
 !/src/ep_driver_interplan/
 /src/ep_driver_interplan/*
 !/src/ep_driver_interplan/*.py
+!/src/ep_driver_interplan/hybrid/
+/src/ep_driver_interplan/hybrid/*
+!/src/ep_driver_interplan/hybrid/*.py
 /src/ep_driver_navsim/*
 !/src/ep_driver_navsim/*.py
 /src/nine_grid/*

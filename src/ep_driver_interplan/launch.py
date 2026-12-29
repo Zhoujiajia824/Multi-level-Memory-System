@@ -20,6 +20,7 @@ import urllib.request
 import yaml
 
 from .configuration import ROOT, load_profile, planning_parameters, read_json, sha256_file, source_fingerprint
+from .configuration import METHOD, HYBRID_PROMPTS
 
 
 PATH_KEYS = ("sdk_python", "numerical_python", "interplan_root", "nuplan_root",
@@ -40,6 +41,9 @@ def load_settings(path):
             raise ValueError("Invalid runtime path: " + key)
         candidate = Path(settings[key]).expanduser()
         settings[key] = str((candidate if candidate.is_absolute() else ROOT / candidate).resolve())
+    # Older generated personal files point to the shared prompt template.
+    if Path(settings["prompts_config"]) == ROOT / "config/prompts.yaml":
+        settings["prompts_config"] = str(HYBRID_PROMPTS)
     speed = settings.get("desired_speed_mps", 12.)
     if type(speed) not in (int, float) or not 0 < speed <= 40:
         raise ValueError("desired_speed_mps must be finite and in (0,40]")
@@ -181,15 +185,19 @@ def preflight(settings, check_imports=True, *, check_memory=True):
             ("sdk_python", "import interplan; from nuplan.planning.script.run_simulation import run_simulation; "
              "from ep_driver_interplan.planner import EPPlanInterplanPlanner; print('SDK imports OK')"),
             ("numerical_python", "import sys; assert sys.version_info >= (3,12); import numpy,shapely,casadi; "
-             "from ep_driver_interplan.configuration import load_model_settings; "
+             "from ep_driver_interplan.configuration import load_model_settings,load_planning_config; "
              "from ep_driver_interplan.pipeline import InterplanPipeline; "
-             "load_model_settings(sys.argv[1],sys.argv[2]); print('Core imports and model roles OK')"))
+             "from nine_grid.planner_factory import create_planner; "
+             "c=load_planning_config(sys.argv[3]); "
+             "create_planner(c); "
+             "load_model_settings(sys.argv[1],sys.argv[2],c); "
+             "print('Core imports and selected planning roles OK')"))
         for key, code in probes:
             if not Path(settings[key]).is_file():
                 continue
             try:
                 result = subprocess.run([settings[key], "-c", code, settings["models_config"],
-                                         settings["prompts_config"]], env=env, cwd=ROOT,
+                                         settings["prompts_config"],settings["parameters"]], env=env, cwd=ROOT,
                                         capture_output=True, text=True, timeout=60)
                 if result.returncode:
                     # Only import/config diagnostics are printed, no API requests are made.
@@ -210,7 +218,7 @@ def preflight(settings, check_imports=True, *, check_memory=True):
                 inventory=inventory, databases=databases,
                 model_service=service, frozen_memory=memory,
                 runtime=settings,
-                model_condition="Qwen3-VL-32B decision + conditional memory reflection",
+                method=METHOD,
                 input_condition="simulated current tracks + map + BEV; no replay RGB",
                 limitations=["temporary borrowing is bounded by native-map geometry, observed traffic and predicted return timing",
                              "offline validation does not certify closed-loop driving"])
@@ -327,7 +335,7 @@ def inspect_model_participation(output_dir):
     keys = ("planning_steps", "fast_calls", "fast_valid_answers", "fast_failures",
             "reflection_triggers", "reflection_calls", "reflection_valid_answers",
             "reflection_failures", "reflection_accepted", "reflection_rejected",
-            "retrieval_calls", "retrieval_hits", "fallback_braking_steps")
+            "retrieval_calls", "retrieval_hits")
     totals = {key: 0 for key in keys}
     archives = sorted((Path(output_dir) / "ep_plan").glob("simulation_*"))
     scenes, degraded = [], []
@@ -487,19 +495,20 @@ def evaluate(settings, audit):
     profile = dict(audit["official_profile"])
     profile["evaluation_base_tokens"] = audit["inventory"]["evaluation_base_tokens"]
     parameters = planning_parameters(read_json(settings["parameters"]), profile,
-                                     settings["dino_model"], settings["dino_device"])
+                                     settings["dino_model"], settings["dino_device"],
+                                     debug_trajectories=settings.get("debug_trajectories", False))
     parameters["environment"] = dict(desired_speed_mps=settings["desired_speed_mps"])
     # Official execution must bind the actual tracker/motion model; never
     # silently fall back to the ideal numerical plant if metadata is lost.
     parameters["interplan"]["require_execution_model"] = True
     parameters["interplan"].update({key: memory[key] for key in
-                                    ("memory_source_snapshot_id", "memory_snapshot_id")})
+                                        ("memory_source_snapshot_id", "memory_snapshot_id")})
     parameter_path = output / "planning_parameters.json"
     parameter_path.write_text(json.dumps(parameters, ensure_ascii=False, indent=2), encoding="utf-8")
-    frozen = dict(settings, parameters=str(parameter_path), source_parameters=settings["parameters"],
+    inputs = ("parameters", "models_config", "prompts_config")
+    frozen = dict(settings, method=METHOD, parameters=str(parameter_path), source_parameters=settings["parameters"],
                   source_sha256=memory["source_sha256"],
-                  config_file_sha256={key: sha256_file(settings[key]) for key in
-                                      ("parameters", "models_config", "prompts_config")})
+                  config_file_sha256={key: sha256_file(settings[key]) for key in inputs})
     frozen["frozen_parameters_sha256"] = sha256_file(parameter_path)
     frozen["frozen_memory_cache"] = memory["cache"]
     frozen["memory_runtime_mode"] = "run_shared"
@@ -509,8 +518,8 @@ def evaluate(settings, audit):
     manifest = dict(audit, command=command, started_wall_time=time.time(), memory=memory,
                     source_sha256=frozen["source_sha256"],
                     official_metrics_modified=False, memory_write_enabled=False,
-                    memory_runtime_policy="authenticate_source_once_load_snapshot_once_per_evaluation",
-                    semantic_hz=1, internal_quality_is_official_score=False)
+                    memory_runtime_policy=frozen["memory_runtime_mode"],
+                    method=METHOD, semantic_hz=1, internal_quality_is_official_score=False)
     (output / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     env = runtime_environment(settings)
     env.update(EP_INTERPLAN_PARAMETERS=str(parameter_path), EP_INTERPLAN_SETTINGS=str(settings_path),
@@ -533,9 +542,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "evaluate"))
     parser.add_argument("--config", required=True, help="Personal runtime JSON; official conditions remain frozen")
+    parser.add_argument("--debug-trajectories", action="store_true", help="Save per-frame PDM/MPC comparison BEV")
     args = parser.parse_args(argv)
     try:
         settings = load_settings(args.config)
+        settings["debug_trajectories"] = args.debug_trajectories
         # evaluate authenticates the source library once and saves its actual
         # runtime content. One run-scoped worker loads the snapshot once;
         # each scenario gets fresh planning state using that resident memory.

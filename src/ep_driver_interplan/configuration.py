@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = ROOT / "config" / "interplan" / "official.json"
+HYBRID = ROOT / "config" / "interplan" / "hybrid.json"
+HYBRID_PROMPTS = HYBRID.with_name("prompts.yaml")
 
 
 def read_json(path):
@@ -35,44 +37,59 @@ def load_profile(path=PROFILE):
     return profile
 
 
-def planning_parameters(parameters, profile=None, dino_model=None, dino_device="cpu"):
+METHOD = "full_ep_plan"
+
+
+def planning_parameters(parameters, profile=None, dino_model=None, dino_device="cpu", *,
+                        debug_trajectories=False):
     """Prepare this planner, without replacing official simulation conditions."""
     profile = load_profile() if profile is None else profile
     config = copy.deepcopy(parameters)
     config.update(platform="interplan", scenario="interplan",
-                  parameter_version="interplan-ep-plan-1.2")
+                  parameter_version="interplan-2.4.0-pdm-mpc")
     config.pop("navsim_execution", None)
     config.pop("navsim_execution_refinement", None)
     config["clock"].update(physics_hz=10, planner_hz=10, fast_hz=1, episode_seconds=30)
-    config["mpc"].update(horizon_steps=30, step_s=0.1)
-    config["mpc"].update(tracking_corridor_policy="soft", tracking_corridor_soft_penalty=0.,
-                         warm_start_initial_recovery=True)
     config["prediction"].update(horizon_s=3.0, step_s=0.1, diagnostic_horizon_s=3.9)
-    config["quality"]["minimum_score"] = 0.7
     config["quality"]["weights"] = dict(progress=5, ttc=5, comfort=2)
     config["perception"]["fully_occluded_in_current_planning"] = True
     config["memory"].update(read_enabled=True, write_enabled=False, mode="formal")
     config["models"].update(fast_backend="server", reflection_backend="server")
-    config["execution"]["reflection_control_effect"] = "same_frame_quality_non_degrading"
+    # Do not inherit execution switches from older shared parameter files.
+    for old in ("no_feasible_plan", "independent_risk_alarm_with_feasible_plan"):
+        config["execution"].pop(old, None)
+    config["execution"].update(control_source="selected_trajectory",
+        invalid_fast_answer="clear_entire_semantics_base_pdm", network_failure_without_answer="base_pdm",
+        reflection_control_effect="same_frame_strict_improvement")
     config["dino"]["model"] = str(Path(dino_model or config["dino"]["model"]).resolve())
     config["dino"].update(device=dino_device, local_files_only=True)
     config["diagnostics"].update(enabled=True, dino=True)
     config["interplan"] = dict(
         protocol=profile["protocol"], seed=0, model_identity="Qwen3-VL-32B",
-        semantic_hz=1, reflection_threshold=0.7,
+        semantic_hz=1, method=METHOD,
         reflection_trigger="valid_finite_candidate_score_below_threshold",
-        reflection_budget="once_per_source_frame", memory_read_only=True,
+        reflection_budget="once_per_event_per_decision_window", memory_read_only=True,
         evaluation_logs=profile["evaluation_logs"],
         evaluation_tokens=profile.get("evaluation_base_tokens", []),
         image_condition="current_simulated_bev_only_no_logged_rgb",
         temporary_oncoming_borrowing=dict(enabled=True, allow_unknown_virtual_divider=True),
         unimplemented_maneuvers=[],
         numerical_integration_substep_s=0.02)
+    # The SDK process freezes the same full method that numerical preflight validates.
+    overlay = read_json(HYBRID)
+    config["prediction"].update(overlay.pop("prediction"))
+    config.update(overlay)
+    config["planner"] = dict(backend="pdm_mpc")
+    config["models"]["output_protocol"] = "driving-decision-4.0"
+    pdm = config["pdm"]
+    pdm["debug_trajectories"] = debug_trajectories
+    config["quality"]["minimum_score"] = pdm["reflection_threshold"]
+    config["interplan"]["reflection_threshold"] = pdm["reflection_threshold"]
     return config
 
 
 def load_planning_config(parameters_path, dino_model=None, dino_device="cpu"):
-    from nine_grid.configuration import validate_config
+    from .hybrid.validation import validate
     source = read_json(parameters_path)
     if source.get("platform") == "interplan":
         config = source
@@ -81,25 +98,20 @@ def load_planning_config(parameters_path, dino_model=None, dino_device="cpu"):
         config["dino"]["device"] = dino_device
     else:
         config = planning_parameters(source, dino_model=dino_model, dino_device=dino_device)
-    config = validate_config(config)
-    check = (config["clock"]["planner_hz"], config["clock"]["fast_hz"],
-             config["mpc"]["horizon_steps"], config["mpc"]["step_s"],
-             config["quality"]["minimum_score"])
-    if check != (10, 1, 30, 0.1, 0.7):
-        raise ValueError("Frozen EP-Plan frequency/horizon/threshold changed")
-    if (config["memory"]["write_enabled"] or not config["memory"]["read_enabled"]
-            or config["execution"]["reflection_control_effect"] != "same_frame_quality_non_degrading"):
-        raise ValueError("The selected full EP-Plan group requires read-only conditional memory reflection")
-    return config
+    return validate(config)
 
 
-def load_model_settings(models_config, prompts_config):
+def load_model_settings(models_config, prompts_config, config=None):
     import yaml
-    from nine_grid.models import load_system_prompts
+    from .hybrid.models import load_system_prompts
     settings = yaml.safe_load(Path(models_config).read_text(encoding="utf-8-sig"))
     if not isinstance(settings, dict) or settings.get("model_identity") != "Qwen3-VL-32B":
         raise ValueError("Declare the actual deployed weights as model_identity: Qwen3-VL-32B")
-    prompts = load_system_prompts(prompts_config)
+    if config is None:
+        config = load_planning_config(ROOT/"config/parameters.json")
+    if Path(prompts_config).resolve() == ROOT/"config/prompts.yaml":
+        prompts_config = HYBRID_PROMPTS
+    prompts = load_system_prompts(prompts_config, config)
     roles = {}
     for role in ("fast", "reflection"):
         row = copy.deepcopy(settings.get(role, {}))
@@ -133,7 +145,8 @@ def source_fingerprint(root=ROOT):
     digest = hashlib.sha256()
     paths = sorted((root / "src").rglob("*.py")) + [
         root / "scripts/run_interplan.py", root / "config/interplan/official.json",
-        root / "config/interplan/planner/ep_plan_interplan.yaml"]
+        root / "config/interplan/planner/ep_plan_interplan.yaml",
+        root / "config/interplan/hybrid.json", root / "config/interplan/prompts.yaml"]
     for path in paths:
         digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
         digest.update(path.read_bytes().replace(b"\r\n", b"\n"))

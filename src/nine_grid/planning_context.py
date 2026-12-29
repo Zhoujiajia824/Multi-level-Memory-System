@@ -78,7 +78,11 @@ def prepare_planning_context(scene, config, answer=None, predictor=None, existin
             extension_ids.update(set(previous_ids) & ids)
         if missing:
             # 兼容缺少候选预测的历史原帧证据；不能读取未来或后台当前世界。
-            extension = Predictor(config).predict(replace(scoped, actors=missing))
+            extension_predictor = Predictor
+            if (config.get('platform') == 'interplan'
+                    and config.get('planner', {}).get('backend') == 'pdm_mpc'):
+                from ep_driver_interplan.hybrid.prediction import Predictor as extension_predictor
+            extension = extension_predictor(config).predict(replace(scoped, actors=missing))
             if not np.allclose(extension.times, existing.times):
                 raise ValueError('原帧补算预测时域与既有证据不一致')
             trajectories.update(extension.trajectories)

@@ -15,7 +15,11 @@ class InterplanVisionClient(BoundedStructuredVisionClient):
         paths = [Path(path) for path in image_paths]
         if len(paths) != 1:
             raise ValueError("interPlan expects exactly the current simulated BEV; logged RGB is forbidden")
-        response = structured_response_format(scene, config)
+        if config.get('planner', {}).get('backend') == 'pdm_mpc':
+            from .hybrid.schema import decision_format
+            response = decision_format(scene, config, self.role)
+        else:
+            response = structured_response_format(scene, config)
         response = copy.deepcopy(response)
         response["json_schema"]["name"] = "interplan_driving_decision"
         content = [dict(type="text", text=prompt)]

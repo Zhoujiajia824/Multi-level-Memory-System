@@ -7,7 +7,7 @@
   "nuplan_maps_root": "/data/zjj/datasets/navsim/dataset/nuplan-maps-v1.0",
   "parameters": "config/parameters.json",
   "models_config": "config/models.interplan.local.yaml",
-  "prompts_config": "config/prompts.yaml",
+  "prompts_config": "config/interplan/prompts.yaml",
   "memory_read_dir": "/data/zjj/code/EP-Driver/driving_experience",
   "dino_model": "/data/zjj/code/EP-Driver/EP-Driver-CARLA/models/dinov2-base",
   "dino_device": "cpu",

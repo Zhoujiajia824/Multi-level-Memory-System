@@ -239,7 +239,7 @@ def _fit_profiles_batch(poses, tracker, cache):
 
 
 def _forecast_batch(current, poses, profile, cache):
-    """Vectorized identical forward equations, used ONLY for numerical Jacobians."""
+    """Shared forward equations for candidate batches and numerical Jacobians."""
     initial, vehicle, initial_omega, _, initial_vy, _ = _current(current, profile)
     tracker, motion = profile['tracker'], profile['motion_model']
     dt, fit_dt = profile['control_step_s'], tracker['discretization_time']
@@ -494,6 +494,44 @@ def _source_binding(scene, bundle, profile, config):
 
 
 @_candidate_numerics
+def forecast_references(scene, references, config, step_s):
+    """Batch the unchanged official tracker equations after binding the actual SDK state."""
+    bundle = scene.diagnostics.get('interplan_execution_model')
+    if scene.scenario != 'interplan' or not isinstance(bundle, dict) or bundle.get('schema') != SCHEMA:
+        raise ExecutionBindingError('Missing interPlan tracker state')
+    profile = validate_execution_profile(bundle.get('profile'))
+    binding = _source_binding(scene, bundle, profile, config)
+    if not math.isclose(step_s, profile['control_step_s'], rel_tol=0., abs_tol=1.e-8):
+        raise ExecutionBindingError('interPlan controller and candidate time grids differ')
+    actual = bundle['current_state']
+    nominal = np.asarray(references, float)
+    if nominal.ndim != 3 or nominal.shape[2] != 4 or nominal.shape[1]<4 or not np.isfinite(nominal).all():
+        raise ExecutionCandidateError('Invalid candidate batch')
+    initial = np.r_[scene.ego.position, scene.ego.heading, np.linalg.norm(scene.ego.velocity)]
+    def aligned(states):
+        error = states[:, 0] - initial
+        error[:, 2] = _wrap(error[:, 2])
+        return np.max(np.abs(error)) <= 1.e-6
+    if not aligned(nominal):
+        raise ExecutionCandidateError('Reference origin differs from actual ego')
+    offset = float(actual['vehicle']['rear_axle_to_center_m'])
+    poses = nominal[:, :, :3].copy()
+    yaw = poses[:, :, 2]
+    poses[:, :, :2] -= offset * np.stack((np.cos(yaw), np.sin(yaw)), axis=-1)
+    centre, rear, stopping, clipping = _forecast_batch(actual, poses, profile, {})
+    if not np.isfinite(centre).all() or not np.isfinite(rear).all():
+        raise ExecutionCandidateError('Non-finite execution forecast')
+    if not aligned(centre):
+        raise ExecutionBindingError('Rear state and centre observation disagree')
+    omega = rear[:, :, 3]*np.tan(rear[:, :, 5])/actual['vehicle']['wheelbase_m']
+    lateral = offset * omega
+    lateral[:, 0] = actual['rear_axle_velocity'][1] + offset * actual['angular_velocity']
+    direction = rear[:, :, 2] + np.arctan2(lateral, rear[:, :, 3])
+    binding.update(source_frame_id=scene.frame_id, source_time=float(scene.time), supported=True,
+                   actual_future_claim=False, controller_modified=False, step_s=step_s)
+    return centre, rear, direction, stopping, clipping, binding
+
+
 def forecast_from_reference(scene, world_nominal_states, config=None, step_s=.1, *,
                             with_jacobian=False, tail_steps=0):
     """Source-bound wrapper for the MPC's unchanged published centre poses."""

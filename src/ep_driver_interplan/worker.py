@@ -46,13 +46,15 @@ def scene_from_packet(value):
 
 
 def _build_pipeline(settings, output_dir, store=None):
-    from .configuration import load_model_settings, load_planning_config, sha256_file, source_fingerprint
+    from .configuration import METHOD, load_model_settings, load_planning_config, sha256_file, source_fingerprint
     from .pipeline import InterplanPipeline
 
     if source_fingerprint() != settings.get("source_sha256"):
         raise ValueError("Source changed after the evaluation was frozen")
     if sha256_file(settings["parameters"]) != settings.get("frozen_parameters_sha256"):
         raise ValueError("Frozen planning parameters changed")
+    if settings.get("method") != METHOD:
+        raise ValueError("Full interPlan runtime settings required")
     paths = dict(parameters=settings["source_parameters"], models_config=settings["models_config"],
                  prompts_config=settings["prompts_config"])
     for key, path in paths.items():
@@ -66,7 +68,7 @@ def _build_pipeline(settings, output_dir, store=None):
     import numpy as np
     random.seed(config["interplan"]["seed"])
     np.random.seed(config["interplan"]["seed"])
-    model_settings = load_model_settings(settings["models_config"], settings["prompts_config"])
+    model_settings = load_model_settings(settings["models_config"], settings["prompts_config"], config)
     if store is not None:
         from .memory_snapshot import FrozenMemoryStore
         if not isinstance(store, FrozenMemoryStore):
@@ -153,63 +155,11 @@ def _write_bound_planning_input(path, line, request, plan, pipeline, settings, *
         stream.write(encoded)
 
 
-def _archive_registered_upper_fallback(line, plan, pipeline, episode_dir, settings):
-    """Best-effort retention of one returned registered-upper fallback input.
-
-    A normal fallback is not an RPC exception.  The original request line is
-    reparsed only for this event because pipeline preparation mutates its scene.
-    Preserve a rejected upper candidate when supplied by the planner, without
-    claiming a complete numerical warm/history replay or changing the plan.
-    """
-    diagnostics = plan.diagnostics
-    initialization = diagnostics.get("registered_borrowing_timing_initialization")
-    if (not isinstance(initialization, dict)
-            or initialization.get("eligible") is not True
-            or initialization.get("evaluated") is not True
-            or initialization.get("registered_source_verified") is not True
-            or initialization.get("current_safety_feasible") is not False
-            or initialization.get("source") != "registered_borrowing_timing_upper_seed"
-            or diagnostics.get("candidate_source") != "current_state_braking"):
-        return
-    try:
-        path = Path(episode_dir) / "registered_upper_fallback_input.json"
-        if path.exists():
-            return
-        request = _original_bound_request(line, plan, episode_dir)
-        frame, time_s = plan.frame_id, plan.time
-        failed = initialization.get("failed_candidate")
-        retained = (isinstance(failed, dict) and failed.get("frame_id") == frame
-            and failed.get("time") == time_s and failed.get("source") == initialization["source"]
-            and isinstance(failed.get("states_world"), list) and len(failed["states_world"]) >= 2
-            and all(isinstance(row, list) and len(row) == 4 for row in failed["states_world"])
-            and isinstance(failed.get("controls"), list)
-            and len(failed["controls"]) == len(failed["states_world"]) - 1
-            and all(isinstance(row, list) and len(row) == 2 for row in failed["controls"]))
-        limitations = ["complete_pre_solve_numeric_warm_and_history_state_not_retained"]
-        if not retained:
-            limitations.insert(0, "rejected_upper_candidate_states_and_controls_not_retained")
-        elif not isinstance(failed.get("controlled_prefix"), dict):
-            limitations.append("rejected_upper_controlled_prefix_unavailable" if isinstance(
-                failed.get("controlled_prefix_unavailable"), dict) else "rejected_upper_controlled_prefix_not_retained")
-        _write_bound_planning_input(path, line, request, plan, pipeline, settings,
-            schema="interplan-registered-upper-fallback-input-1",
-            trigger=dict(registered_upper_initialization=initialization,
-                candidate_source=diagnostics.get("candidate_source"),
-                execution_mode=diagnostics.get("execution_mode")),
-            limitations=limitations)
-    except FileExistsError:
-        pass
-    except Exception:
-        print("Failed to archive the original registered-upper fallback input", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-
-
 def _archive_registered_pose_connection_rejection(line, plan, pipeline, episode_dir, settings):
     """Keep the first numerical pose rejection while SDK registration is active."""
     contract = plan.diagnostics.get("interplan_borrowing")
     if (not isinstance(contract, dict)
-            or contract.get("rejection") != "no_valid_actual_pose_connection_within_frozen_maneuver"
-            or plan.diagnostics.get("candidate_source") != "current_state_braking"):
+            or contract.get("rejection") != "no_valid_actual_pose_connection_within_frozen_maneuver"):
         return
     try:
         path = Path(episode_dir) / "registered_pose_connection_rejection_input.json"
@@ -421,7 +371,6 @@ def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_fac
                     plan = pipeline.step(scene)
                 from .rpc import plan_from_packet
                 plan_from_packet(plain(plan), scene)
-                _archive_registered_upper_fallback(line, plan, pipeline, episode_dir, settings)
                 _archive_registered_pose_connection_rejection(line, plan, pipeline, episode_dir, settings)
                 reply(dict(protocol=PROTOCOL, operation="step_result", request_id=request_id,
                     episode_id=episode_id, frame_id=scene.frame_id, time=float(scene.time),

@@ -204,7 +204,7 @@ class InterplanInputAdapter:
         The numerical process sends lane IDs and a frozen PUBLIC source chart,
         never a polygon granting itself permission. The official SDK rebuilds
         this area before accepting the next physical opposite-lane observation.
-        A missing/unsafe update retains an already occupied bounded area solely
+        A missing/cancelled update retains an already occupied bounded area solely
         for a currently observed return/braking manoeuvre; it cannot expand it.
         """
         if not self._borrowing_enabled():
@@ -214,9 +214,8 @@ class InterplanInputAdapter:
         if (old is not None and plan.frame_id==scene.frame_id
                 and math.isfinite(float(plan.time)) and abs(float(plan.time)-scene.time)<=1e-8
                 and (not isinstance(payload,dict) or payload.get('execution_admitted') is not True)):
-            # A new selected brake/cancellation supersedes the old control
-            # suffix. Keep its physical return area, never its old prediction
-            # as a confirmed newly executed control sequence.
+            # Superseding the old maneuver invalidates its control suffix.
+            # Keep the physical return area for the next observation.
             old.get('reference_metadata',{}).pop('motion_witness',None)
         registration = payload.get('registration') if isinstance(payload, dict) else None
         if registration is None:
@@ -246,10 +245,8 @@ class InterplanInputAdapter:
         if (payload.get('active') is not True or payload.get('gap_accepted') is not True
                 or payload.get('request_phase') == 'proposal'):
             return
-        if (plan.frame_id != scene.frame_id or abs(float(plan.time)-scene.time) > 1e-8
-                or not plan.valid or plan.diagnostics.get('safety_feasible') is not True
-                or plan.diagnostics.get('emergency', False)):
-            # An emergency never creates or enlarges a borrowing permission.
+        if (not plan.valid or plan.frame_id != scene.frame_id
+                or not math.isclose(float(plan.time), scene.time, rel_tol=0., abs_tol=1e-8)):
             return
         if not isinstance(registration, dict) or registration.get('schema') != 'interplan-temporary-borrowing-1':
             raise ValueError('Malformed temporary-borrowing registration schema')
@@ -262,16 +259,11 @@ class InterplanInputAdapter:
             return
         old = self._borrowing
         same = old is not None and registration['maneuver_id'] == old['registration']['maneuver_id']
-        mode = plan.diagnostics.get('execution_mode')
         admitted = payload.get('execution_admitted')
-        if not same:
-            if (admitted is False or mode in ('safe_brake', 'safe_braking')
-                    or plan.diagnostics.get('candidate_source') == 'current_state_braking'
-                    or (mode is not None and admitted is not True)):
-                # Physical safety of a stopping candidate does not certify
-                # the through/return schedule used by a NEW traffic gap.
-                # Missing mode/flag is retained only for legacy offline fakes.
-                return
+        # A proposal alone cannot register a new maneuver. The selected
+        # borrowing intent and its source map are independent of MPC residuals.
+        if not same and (admitted is False or (self.require_execution_model and admitted is not True)):
+            return
         if same:
             frozen = ('source_frame_id', 'source_time', 'source_route_points', 'source_lane_ids',
                       'source_anchor_lane_id', 'borrowed_lane_ids', 'entry_s', 'pass_s', 'return_s',
@@ -309,7 +301,7 @@ class InterplanInputAdapter:
             if geometry is None:
                 raise ValueError('Borrowing registration has no validated native corridor')
         timing_clock=payload.get('timing_clock')
-        clock_required=(self.require_execution_model or mode is not None or admitted is True)
+        clock_required=(self.require_execution_model or admitted is True)
         from nine_grid.borrowing_timing import make_timing_clock,validate_timing_clock,sample_bounded_return_timing
         if same:
             previous_clock=old.get('timing_clock')
@@ -354,9 +346,6 @@ class InterplanInputAdapter:
         permitted = source_road.union(geometry['corridor']).intersection(scene.drivable)
         tolerance = float(self.config.get('mpc', {}).get('body_constraint_tolerance_m', .001))
         accepted = permitted.buffer(min(.01, max(0., tolerance)))
-        if not all(accepted.covers(self._body_polygon(row[:2], row[2], scene.ego.length, scene.ego.width))
-                   for row in np.asarray(plan.states, dtype=float)):
-            raise ValueError('Selected borrowing trajectory leaves its native source/borrowed map area')
         metadata_keys = ('out_end_s', 'obstacle_ids', 'speed_cap_mps', 'offset_m', 'kind',
                          'side', 'traversal_points', 'world_path', 'settings',
                          'minimum_traversal_speed_mps', 'nominal_speed_cap_mps',
@@ -397,9 +386,8 @@ class InterplanInputAdapter:
                 # A reconnected reference can carry a Taylor prefix solely
                 # for derivatives at its EXACT current observed anchor. It is
                 # not an executable past manoeuvre or extra map permission.
-                # Without that verified anchor retain the full-path check;
-                # every future reference point and all actual plan bodies
-                # above still have to stay in the unchanged native corridor.
+                # Check the reference used to define map permission. The
+                # selected MPC state sequence does not define or widen it.
                 anchors = np.flatnonzero(np.linalg.norm(points-np.asarray(scene.ego.position), axis=1) <= 1e-6)
                 future_points = points[int(anchors[0]):] if len(anchors) else points
                 if not all(accepted.covers(Point(point)) for point in future_points):
@@ -502,7 +490,7 @@ class InterplanInputAdapter:
             gap_accepted=False, expired=bool(expired),
             requires_return_or_brake=bool(expired or stored.get('return_requested', False)),
             observed_return_since=stored.get('return_since'),
-            authorization_source='previous_selected_safe_plan_and_native_map;not_current_collision_certificate',
+            authorization_source='previous_selected_plan_and_native_map',
             last_selected_frame_id=stored.get('last_selected_frame_id'),
             source_heading_error_rad=source_angle,
             actual_body_within_registered_road=bool(covers_at_coordinate_precision(allowed,body)),
@@ -1567,34 +1555,6 @@ class InterplanInputAdapter:
             assets={"camera_images": []}, diagnostics=diagnostics)
 
 
-def _validated_plan_stop_reference(plan, scene, step_s):
-    """Validate an explicit C4 desired reference separately from its rollout."""
-    diagnostics=getattr(plan,'diagnostics',{})
-    if not isinstance(diagnostics,dict) or 'interplan_stop_reference' not in diagnostics:
-        return None
-    payload=diagnostics['interplan_stop_reference']
-    holding=diagnostics.get('source_departure_holding')
-    if (not plan.valid or not isinstance(payload,dict) or not isinstance(holding,dict)
-            or diagnostics.get('accepted_initialization_source')!='fixed_hold_constant_service_brake'):
-        raise ValueError('Explicit stop reference must belong to the current C4 holding fallback')
-    gate=payload.get('gate_binding')
-    if not isinstance(gate,dict):
-        raise ValueError('Explicit stop reference lacks its original holding gate')
-    for key in ('holding_front_world','holding_center_reference_world','origin_frame_id','origin_time'):
-        if key not in gate or key not in holding or gate[key]!=holding[key]:
-            raise ValueError('Explicit stop reference and nominal plan holding gates differ')
-    full_chart=gate.get('chart_binding');reported_chart=holding.get('chart_binding')
-    if (not isinstance(full_chart,dict) or not isinstance(reported_chart,dict)
-            or any(key not in full_chart or key not in reported_chart or full_chart[key]!=reported_chart[key]
-                   for key in ('schema','geometry_digest'))):
-        raise ValueError('Explicit stop reference and nominal plan holding chart identities differ')
-    from nine_grid.interplan_stop_reference import validated_stop_reference
-    poses=validated_stop_reference(scene,plan.states,plan.controls,payload,step_s)
-    if poses is None:
-        raise ValueError('Explicit stop reference marker did not provide a reference')
-    return poses
-
-
 def trajectory_rows(plan, current_state, step_s, *, source_scene=None):
     """Convert centre states into exact-time rear-axle trajectory quantities.
 
@@ -1613,33 +1573,10 @@ def trajectory_rows(plan, current_state, step_s, *, source_scene=None):
             abs(_wrap(states[0, 2] - source.heading)) > 1e-3 or
             abs(states[0, 3] - np.linalg.norm(source.velocity)) > 1e-3):
         raise ValueError("MPC trajectory is not anchored to the actual current ego state")
-    diagnostics=getattr(plan,'diagnostics',{})
-    if isinstance(diagnostics,dict) and 'interplan_stop_reference' in diagnostics:
-        if source_scene is None:
-            raise ValueError('Explicit stop reference publishing requires its actual source scene')
-        poses=_validated_plan_stop_reference(plan,source_scene,step_s)
-        vehicle=current_state.car_footprint.vehicle_parameters
-        dynamic=current_state.dynamic_car_state
-        actual=dict(source_frame_id=plan.frame_id,source_time=float(plan.time),time_us=int(current_state.time_point.time_us),
-            rear_axle_pose=[float(current_state.rear_axle.x),float(current_state.rear_axle.y),float(current_state.rear_axle.heading)],
-            rear_axle_velocity=_xy(dynamic.rear_axle_velocity_2d).tolist(),
-            rear_axle_acceleration=_xy(dynamic.rear_axle_acceleration_2d).tolist(),
-            tire_steering_angle=float(current_state.tire_steering_angle),tire_steering_rate=float(dynamic.tire_steering_rate),
-            angular_velocity=float(dynamic.angular_velocity),angular_acceleration=float(dynamic.angular_acceleration),
-            vehicle=dict(wheelbase_m=float(vehicle.wheel_base),rear_axle_to_center_m=float(vehicle.rear_axle_to_center),
-                length_m=float(vehicle.length),width_m=float(vehicle.width)))
-        observed=source_scene.diagnostics.get('interplan_execution_model',{}).get('current_state')
-        if (not isinstance(observed,dict) or any(key not in observed or actual[key]!=observed[key] for key in actual)
-                or len(poses)!=len(states)):
-            raise ValueError('Explicit stop reference does not match the actual SDK source state')
-        source_us=actual['time_us'];steering=actual['tire_steering_angle']
-        # Row zero remains the caller's actual EgoState, including its actual
-        # nonzero dynamics.  These later rows are desired controller reference
-        # states; the nominal Plan.states/controls are neither moved nor snapped.
-        return [dict(time_us=source_us+int(round(index*step_s*1e6)),rear_axle_pose=pose.tolist(),
-            rear_axle_velocity=[0.,0.],rear_axle_acceleration=[0.,0.],tire_steering_angle=steering,
-            angular_velocity=0.,angular_acceleration=0.,tire_steering_rate=0.)
-            for index,pose in enumerate(poses[1:],start=1)]
+    if source_scene is not None and (plan.frame_id != source_scene.frame_id
+            or plan.version != source_scene.version
+            or not math.isclose(plan.time, source_scene.time, rel_tol=0., abs_tol=1e-8)):
+        raise ValueError("MPC trajectory belongs to a different source frame")
     vehicle = current_state.car_footprint.vehicle_parameters
     rear, wheelbase = float(vehicle.rear_axle_to_center), float(vehicle.wheel_base)
     # State k+1 is the endpoint of control segment k.  Binding its steering

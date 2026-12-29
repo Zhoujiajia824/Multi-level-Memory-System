@@ -1,0 +1,480 @@
+{
+  "pdm": {
+    "offsets_m": [
+      -1,
+      -0.5,
+      0,
+      0.5,
+      1
+    ],
+    "base_offsets_m": [
+      -1,
+      0,
+      1
+    ],
+    "speed_fractions": [
+      0.2,
+      0.4,
+      0.6,
+      0.8,
+      1.0
+    ],
+    "following_profiles": {
+      "F0": [
+        1.2,
+        1.5
+      ],
+      "F1": [
+        1.5,
+        2
+      ],
+      "F2": [
+        1.8,
+        3
+      ],
+      "F3": [
+        2.2,
+        4
+      ],
+      "F4": [
+        2.5,
+        5
+      ]
+    },
+    "dynamics_profiles": {
+      "D0": [
+        1,
+        2
+      ],
+      "D1": [
+        1.5,
+        3
+      ],
+      "D2": [
+        2,
+        3
+      ],
+      "D3": [
+        2.5,
+        3.5
+      ],
+      "D4": [
+        3,
+        4
+      ]
+    },
+    "speed_cap_profiles": {
+      "V0": 0.4,
+      "V1": 0.6,
+      "V2": 0.8,
+      "V3": 1.0
+    },
+    "continuous_bounds": {
+      "speed_fraction": [
+        0.05,
+        1.0
+      ],
+      "headway_s": [
+        1,
+        3
+      ],
+      "min_gap_m": [
+        1,
+        6
+      ],
+      "acceleration_mps2": [
+        0.5,
+        3
+      ],
+      "deceleration_mps2": [
+        1,
+        4.5
+      ]
+    },
+    "sampling": {
+      "regular": [
+        0.5,
+        0.2
+      ],
+      "reflection": [
+        0.25,
+        0.1
+      ]
+    },
+    "idm_exponent": 4,
+    "lqr_horizon_steps": 15,
+    "lqr_first_preview_ratio": 0.75,
+    "q_lateral": [
+      1,
+      10,
+      0.1
+    ],
+    "r_lateral": 1,
+    "q_longitudinal": 10,
+    "r_longitudinal": 1,
+    "lqr_min_speed_mps": 0.5,
+    "transition_time_s": 2.6,
+    "transition_min_m": 12,
+    "score_tolerance": 1e-06,
+    "mpc_trigger": {
+      "mode": "non_perfect"
+    },
+    "reflection_parameter_mode": "continuous",
+    "reflection_threshold": 0.85,
+    "suppress_repeat_reflection": true,
+    "debug_trajectories": false,
+    "refinement": {
+      "formal_sqp_max_iterations": 2,
+      "development_sqp_max_iterations": 4,
+      "min_cost_improvement": 1e-06,
+      "reference_cost": true,
+      "lateral_weight": 0.5,
+      "speed_weight": 0.5,
+      "acceleration_weight": 0.1,
+      "steering_weight": 0.2,
+      "reference_min_scale": 0.5,
+      "reference_max_scale": 2.0,
+      "reference_exponent": 2.0,
+      "comfort_mean_weight": 1.0,
+      "comfort_peak_weight": 0.25
+    }
+  },
+  "strategy": {
+    "longitudinal": {
+      "L0": [
+        1,
+        2,
+        3,
+        1.2,
+        4,
+        0.1,
+        0.18,
+        1,
+        0.25
+      ],
+      "L1": [
+        1,
+        3,
+        3.5,
+        1.2,
+        6,
+        0.04,
+        0.08,
+        1.4,
+        0.4
+      ],
+      "L2": [
+        1,
+        2.8,
+        3,
+        1.2,
+        6,
+        0.05,
+        0.1,
+        1.2,
+        0.35
+      ],
+      "L3": [
+        1,
+        1.8,
+        3,
+        1.3,
+        6,
+        0.1,
+        0.2,
+        0,
+        0
+      ],
+      "L4": [
+        1,
+        1,
+        3.5,
+        1.4,
+        7,
+        0.08,
+        0.18,
+        0,
+        0
+      ],
+      "L5": [
+        1,
+        0,
+        4,
+        1.3,
+        8,
+        0.06,
+        0.14,
+        0,
+        0
+      ],
+      "L6": [
+        0.8,
+        0,
+        3,
+        1.3,
+        6,
+        0.08,
+        0.16,
+        0,
+        0
+      ]
+    },
+    "lateral": {
+      "T0": [
+        1,
+        0.2,
+        0.2,
+        0.3,
+        0.5,
+        1,
+        2
+      ],
+      "T1": [
+        0.65,
+        0.12,
+        0.12,
+        0.3,
+        0.35,
+        1.2,
+        2.4
+      ],
+      "T2": [
+        0.65,
+        0.12,
+        0.12,
+        0.3,
+        0.35,
+        1.2,
+        2.4
+      ],
+      "T3": [
+        0.75,
+        0.14,
+        0.14,
+        0.25,
+        0.1,
+        1.15,
+        1.8
+      ],
+      "T4": [
+        0.5,
+        0.08,
+        0.08,
+        0.25,
+        0.25,
+        1.35,
+        2.2
+      ],
+      "T5": [
+        0.5,
+        0.08,
+        0.08,
+        0.25,
+        0.25,
+        1.35,
+        2.2
+      ],
+      "T6": [
+        0.75,
+        0.12,
+        0.14,
+        0.4,
+        0.45,
+        1.25,
+        2.2
+      ]
+    },
+    "compatibility_matrix": [
+      [
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1
+      ],
+      [
+        1,
+        2,
+        2,
+        1,
+        2,
+        2,
+        2
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1
+      ],
+      [
+        1,
+        2,
+        2,
+        1,
+        0,
+        0,
+        2
+      ],
+      [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        1
+      ]
+    ]
+  },
+  "semantic_modules": {
+    "attention": true,
+    "goal_attraction": true,
+    "strategy_modulation": true
+  },
+  "local_reference": {
+    "lookahead_m": 140.0,
+    "sample_m": 0.5,
+    "minimum_gain_mps": 2.0,
+    "front_gap_m": 8.0,
+    "front_headway_s": 1.2,
+    "rear_gap_m": 8.0,
+    "rear_closing_time_s": 1.5,
+    "prediction_check_s": 3.0,
+    "prediction_min_gap_m": 4.0,
+    "complete_lateral_m": 0.35,
+    "complete_heading_rad": 0.1,
+    "complete_lateral_speed_mps": 0.25,
+    "complete_hold_s": 0.3,
+    "dwell_s": 3.0,
+    "abort_lateral_m": 0.25,
+    "candidate_period_s": 0.5,
+    "allow_right_overtake": false,
+    "hold_s": 0.6
+  },
+  "local_goal": {
+    "minimum_delta_s_m": 2.0,
+    "maximum_delta_s_m": 70.0,
+    "passed_tolerance_m": 0.001,
+    "projection_window_m": 120.0,
+    "attraction_weight": 3.0,
+    "longitudinal_scale_m": 20.0,
+    "lateral_scale_m": 3.5,
+    "potential_shift": 6.0
+  },
+  "mpc": {
+    "state": [
+      "x",
+      "y",
+      "psi",
+      "v"
+    ],
+    "control": [
+      "a",
+      "delta"
+    ],
+    "horizon_steps": 30,
+    "step_s": 0.1,
+    "physics_substeps": 5,
+    "minimum_speed_mps": 0,
+    "maximum_speed_mps": 33.3333,
+    "acceleration_min_mps2": -6,
+    "acceleration_max_mps2": 3,
+    "steering_abs_max_rad": 0.6,
+    "jerk_abs_max_mps3": 8,
+    "steering_rate_abs_max_radps": 0.8,
+    "lateral_acceleration_abs_max_mps2": 4.89,
+    "body_constraint_tolerance_m": 0.001,
+    "speed_numerical_tolerance_mps": 0.0001,
+    "weights": {
+      "risk": 2
+    },
+    "normalization": {
+      "position_m": 3.5,
+      "heading_rad": 0.5,
+      "speed_mps": 10,
+      "acceleration_mps2": 3,
+      "steering_rad": 0.6,
+      "jerk_mps3": 8,
+      "steering_rate_radps": 0.8,
+      "progress_m": 30
+    },
+    "solver_wall_budget_s": 1.0,
+    "cold_start_budget_s": 2.0,
+    "qp_max_iterations": 600,
+    "qp_tolerance": 0.0001,
+    "constraint_policy": "physical_lane_v3",
+    "safety_penalties": {
+      "actor_clearance": 2000,
+      "road_clearance": 500,
+      "noncrossable_line_clearance": 100,
+      "yield_stop_line": 100,
+      "speed_limit": 10,
+      "lateral_acceleration": 5,
+      "following_headway": 20,
+      "potential_domain": 500,
+      "terminal_stopping": 100
+    },
+    "geometry_difference_steps": {
+      "position_m": 1e-05,
+      "heading_rad": 1e-05
+    },
+    "sqp_trust_acceleration_mps2": 1.5,
+    "sqp_trust_steering_rad": 0.15,
+    "sqp_regularization": 0.0001,
+    "follow_min_gap_m": 2.0,
+    "terminal_braking_mps2": 4.0,
+    "formal_sqp_max_iterations": 4,
+    "development_sqp_max_iterations": 10,
+    "line_search": [
+      1,
+      0.5,
+      0.25
+    ],
+    "switch_blend": 0.5
+  },
+  "rules": {
+    "comfort_braking_mps2": 3,
+    "stop_margin_m": 1,
+    "wrong_way_min_speed_mps": 0.5,
+    "wrong_way_heading_limit_rad": 1.5707963267948966,
+    "curve_reference_lateral_acceleration_mps2": 3.8
+  },
+  "prediction": {
+    "vehicle_motion": {
+      "acceleration_decay_s": 1.0,
+      "turn_decay_s": 0.5,
+      "lateral_response_s": 0.8,
+      "idm_acceleration_mps2": 3.0,
+      "idm_comfort_braking_mps2": 5.0,
+      "idm_max_braking_mps2": 6.0,
+      "idm_min_gap_m": 5.0,
+      "idm_headway_s": 1.5,
+      "idm_exponent": 4.0,
+      "same_direction_rad": 0.7853981633974483
+    }
+  }
+}
