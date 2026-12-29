@@ -12,7 +12,7 @@ fast:
     {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L0","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":20,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":0,"speed_fraction":1,"following_profile":"F1","leading_agent":"AUTO","speed_cap_profile":"AUTO","dynamics_profile":"D1"}}
 reflection:
   pdm_revision: |
-    对照本帧诊断与候选分数修正首轮决策，完整重填五个字段。经验仅供参考，勿照搬历史ID、坐标或后续事件。
+    根据当前帧观测、首轮决策、候选得分与冲突诊断修正决策，完整重填五个字段。只使用本帧有效的对象ID和坐标。
   pdm_continuous: |
     在PDM给出的范围内填写全部数值，偏移精确到厘米，舒适减速度取正。速度上限不超过目标车道许可，仅在有停车依据并选择L5时可为零。
     {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L3","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":18,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":-0.15,"speed_fraction":0.73,"headway_s":2.15,"min_gap_m":3.4,"leading_agent":"AUTO","speed_cap_mps":7.5,"acceleration_mps2":1.65,"deceleration_mps2":3.25}}

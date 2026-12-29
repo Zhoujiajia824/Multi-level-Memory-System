@@ -46,22 +46,23 @@ def scene_from_packet(value):
 
 
 def _build_pipeline(settings, output_dir, store=None):
-    from .configuration import METHOD, load_model_settings, load_planning_config, sha256_file, source_fingerprint
+    from .configuration import method_for, load_model_settings, load_planning_config, sha256_file, source_fingerprint
     from .pipeline import InterplanPipeline
 
     if source_fingerprint() != settings.get("source_sha256"):
         raise ValueError("Source changed after the evaluation was frozen")
     if sha256_file(settings["parameters"]) != settings.get("frozen_parameters_sha256"):
         raise ValueError("Frozen planning parameters changed")
-    if settings.get("method") != METHOD:
-        raise ValueError("Full interPlan runtime settings required")
+    enabled = settings.get("memory_retrieval", True)
+    if settings.get("method") != method_for(enabled):
+        raise ValueError("Frozen method and memory_retrieval disagree")
     paths = dict(parameters=settings["source_parameters"], models_config=settings["models_config"],
                  prompts_config=settings["prompts_config"])
     for key, path in paths.items():
         if sha256_file(path) != settings.get("config_file_sha256", {}).get(key):
             raise ValueError("Configuration changed after the evaluation was frozen: " + key)
     config = load_planning_config(settings["parameters"], dino_model=settings.get("dino_model"),
-                                  dino_device=settings.get("dino_device", "cpu"))
+                                  dino_device=settings.get("dino_device", "cpu"), memory_retrieval=enabled)
     # Official seed_everything runs in the SDK process. Its Python/NumPy RNG
     # state does not cross the subprocess boundary into this numerical worker.
     import random
@@ -69,6 +70,10 @@ def _build_pipeline(settings, output_dir, store=None):
     random.seed(config["interplan"]["seed"])
     np.random.seed(config["interplan"]["seed"])
     model_settings = load_model_settings(settings["models_config"], settings["prompts_config"], config)
+    if not enabled:
+        if store is not None or "frozen_memory_cache" in settings:
+            raise ValueError("No-memory worker cannot receive an experience store or snapshot")
+        return InterplanPipeline(config, model_settings, None, output_dir)
     if store is not None:
         from .memory_snapshot import FrozenMemoryStore
         if not isinstance(store, FrozenMemoryStore):
@@ -260,13 +265,11 @@ def serve(input_stream, output_stream, settings, output_dir, pipeline_factory=No
 
 
 def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_factory=None):
-    """One numerical worker per run; only immutable memory crosses episodes.
-
-    Episode pipelines, including their planners, predictors and model decision
-    state, are freshly constructed. The authenticated memory cache is opened
-    only by the first actual step and retained until this worker exits.
-    """
+    """Reset all per-episode state, sharing a frozen store only when enabled."""
     from nine_grid.contracts import plain
+    from .configuration import shared_memory_enabled
+
+    use_memory = shared_memory_enabled(settings)
 
     root = Path(settings["output_dir"]).expanduser().resolve() / "ep_plan"
     runtime = root / "_runtime"
@@ -356,9 +359,11 @@ def serve_shared(input_stream, output_stream, settings, output_dir, pipeline_fac
                 with redirect_stdout(sys.stderr):
                     if pipeline is None:
                         _shared_episode_directory(settings, episode_id, str(episode_dir))
-                        if "frozen_memory_cache" not in settings:
-                            raise ValueError("Shared runs require a frozen memory cache")
-                        if shared_store is None:
+                        if not use_memory:
+                            pipeline = factory(settings, episode_dir)
+                            if getattr(pipeline, "store", None) is not None:
+                                raise ValueError("No-memory episode unexpectedly loaded a store")
+                        elif shared_store is None:
                             pipeline = factory(settings, episode_dir)
                             shared_store = getattr(pipeline, "store", None)
                             if shared_store is None:
@@ -404,7 +409,7 @@ def main(argv=None):
     parser.add_argument("--settings", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--shared-run", action="store_true",
-                        help="Retain one read-only memory store across sequential episodes")
+                        help="Reuse the numerical worker across sequential episodes")
     args = parser.parse_args(argv)
     settings = json.loads(Path(args.settings).read_text(encoding="utf-8"))
     output_dir = Path(args.output_dir).resolve()

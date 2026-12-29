@@ -8,6 +8,7 @@
   "parameters": "config/parameters.json",
   "models_config": "config/models.interplan.local.yaml",
   "prompts_config": "config/interplan/prompts.yaml",
+  "memory_retrieval": false,
   "memory_read_dir": "/data/zjj/code/EP-Driver/driving_experience",
   "dino_model": "/data/zjj/code/EP-Driver/EP-Driver-CARLA/models/dinov2-base",
   "dino_device": "cpu",
@@ -15,5 +16,5 @@
   "rpc_timeout_s": 900,
   "memory_workers": 4,
   "memory_timeout_s": 1800,
-  "output_dir": "outputs/interplan/full_ep_plan"
+  "output_dir": "outputs/interplan/ep_plan_no_memory"
 }

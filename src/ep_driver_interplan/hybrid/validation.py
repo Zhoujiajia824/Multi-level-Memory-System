@@ -8,19 +8,21 @@ from .vehicle_motion import motion_parameters
 
 
 def validate(result):
-    from ..configuration import METHOD
+    from ..configuration import method_for
     protocol = result["interplan"]
-    if (protocol.get("method") != METHOD or "experiment" in protocol
+    enabled = result["memory"]["read_enabled"]
+    if (protocol.get("method") != method_for(enabled) or "experiment" in protocol
             or result["planner"]["backend"] != "pdm_mpc"
             or protocol["model_identity"] != "Qwen3-VL-32B"
             or protocol["memory_read_only"] is not True
             or result["models"]["fast_backend"] != "server"
             or result["models"]["reflection_backend"] != "server"
-            or result["memory"]["read_enabled"] is not True
+            or result["diagnostics"].get("dino") is not enabled
+            or (not enabled and any(k in protocol for k in ("memory_source_snapshot_id", "memory_snapshot_id")))
             or result["memory"]["write_enabled"] is not False
             or not all(result["semantic_modules"].get(key) is True for key in
                        ("attention", "goal_attraction", "strategy_modulation"))):
-        raise ValueError("interPlan requires full EP-Plan with both model roles and read-only memory")
+        raise ValueError("interPlan requires both model roles and consistent, non-writing memory settings")
     json.dumps(result,allow_nan=False)
     pdm=result['pdm']
     validate_pdm_parameters(result)

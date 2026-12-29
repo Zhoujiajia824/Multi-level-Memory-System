@@ -1,8 +1,8 @@
 """Stateful, synchronous EP-Plan for the official interPlan simulation.
 
 The official simulator owns advancement and scoring. This module only consumes
-the current snapshot. Ordinary semantic requests have no memories; retrieval
-and one same-frame reflection are conditional on a finite, valid low score.
+the current snapshot. A valid low score can trigger one same-frame reflection.
+Only an explicitly memory-enabled run can retrieve examples for that request.
 """
 from __future__ import annotations
 
@@ -139,9 +139,8 @@ def _prediction_context_audit(selected,roles):
 class InterplanPipeline:
     """One instance per scenario; external model calls pause simulator progress.
 
-    Dependencies are injectable for offline tests. Formal runs use real DINO,
-    immutable audited memory, shared 32B model weights and the same numerical
-    planner for the initial and reflected candidates.
+    Both model roles share 32B weights. The same planner generates the
+    initial and reflected candidates, with or without an experience library.
     """
 
     def __init__(self, config, model_settings, memory_read_dir, output_dir, extractor=None, *,
@@ -180,6 +179,77 @@ class InterplanPipeline:
             self.clients = dict(clients)
         if any(role not in self.clients or not self.clients[role].enabled for role in roles):
             raise ValueError('Full EP-Plan requires both decision and reflection enabled')
+        self.use_memory = self.config['memory']['read_enabled'] if self.hybrid else True
+        self.store = None
+        self.records = ()
+        self.memory_source_snapshot_id = self.memory_snapshot_id = None
+        memory_selection = self._load_memory(memory_read_dir, store) if self.use_memory else None
+        self.planner = planner if planner is not None else create_planner(self.config)
+        if self.hybrid:
+            from functools import partial
+            from .hybrid import models, goals, prediction
+            from .hybrid.pdm_runtime import PDMRuntime
+            self.pdm_runtime = PDMRuntime(self.config)
+            self.last_fast_raw = None
+            predictor = predictor or prediction.Predictor(self.config)
+            prompt_builder = prompt_builder or partial(models.build_prompt, config=self.config)
+            answer_parser = answer_parser or models.parse_answer
+            image_builder = image_builder or models.model_image_paths
+            reference_builder = reference_builder or goals.build_goal_reference
+        self.reference_planner = None if self.hybrid else (reference_planner if reference_planner is not None
+                                  else create_planner(self.config))
+        self.predictor = predictor if predictor is not None else Predictor(self.config)
+        self.grids = grid_builder if grid_builder is not None else NineGridBuilder(self.config)
+        self.build_representations = representation_builder or build_representations
+        if self.use_memory and extractor is None and representation_builder is None:
+            dino = self.config.get('dino', {})
+            extractor = DINOExtractor(dino.get('model', 'models/dinov2-base'),
+                                     device=dino.get('device'), local_files_only=True)
+        self.extractor = extractor if self.use_memory else None
+        self.context_builder = context_builder or prepare_planning_context
+        self.evaluate = evaluator or evaluate
+        self.retrieve = (retriever or retrieve) if self.use_memory else None
+        self.build_prompt = prompt_builder or build_prompt
+        self.parse_answer = answer_parser or parse_answer
+        self.image_paths = image_builder or model_image_paths
+        self.reference_builder = reference_builder or build_goal_reference
+        self.active_answer = None
+        self.next_semantic_time = None
+        self.previous_time = None
+        self.last_frame_id = None
+        self.last_signature = None
+        self.last_plan = None
+        self.last_evidence = {}
+        self.request_version = 0
+        self.closed = False
+        self.counts = dict(planning_steps=0, semantic_decision_cycles=0, fast_calls=0,
+                           fast_transport_attempts=0, fast_failures=0, fast_valid_answers=0,
+                           reflection_valid_answers=0, reflection_triggers=0,
+                           reflection_calls=0, reflection_transport_attempts=0,
+                           reflection_accepted=0, reflection_rejected=0, reflection_failures=0,
+                           retrieval_calls=0, retrieval_hits=0, quality_invalid=0,
+                           semantic_periods_skipped=0)
+        if self.hybrid:
+            self.counts.update(mpc_triggered=0, mpc_skipped=0, reflection_suppressed=0, low_score=0)
+        self._save('pipeline_manifest.json', dict(
+            schema='interplan-ep-plan-pipeline-1', config=self.config,
+            models={role: {key: model_settings[role].get(key) for key in
+                           ('model', 'model_identity', 'backend', 'max_tokens', 'temperature', 'top_p')}
+                    for role in roles},
+            model_roles_share_weights=len(roles)==2, memory_read_only=True, memory_retrieval=self.use_memory,
+            memory_source_snapshot_id=self.memory_source_snapshot_id,
+            memory_snapshot_id=self.memory_snapshot_id, memory_selection=memory_selection,
+            memory_loading=('disabled' if not self.use_memory else
+                            'authenticated_runtime_snapshot' if isinstance(self.store, FrozenMemoryStore)
+                            else 'original_library_authentication'),
+            memory_reader_rejected=getattr(self.store, 'audit', []),
+            memory_records=[dict(id=r['id'], revision=r.get('revision', 1)) for r in self.records],
+            input_condition='current_simulated_state_and_public_map;BEV_only;no_replayed_RGB',
+            reflection_trigger='finite_valid_quality_below_threshold', threshold=self.threshold,
+            reflection_budget=self.config.get('interplan', {}).get('reflection_budget', 'once_per_source_frame'),
+            official_score_source='official_interplan_aggregator;not_internal_quality'))
+
+    def _load_memory(self, memory_read_dir, store):
         if store is None and memory_read_dir is None:
             raise ValueError('Full EP-Plan requires a read-only experience library')
         self.store = store if store is not None else MemoryStore(memory_read_dir, None)
@@ -210,69 +280,7 @@ class InterplanPipeline:
         self.records = tuple(records)
         if not self.records:
             raise ValueError('Full EP-Plan has no compatible evaluation-disjoint memory records')
-        self.planner = planner if planner is not None else create_planner(self.config)
-        if self.hybrid:
-            from functools import partial
-            from .hybrid import models, goals, prediction
-            from .hybrid.pdm_runtime import PDMRuntime
-            self.pdm_runtime = PDMRuntime(self.config)
-            self.last_fast_raw = None
-            predictor = predictor or prediction.Predictor(self.config)
-            prompt_builder = prompt_builder or partial(models.build_prompt, config=self.config)
-            answer_parser = answer_parser or models.parse_answer
-            image_builder = image_builder or models.model_image_paths
-            reference_builder = reference_builder or goals.build_goal_reference
-        self.reference_planner = None if self.hybrid else (reference_planner if reference_planner is not None
-                                  else create_planner(self.config))
-        self.predictor = predictor if predictor is not None else Predictor(self.config)
-        self.grids = grid_builder if grid_builder is not None else NineGridBuilder(self.config)
-        self.build_representations = representation_builder or build_representations
-        if extractor is None and representation_builder is None:
-            dino = self.config.get('dino', {})
-            extractor = DINOExtractor(dino.get('model', 'models/dinov2-base'),
-                                     device=dino.get('device'), local_files_only=True)
-        self.extractor = extractor
-        self.context_builder = context_builder or prepare_planning_context
-        self.evaluate = evaluator or evaluate
-        self.retrieve = retriever or retrieve
-        self.build_prompt = prompt_builder or build_prompt
-        self.parse_answer = answer_parser or parse_answer
-        self.image_paths = image_builder or model_image_paths
-        self.reference_builder = reference_builder or build_goal_reference
-        self.active_answer = None
-        self.next_semantic_time = None
-        self.previous_time = None
-        self.last_frame_id = None
-        self.last_signature = None
-        self.last_plan = None
-        self.last_evidence = {}
-        self.request_version = 0
-        self.closed = False
-        self.counts = dict(planning_steps=0, semantic_decision_cycles=0, fast_calls=0,
-                           fast_transport_attempts=0, fast_failures=0, fast_valid_answers=0,
-                           reflection_valid_answers=0, reflection_triggers=0,
-                           reflection_calls=0, reflection_transport_attempts=0,
-                           reflection_accepted=0, reflection_rejected=0, reflection_failures=0,
-                           retrieval_calls=0, retrieval_hits=0, quality_invalid=0,
-                           semantic_periods_skipped=0)
-        if self.hybrid:
-            self.counts.update(mpc_triggered=0, mpc_skipped=0, reflection_suppressed=0, low_score=0)
-        self._save('pipeline_manifest.json', dict(
-            schema='interplan-ep-plan-pipeline-1', config=self.config,
-            models={role: {key: model_settings[role].get(key) for key in
-                           ('model', 'model_identity', 'backend', 'max_tokens', 'temperature', 'top_p')}
-                    for role in roles},
-            model_roles_share_weights=len(roles)==2, memory_read_only=True,
-            memory_source_snapshot_id=self.memory_source_snapshot_id,
-            memory_snapshot_id=self.memory_snapshot_id, memory_selection=memory_selection,
-            memory_loading=('authenticated_runtime_snapshot' if isinstance(self.store, FrozenMemoryStore)
-                            else 'original_library_authentication'),
-            memory_reader_rejected=getattr(self.store, 'audit', []),
-            memory_records=[dict(id=r['id'], revision=r.get('revision', 1)) for r in self.records],
-            input_condition='current_simulated_state_and_public_map;BEV_only;no_replayed_RGB',
-            reflection_trigger='finite_valid_quality_below_threshold', threshold=self.threshold,
-            reflection_budget=self.config.get('interplan', {}).get('reflection_budget', 'once_per_source_frame'),
-            official_score_source='official_interplan_aggregator;not_internal_quality'))
+        return memory_selection
 
     def _save(self, name, payload):
         target = self.root/name
@@ -619,6 +627,6 @@ class InterplanPipeline:
                 latency_seconds={key:dict(samples=len(times), mean=float(np.mean(times)),
                                      p95=float(np.percentile(times,95))) for key,times in self.latencies.items()},
                 pdm=self.pdm_runtime.summary() if self.hybrid else None,
-                memory_snapshot_id=self.memory_snapshot_id, memory_writes=0,
+                memory_retrieval=self.use_memory, memory_snapshot_id=self.memory_snapshot_id, memory_writes=0,
                 official_score=None, note='Official scores are produced by the interPlan aggregator'))
             self.closed = True

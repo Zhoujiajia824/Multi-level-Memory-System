@@ -38,10 +38,31 @@ def load_profile(path=PROFILE):
 
 
 METHOD = "full_ep_plan"
+NO_MEMORY_METHOD = "ep_plan_no_memory"
+
+
+def method_for(memory_retrieval):
+    if type(memory_retrieval) is not bool:
+        raise ValueError("memory_retrieval must be a JSON boolean")
+    return METHOD if memory_retrieval else NO_MEMORY_METHOD
+
+
+def shared_memory_enabled(settings):
+    """Check the run binding before opening any library or cache."""
+    enabled = settings.get("memory_retrieval", True)  # pre-switch frozen runs always used memory
+    if settings.get("method", METHOD) != method_for(enabled):
+        raise ValueError("Frozen method and memory_retrieval disagree")
+    if settings.get("memory_runtime_mode", "run_shared") != ("run_shared" if enabled else "disabled"):
+        raise ValueError("Frozen worker memory mode and memory_retrieval disagree")
+    if enabled and not settings.get("frozen_memory_cache"):
+        raise ValueError("A shared interPlan run needs an authenticated frozen_memory_cache")
+    if not enabled and "frozen_memory_cache" in settings:
+        raise ValueError("A no-memory run cannot bind a frozen_memory_cache")
+    return enabled
 
 
 def planning_parameters(parameters, profile=None, dino_model=None, dino_device="cpu", *,
-                        debug_trajectories=False):
+                        debug_trajectories=False, memory_retrieval=False):
     """Prepare this planner, without replacing official simulation conditions."""
     profile = load_profile() if profile is None else profile
     config = copy.deepcopy(parameters)
@@ -53,7 +74,7 @@ def planning_parameters(parameters, profile=None, dino_model=None, dino_device="
     config["prediction"].update(horizon_s=3.0, step_s=0.1, diagnostic_horizon_s=3.9)
     config["quality"]["weights"] = dict(progress=5, ttc=5, comfort=2)
     config["perception"]["fully_occluded_in_current_planning"] = True
-    config["memory"].update(read_enabled=True, write_enabled=False, mode="formal")
+    config["memory"].update(read_enabled=memory_retrieval, write_enabled=False, mode="formal")
     config["models"].update(fast_backend="server", reflection_backend="server")
     # Do not inherit execution switches from older shared parameter files.
     for old in ("no_feasible_plan", "independent_risk_alarm_with_feasible_plan"):
@@ -61,12 +82,15 @@ def planning_parameters(parameters, profile=None, dino_model=None, dino_device="
     config["execution"].update(control_source="selected_trajectory",
         invalid_fast_answer="clear_entire_semantics_base_pdm", network_failure_without_answer="base_pdm",
         reflection_control_effect="same_frame_strict_improvement")
-    config["dino"]["model"] = str(Path(dino_model or config["dino"]["model"]).resolve())
-    config["dino"].update(device=dino_device, local_files_only=True)
-    config["diagnostics"].update(enabled=True, dino=True)
+    if memory_retrieval:
+        config["dino"]["model"] = str(Path(dino_model or config["dino"]["model"]).resolve())
+        config["dino"].update(device=dino_device, local_files_only=True)
+    else:
+        config["dino"] = {"model": None, "device": "cpu", "local_files_only": True}
+    config["diagnostics"].update(enabled=True, dino=memory_retrieval)
     config["interplan"] = dict(
         protocol=profile["protocol"], seed=0, model_identity="Qwen3-VL-32B",
-        semantic_hz=1, method=METHOD,
+        semantic_hz=1, method=method_for(memory_retrieval),
         reflection_trigger="valid_finite_candidate_score_below_threshold",
         reflection_budget="once_per_event_per_decision_window", memory_read_only=True,
         evaluation_logs=profile["evaluation_logs"],
@@ -88,16 +112,19 @@ def planning_parameters(parameters, profile=None, dino_model=None, dino_device="
     return config
 
 
-def load_planning_config(parameters_path, dino_model=None, dino_device="cpu"):
+def load_planning_config(parameters_path, dino_model=None, dino_device="cpu", *, memory_retrieval=None):
     from .hybrid.validation import validate
     source = read_json(parameters_path)
     if source.get("platform") == "interplan":
         config = source
-        if dino_model is not None:
+        if memory_retrieval is not None and source["memory"]["read_enabled"] is not memory_retrieval:
+            raise ValueError("Frozen planning parameters disagree with memory_retrieval")
+        if dino_model is not None and source["memory"]["read_enabled"]:
             config["dino"]["model"] = str(Path(dino_model).resolve())
         config["dino"]["device"] = dino_device
     else:
-        config = planning_parameters(source, dino_model=dino_model, dino_device=dino_device)
+        config = planning_parameters(source, dino_model=dino_model, dino_device=dino_device,
+                                     memory_retrieval=False if memory_retrieval is None else memory_retrieval)
     return validate(config)
 
 

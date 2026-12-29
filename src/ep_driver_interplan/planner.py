@@ -146,7 +146,7 @@ class EPPlanInterplanPlanner(AbstractPlanner):
         if self.pipeline_factory is None:
             settings = json.loads(Path(self.settings_path).read_text(encoding="utf-8"))
             mode = settings.get("memory_runtime_mode", "episode")
-            if mode == "run_shared":
+            if mode in ("run_shared", "disabled"):
                 from .run_session import SharedRpcPipelineClient
                 client = SharedRpcPipelineClient
             elif mode == "episode":

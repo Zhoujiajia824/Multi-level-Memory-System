@@ -96,6 +96,7 @@ def prepare_runtime(run_name, *, root=None, overwrite=False, base_url=None,
     return dict(runtime_config=str(runtime_path), models_config=str(models_path),
                 output_dir=runtime["output_dir"], model=models["fast"]["model"],
                 base_url=models["fast"]["base_url"], secrets_written=False,
+                memory_retrieval=runtime.get("memory_retrieval", False),
                 paths_checked=False, service_started=False, evaluation_started=False)
 
 

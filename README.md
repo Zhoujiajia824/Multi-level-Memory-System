@@ -4,13 +4,13 @@
 
 ## interPlan 2.4 联合规划
 
-本分支只运行完整 EP-Plan。`check` 和 `evaluate` 使用相同配置，无需指定组别或后端。预检会核对两种模型角色、DINO 权重和只读经验库。已有个人配置若仍使用 `config/prompts.yaml`，程序自动加载 interPlan 专用提示词，个人文件保持原样。
+本次只运行一组 `ep_plan_no_memory`。默认关闭驾驶经验检索，保留 Qwen3-VL-32B 常规决策和低分反思。`check` 和 `evaluate` 使用同一配置，无需指定组别或后端。已有个人配置若仍使用 `config/prompts.yaml`，程序自动加载 interPlan 专用提示词，个人文件保持原样。
 
 完整方案的数值配置与提示词分别位于 `config/interplan/hybrid.json`、`config/interplan/prompts.yaml`。官方闭环和规划均为 10 Hz。每轮生成 3 秒、30 段的参考轨迹，内部自行车模型每段积分 5 次，物理子步为 0.02 秒。对象预测覆盖末端 TTC 所需的 3.9 秒。用当前后轴状态和两级控制器的预测响应评分，发布时只将获选参考轨迹交给官方控制器一次。
 
 常规模型 Qwen3-VL-32B 每仿真秒决策一次。基础 PDM 最多 15 条候选，语义决策在离散参数附近增加至多 9 条。各阶段共用基础候选的进度参照。联合后端只在阶段最优 PDM 有效且分数低于 1−10⁻⁶ 时，以其控制序列启动一次 APF-MPC。优化时采用饱和进度、舒适度超限代价和随 PDM 得分变化的参考代价。优化失败或退化可保留原轨迹。
 
-常规阶段最优有效分低于 0.85 才允许反思。此时分别检索 BEV、OCC 和八向交互图的 Top-1 经验，按经验 ID 去重。反思在原帧重选策略并调整连续参数，严格提分才采纳。同一决策周期内对相同低分事件最多反思一次。
+常规阶段最优有效分低于 0.85 才允许反思。模型依据当前 BEV、首轮决策、候选分数和冲突诊断，在同一帧重选策略并调整连续参数，严格提分才采纳。同一决策周期内对相同低分事件最多反思一次。
 
 `--debug-trajectories` 在场景的 `captures/<帧号>/candidate_bev.png` 额外绘制候选、优化和最终参考，绿色为最终轨迹。调试图不会进入模型或记忆检索。
 
@@ -19,16 +19,18 @@
 运行路径模板为`config/interplan/example.json`；个人配置放`config/interplan.local.json`，两角色的服务模板为`config/models.interplan.example.yaml`，个人服务配置放`config/models.interplan.local.yaml`。SDK使用Linux/Python3.9环境，数值模块使用独立Python3.12环境，通过持久RPC传递当前状态。`check`只检查环境、官方版本和数据完整性，不启动模型、仿真或查看器；只有显式`evaluate`才执行评测。示例中的服务模型名需改为实际部署的32B模型ID，代码不启动或修改公共模型服务。
 
 ```bash
-python scripts/prepare_interplan_runtime.py --run-name full_ep_plan_32b_seed0
+python scripts/prepare_interplan_runtime.py --run-name ep_plan_no_memory_32b_seed0
 python scripts/run_interplan.py check --config config/interplan.local.json
 python scripts/run_interplan.py evaluate --config config/interplan.local.json
 ```
 
 配置生成命令只写被Git忽略的个人JSON/YAML，不检查远端路径、不启动服务或评测；已存在配置默认保留，需要明确使用`--overwrite`才能覆盖。可用`--base-url`、`--model-id`、`--sdk-python`、`--numerical-python`、`--data-root`、`--maps-root`、`--memory-read-dir`和`--dino-model`覆盖路径；两角色默认连接`http://127.0.0.1:8003/v1`的`qwen3-vl-32b`。
 
-官方SDK提交固定为`a85024a48935c92ec0d7c2a8cc2e583d01514469`。完整运行前检查官方7个nuPlan DB和基础token；NAVSIM日志不能替代这些DB。源码、提示词、模型角色配置及记忆快照在运行时冻结，输出目录不覆盖已有任务。官方输出包含仿真回放/nuBoard所需日志、指标parquet和`runner_report.parquet`；本方法另留模型请求、反思、候选、时延与场景关联证据。只有80个场景全部完成且官方汇总完整才标为整套完成。
+官方 SDK 固定为 `a85024a48935c92ec0d7c2a8cc2e583d01514469`。运行前检查官方 7 个 nuPlan DB 和基础 token。运行时冻结源码指纹、提示词和模型角色配置，保留已有输出目录。官方输出包含仿真回放、指标 parquet 和 `runner_report.parquet`。只有 80 个场景全部完成且官方汇总完整才标为整套完成。
 
-完整记忆认证默认使用4个有界读取线程，并持续显示进度；`memory_workers`支持1至8，`memory_timeout_s`默认1800秒。所有声明资产（包括未来证据和人工审核）仍验哈希，单条记录复用已认证字节以减少重复读取。每次`evaluate`只完整认证原库一次，在本轮输出的`memory_snapshot/`保存合格记录、文本和检索数组；全轮共用一个常驻数值进程，首次使用时核对并加载快照一次，后续80场景和检索均复用内存，不重扫原库或重验快照文件。换场景重新创建MPC、预测器、导航与决策状态，仅只读记忆共享；请求和日志仍逐场绑定，通信失败不静默重启。全轮工作日志在`ep_plan/_runtime/worker.log`，每场证据仍在各自`ep_plan/simulation_*/`。快照不含可执行pickle，不缩小记忆集合，也不修改原发布库；首次加载缺失或篡改时明确失败。独立`check`也会完整验库；日常直接运行带内置预检的`evaluate`即可，先`check`再`evaluate`属于两次独立认证。
+个人 JSON 中 `memory_retrieval` 为 `false` 或未设置时，预检和评测均忽略记忆库及 DINO 路径，不读取、认证或快照经验，不运行 DINO。保留当前 BEV、OCC 和八向交互图。仅复现旧版带检索方法时才显式设置为 `true`，此时需要可用的只读经验库和 DINO 权重。
+
+全轮共用常驻数值进程，换场景时重建 MPC、预测器、导航与决策状态。工作日志在 `ep_plan/_runtime/worker.log`，单场记录在 `ep_plan/simulation_*/`。结束时检查 `evaluation_status.json` 中的 `complete`、`configured_method_activated` 和 `no_memory_verified`。它们分别表示官方结果完整、每场均有有效常规回答且方法记录一致、80 场均记录零检索且没有经验快照。原有 `full_method_activated` 仅用于带检索版本。
 
 当前闭环图像仅由模拟状态生成BEV，不使用偏离后的原始日志RGB。支持基于当前观测和原生地图的车道内避让、同向绕行和临时对向借道；物理车道方向与官方评分保持原值。接口与离线回归通过不代表真实80场景驾驶已验证。下文保留继承的NAVSIM/Highway说明，仅用于原入口追溯。
 

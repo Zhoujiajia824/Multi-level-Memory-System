@@ -1,8 +1,7 @@
 """One numerical worker per official run, with isolated episode leases.
 
-Only the worker's authenticated frozen memory survives an episode. A failed
-transport stays failed in this registry: a subsequent scenario must not hide
-the failure by launching another process and reloading the memory library.
+The numerical worker can serve the full run without any library. A failed
+transport stays failed in this registry, including across episode boundaries.
 """
 import atexit
 import copy
@@ -15,6 +14,7 @@ import shutil
 import threading
 
 from ep_driver_interplan.rpc import PROTOCOL, RpcPipelineClient
+from .configuration import shared_memory_enabled
 
 
 _EPISODE_ID = re.compile(r"simulation_[0-9a-f]{32}\Z")
@@ -105,8 +105,7 @@ def _session_for(numerical_python, settings_path, output_dir):
     settings = json.loads(raw.decode("utf-8"))
     if not isinstance(settings, dict) or not settings.get("output_dir"):
         raise ValueError("A shared interPlan run needs settings.output_dir")
-    if not settings.get("frozen_memory_cache"):
-        raise ValueError("A shared interPlan run needs an authenticated frozen_memory_cache")
+    shared_memory_enabled(settings)
     run_root = Path(settings["output_dir"]).expanduser().resolve()
     output_dir = Path(output_dir).expanduser().resolve()
     episode_id = output_dir.name

@@ -1,4 +1,4 @@
-"""Release per-scene planning state while keeping the run memory resident."""
+"""Release per-scene planning state while keeping the numerical worker resident."""
 import json
 from pathlib import Path
 import threading

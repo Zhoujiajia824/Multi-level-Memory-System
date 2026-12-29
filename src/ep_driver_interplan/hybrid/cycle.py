@@ -69,7 +69,7 @@ def decide(p, scene, scoped, predictions, model_scene, reps, capture, timings):
     p.counts['low_score'] += int(low)
     reflection = dict(triggered=triggered, accepted=False, reason=reason, reasons=reasons)
     retry_predictions = None
-    retrieval = RetrievalResult(scene.frame_id, time=scene.time, snapshot_id=p.memory_snapshot_id)
+    retrieval = RetrievalResult(scene.frame_id, time=scene.time, snapshot_id=p.memory_snapshot_id or "")
     event = {}
     q1 = None
     queried = False
@@ -82,19 +82,20 @@ def decide(p, scene, scoped, predictions, model_scene, reps, capture, timings):
                 tick = perf_counter()
                 reps = p._representations(scene, capture)
                 timings['representations_s'] = perf_counter() - tick
-            phase = 'retrieval'
-            tick = perf_counter()
-            queried = True
-            p.counts['retrieval_calls'] += 1
-            result = p.retrieve(reps, list(p.records), p.memory_snapshot_id, p.config)
-            if result.frame_id != scene.frame_id or result.time != scene.time:
-                raise ValueError('Retrieval belongs to another observation')
-            retrieval = result
-            p.counts['retrieval_hits'] += len(result.records)
-            timings['retrieval_s'] = perf_counter() - tick
-            p._append('retrieval', dict(frame_id=scene.frame_id, time=scene.time,
-                memory_snapshot_id=p.memory_snapshot_id, record_ids=[r['id'] for r in result.records],
-                scores=result.scores, diagnostics=result.diagnostics))
+            if p.use_memory:
+                phase = 'retrieval'
+                tick = perf_counter()
+                queried = True
+                p.counts['retrieval_calls'] += 1
+                result = p.retrieve(reps, list(p.records), p.memory_snapshot_id, p.config)
+                if result.frame_id != scene.frame_id or result.time != scene.time:
+                    raise ValueError('Retrieval belongs to another observation')
+                retrieval = result
+                p.counts['retrieval_hits'] += len(result.records)
+                timings['retrieval_s'] = perf_counter() - tick
+                p._append('retrieval', dict(frame_id=scene.frame_id, time=scene.time,
+                    memory_snapshot_id=p.memory_snapshot_id, record_ids=[r['id'] for r in result.records],
+                    scores=result.scores, diagnostics=result.diagnostics))
             phase = 'reflection_model'
             p.request_version += 1
             reference = deepcopy(scene.diagnostics['goal_reference'])
@@ -103,7 +104,7 @@ def decide(p, scene, scoped, predictions, model_scene, reps, capture, timings):
             task = ReflectionTask(model_scene, reps, predictions, initial,
                 initial.raw if initial else p.last_fast_raw or '', reasons, first, baseline, quality, retrieval)
             tick = perf_counter()
-            corrected = p._request('reflection', model_scene, reps, retrieval, task)
+            corrected = p._request('reflection', model_scene, reps, retrieval if queried else None, task)
             timings['reflection_model_s'] = perf_counter() - tick
             event = p.last_request.copy()
             if corrected is None:

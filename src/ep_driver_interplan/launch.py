@@ -20,23 +20,27 @@ import urllib.request
 import yaml
 
 from .configuration import ROOT, load_profile, planning_parameters, read_json, sha256_file, source_fingerprint
-from .configuration import METHOD, HYBRID_PROMPTS
+from .configuration import HYBRID_PROMPTS, method_for
 
 
 PATH_KEYS = ("sdk_python", "numerical_python", "interplan_root", "nuplan_root",
              "nuplan_data_root", "nuplan_maps_root", "parameters", "models_config",
-             "prompts_config", "memory_read_dir", "dino_model", "output_dir")
+             "prompts_config", "output_dir")
+MEMORY_PATHS = ("memory_read_dir", "dino_model")
 
 
 def load_settings(path):
     settings = read_json(path)
-    allowed = set(PATH_KEYS) | {"dino_device", "desired_speed_mps", "rpc_timeout_s",
-                               "memory_workers", "memory_timeout_s"}
+    allowed = set(PATH_KEYS + MEMORY_PATHS) | {"dino_device", "desired_speed_mps", "rpc_timeout_s",
+                                              "memory_retrieval", "memory_workers", "memory_timeout_s"}
     if not isinstance(settings, dict) or set(settings) - allowed:
         raise ValueError("Unknown interPlan runtime keys; benchmark overrides are not accepted")
-    if set(PATH_KEYS) - set(settings):
-        raise ValueError("Missing runtime paths: " + ", ".join(sorted(set(PATH_KEYS) - set(settings))))
-    for key in PATH_KEYS:
+    enabled = settings.setdefault("memory_retrieval", False)
+    method_for(enabled)
+    required = PATH_KEYS + MEMORY_PATHS if enabled else PATH_KEYS
+    if set(required) - set(settings):
+        raise ValueError("Missing runtime paths: " + ", ".join(sorted(set(required) - set(settings))))
+    for key in required:
         if not isinstance(settings[key], str) or not settings[key].strip():
             raise ValueError("Invalid runtime path: " + key)
         candidate = Path(settings[key]).expanduser()
@@ -50,6 +54,13 @@ def load_settings(path):
     timeout = settings.get("rpc_timeout_s", 900)
     if type(timeout) not in (int, float) or not 0 < timeout <= 3600:
         raise ValueError("rpc_timeout_s must be in (0,3600]")
+    settings.setdefault("rpc_timeout_s", 900)
+    settings.setdefault("desired_speed_mps", 12.)
+    if not enabled:
+        # Even a legacy personal JSON may point at an unmounted external library.
+        for key in (*MEMORY_PATHS, "memory_workers", "memory_timeout_s", "dino_device"):
+            settings.pop(key, None)
+        return settings
     workers = settings.setdefault("memory_workers", 4)
     if type(workers) is not int or not 1 <= workers <= 8:
         raise ValueError("memory_workers must be an integer in [1,8]")
@@ -57,8 +68,6 @@ def load_settings(path):
     if type(memory_timeout) not in (int, float) or not 0 < memory_timeout <= 7200:
         raise ValueError("memory_timeout_s must be in (0,7200]")
     settings.setdefault("dino_device", "cpu")
-    settings.setdefault("rpc_timeout_s", 900)
-    settings.setdefault("desired_speed_mps", 12.)
     return settings
 
 
@@ -114,6 +123,8 @@ def database_inventory(data_root, inventory):
 
 def runtime_environment(settings):
     env = os.environ.copy()
+    if not settings.get("memory_retrieval", False):
+        env.pop("EP_INTERPLAN_MEMORY", None)
     paths = [str(ROOT / "src"), settings["interplan_root"], settings["nuplan_root"]]
     if env.get("PYTHONPATH"):
         paths.append(env["PYTHONPATH"])
@@ -154,7 +165,9 @@ def model_service_inventory(models_config):
 def preflight(settings, check_imports=True, *, check_memory=True):
     profile = load_profile()
     errors = []
-    for key in PATH_KEYS:
+    enabled = settings.get("memory_retrieval", False)
+    method = method_for(enabled)
+    for key in (PATH_KEYS + MEMORY_PATHS if enabled else PATH_KEYS):
         if key != "output_dir" and not Path(settings[key]).exists():
             errors.append("Missing " + key + ": " + settings[key])
     inventory = databases = None
@@ -170,14 +183,15 @@ def preflight(settings, check_imports=True, *, check_memory=True):
     maps = Path(settings["nuplan_maps_root"])
     if not (maps / (profile["map_version"] + ".json")).is_file():
         errors.append("Missing map manifest: " + str(maps / (profile["map_version"] + ".json")))
-    weights = Path(settings["dino_model"]) / "model.safetensors"
-    if not weights.is_file():
-        errors.append("Missing DINO model.safetensors: " + str(weights))
-    else:
-        with weights.open("rb") as handle:
-            header = handle.read(128)
-        if header.startswith(b"version https://git-lfs.github.com/spec/") or weights.stat().st_size < 1048576:
-            errors.append("DINO weights are a Git LFS pointer or incomplete file: " + str(weights))
+    if enabled:
+        weights = Path(settings["dino_model"]) / "model.safetensors"
+        if not weights.is_file():
+            errors.append("Missing DINO model.safetensors: " + str(weights))
+        else:
+            with weights.open("rb") as handle:
+                header = handle.read(128)
+            if header.startswith(b"version https://git-lfs.github.com/spec/") or weights.stat().st_size < 1048576:
+                errors.append("DINO weights are a Git LFS pointer or incomplete file: " + str(weights))
     service = memory = None
     if check_imports:
         env = runtime_environment(settings)
@@ -188,7 +202,7 @@ def preflight(settings, check_imports=True, *, check_memory=True):
              "from ep_driver_interplan.configuration import load_model_settings,load_planning_config; "
              "from ep_driver_interplan.pipeline import InterplanPipeline; "
              "from nine_grid.planner_factory import create_planner; "
-             "c=load_planning_config(sys.argv[3]); "
+             "c=load_planning_config(sys.argv[3],memory_retrieval=sys.argv[4]=='1'); "
              "create_planner(c); "
              "load_model_settings(sys.argv[1],sys.argv[2],c); "
              "print('Core imports and selected planning roles OK')"))
@@ -197,7 +211,7 @@ def preflight(settings, check_imports=True, *, check_memory=True):
                 continue
             try:
                 result = subprocess.run([settings[key], "-c", code, settings["models_config"],
-                                         settings["prompts_config"],settings["parameters"]], env=env, cwd=ROOT,
+                                         settings["prompts_config"],settings["parameters"],str(int(enabled))], env=env, cwd=ROOT,
                                         capture_output=True, text=True, timeout=60)
                 if result.returncode:
                     # Only import/config diagnostics are printed, no API requests are made.
@@ -209,7 +223,7 @@ def preflight(settings, check_imports=True, *, check_memory=True):
                 service = model_service_inventory(settings["models_config"])
             except (ValueError, OSError, TypeError, AttributeError, yaml.YAMLError) as exc:
                 errors.append(str(exc))
-        if check_memory and not errors and inventory is not None:
+        if enabled and check_memory and not errors and inventory is not None:
             try:
                 memory = freeze_memory(settings, inventory)
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -218,7 +232,7 @@ def preflight(settings, check_imports=True, *, check_memory=True):
                 inventory=inventory, databases=databases,
                 model_service=service, frozen_memory=memory,
                 runtime=settings,
-                method=METHOD,
+                method=method, memory_retrieval=enabled,
                 input_condition="simulated current tracks + map + BEV; no replay RGB",
                 limitations=["temporary borrowing is bounded by native-map geometry, observed traffic and predicted return timing",
                              "offline validation does not certify closed-loop driving"])
@@ -239,7 +253,8 @@ def build_command(settings, databases, output_dir):
                "interplan/planning/script/run_simulation.py"),
                "+simulation=default_interplan_benchmark", "scenario_filter=interplan10",
                "planner=ep_plan_interplan", "seed=0", "worker=sequential",
-               "experiment_name=ep_plan_full_qwen3_vl_32b", "output_dir=" + output.as_posix(),
+               ("experiment_name=ep_plan_full_qwen3_vl_32b" if settings.get("memory_retrieval", False)
+                else "experiment_name=ep_plan_no_memory_qwen3_vl_32b"), "output_dir=" + output.as_posix(),
                "hydra.searchpath=" + json.dumps(searches),
                "scenario_builder.db_files=" + json.dumps([Path(p).as_posix() for p in databases]),
                "+callback.ep_plan_cleanup={_target_:ep_driver_interplan.callback.EPPlanCleanupCallback}"]
@@ -332,6 +347,9 @@ print(json.dumps(dict(memory_source_snapshot_id=store.snapshot_id,memory_snapsho
 
 def inspect_model_participation(output_dir):
     """Report failed model participation separately from official driving scores."""
+    runtime = Path(output_dir) / "runtime_settings.json"
+    enabled = read_json(runtime).get("memory_retrieval", True) if runtime.is_file() else True
+    no_memory_scenes = 0
     keys = ("planning_steps", "fast_calls", "fast_valid_answers", "fast_failures",
             "reflection_triggers", "reflection_calls", "reflection_valid_answers",
             "reflection_failures", "reflection_accepted", "reflection_rejected",
@@ -364,6 +382,13 @@ def inspect_model_participation(output_dir):
             scenes.append(item)
             continue
         item["counts"] = {key: counts[key] for key in keys}
+        if not enabled:
+            if (payload.get("memory_retrieval") is False and payload.get("memory_snapshot_id") is None
+                    and payload.get("memory_writes") == 0 and counts["retrieval_calls"] == counts["retrieval_hits"] == 0
+                    and not (archive / "retrieval.jsonl").exists()):
+                no_memory_scenes += 1
+            else:
+                item["reasons"].append("no_memory_evidence_mismatch")
         for key in keys:
             totals[key] += counts[key]
         if counts["fast_valid_answers"] == 0:
@@ -380,8 +405,14 @@ def inspect_model_participation(output_dir):
             degraded.append(item)
         scenes.append(item)
     valid_decision_scenes = sum(item.get("counts", {}).get("fast_valid_answers", 0) > 0 for item in scenes)
+    all_decisions = len(scenes) == valid_decision_scenes == 80
+    no_memory_verified = (not enabled and len(scenes) == no_memory_scenes == 80
+                          and not (Path(output_dir) / "memory_snapshot").exists())
     return dict(scenario_archives=len(scenes), scenarios_with_valid_regular_answers=valid_decision_scenes,
-                full_method_activated=len(scenes) == 80 and valid_decision_scenes == 80,
+                method=method_for(enabled), memory_retrieval=enabled,
+                no_memory_verified=no_memory_verified if not enabled else None,
+                full_method_activated=enabled and all_decisions,
+                configured_method_activated=all_decisions and (enabled or no_memory_verified),
                 any_regular_model_answer_valid=totals["fast_valid_answers"] > 0,
                 reflection_was_triggered=totals["reflection_triggers"] > 0,
                 totals=totals, degraded_scenarios=degraded,
@@ -452,6 +483,8 @@ def inspect_result_files(output_dir, expected_tokens):
                 missing_scenarios=sorted(expected - set(names)),
                 unexpected_scenarios=sorted(set(names) - expected),
                 official_final=final, errors=errors, model_participation=participation,
+                configured_method_activated=participation["configured_method_activated"],
+                no_memory_verified=participation["no_memory_verified"],
                 full_method_activated=participation["full_method_activated"])
 
 
@@ -474,12 +507,7 @@ raise SystemExit(0 if result['complete'] else 2)
     return json.loads(result.stdout)
 
 
-def evaluate(settings, audit):
-    if not audit["ready"]:
-        raise ValueError("Preflight did not pass; no model or simulation was started")
-    output = Path(settings["output_dir"])
-    # An interrupted run is evidence. Never overwrite it or silently mix repetitions.
-    output.mkdir(parents=True, exist_ok=False)
+def _freeze_run_memory(settings, audit, output):
     try:
         memory = freeze_memory(settings, audit["inventory"], output / "memory_snapshot")
         if not memory.get("cache"):
@@ -491,27 +519,42 @@ def evaluate(settings, audit):
             complete=False, official_simulation_complete=False, stage="memory_validation",
             errors=[str(exc)], simulation_started=False), ensure_ascii=False, indent=2), encoding="utf-8")
         raise
-    audit = dict(audit, frozen_memory=memory)
+    return memory
+
+
+def evaluate(settings, audit):
+    enabled = settings["memory_retrieval"]
+    method = method_for(enabled)
+    if not audit["ready"] or audit.get("method", method) != method:
+        raise ValueError("Preflight did not pass for the requested method; no simulation was started")
+    output = Path(settings["output_dir"])
+    # An interrupted run is evidence. Never overwrite it or silently mix repetitions.
+    output.mkdir(parents=True, exist_ok=False)
+    memory = _freeze_run_memory(settings, audit, output) if enabled else None
+    audit = dict(audit, frozen_memory=memory, memory_retrieval=enabled)
     profile = dict(audit["official_profile"])
     profile["evaluation_base_tokens"] = audit["inventory"]["evaluation_base_tokens"]
     parameters = planning_parameters(read_json(settings["parameters"]), profile,
-                                     settings["dino_model"], settings["dino_device"],
+                                     settings.get("dino_model"), settings.get("dino_device", "cpu"),
+                                     memory_retrieval=enabled,
                                      debug_trajectories=settings.get("debug_trajectories", False))
     parameters["environment"] = dict(desired_speed_mps=settings["desired_speed_mps"])
     # Official execution must bind the actual tracker/motion model; never
     # silently fall back to the ideal numerical plant if metadata is lost.
     parameters["interplan"]["require_execution_model"] = True
-    parameters["interplan"].update({key: memory[key] for key in
-                                        ("memory_source_snapshot_id", "memory_snapshot_id")})
+    if enabled:
+        parameters["interplan"].update({key: memory[key] for key in
+                                       ("memory_source_snapshot_id", "memory_snapshot_id")})
     parameter_path = output / "planning_parameters.json"
     parameter_path.write_text(json.dumps(parameters, ensure_ascii=False, indent=2), encoding="utf-8")
     inputs = ("parameters", "models_config", "prompts_config")
-    frozen = dict(settings, method=METHOD, parameters=str(parameter_path), source_parameters=settings["parameters"],
-                  source_sha256=memory["source_sha256"],
+    frozen = dict(settings, method=method, parameters=str(parameter_path), source_parameters=settings["parameters"],
+                  source_sha256=memory["source_sha256"] if enabled else source_fingerprint(),
                   config_file_sha256={key: sha256_file(settings[key]) for key in inputs})
     frozen["frozen_parameters_sha256"] = sha256_file(parameter_path)
-    frozen["frozen_memory_cache"] = memory["cache"]
-    frozen["memory_runtime_mode"] = "run_shared"
+    if enabled:
+        frozen["frozen_memory_cache"] = memory["cache"]
+    frozen["memory_runtime_mode"] = "run_shared" if enabled else "disabled"
     settings_path = output / "runtime_settings.json"
     settings_path.write_text(json.dumps(frozen, ensure_ascii=False, indent=2), encoding="utf-8")
     command = build_command(settings, audit["databases"]["db_files"], output)
@@ -519,15 +562,18 @@ def evaluate(settings, audit):
                     source_sha256=frozen["source_sha256"],
                     official_metrics_modified=False, memory_write_enabled=False,
                     memory_runtime_policy=frozen["memory_runtime_mode"],
-                    method=METHOD, semantic_hz=1, internal_quality_is_official_score=False)
+                    method=method, semantic_hz=1, internal_quality_is_official_score=False)
     (output / "run_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     env = runtime_environment(settings)
     env.update(EP_INTERPLAN_PARAMETERS=str(parameter_path), EP_INTERPLAN_SETTINGS=str(settings_path),
                EP_INTERPLAN_NUMERICAL_PYTHON=settings["numerical_python"],
-               EP_INTERPLAN_MODELS=settings["models_config"], EP_INTERPLAN_MEMORY=settings["memory_read_dir"])
-    print("Running official 80 scenarios with seed=0; output:", output, flush=True)
+               EP_INTERPLAN_MODELS=settings["models_config"])
+    if enabled:
+        env["EP_INTERPLAN_MEMORY"] = settings["memory_read_dir"]
+    print(f"Running official 80 scenarios with seed=0, method={method}; output:", output, flush=True)
     completed = subprocess.run(command, cwd=ROOT, env=env)
     status = result_status(settings, output, env, audit["inventory"])
+    status.update(method=method, memory_retrieval=enabled)
     status["sdk_exit_code"] = completed.returncode
     if completed.returncode != 0:
         status["complete"] = False
@@ -547,9 +593,7 @@ def main(argv=None):
     try:
         settings = load_settings(args.config)
         settings["debug_trajectories"] = args.debug_trajectories
-        # evaluate authenticates the source library once and saves its actual
-        # runtime content. One run-scoped worker loads the snapshot once;
-        # each scenario gets fresh planning state using that resident memory.
+        # Evaluate freezes a library only if this run explicitly enables retrieval.
         audit = preflight(settings, check_memory=args.command == "check")
         if args.command == "check":
             print(json.dumps(audit, ensure_ascii=False, indent=2))

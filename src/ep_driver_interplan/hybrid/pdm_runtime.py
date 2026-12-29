@@ -107,7 +107,7 @@ class PDMRuntime:
             strategy_profile=primary.get('strategy'),regular_best_score=decision['q0'],
             reflection_triggered=decision['triggered'],reflection_suppressed=decision['suppressed'],
             reflection_reason=decision['reason'],reflection_adopted=decision['adopted'],
-            retrieved_memory_ids=[r['id'] for r in retrieval.records],
+            retrieval_called=decision['retrieved'], retrieved_memory_ids=[r['id'] for r in retrieval.records],
             reflection_parameters=redo.get('resolved_pdm_parameters'),parameters_adjusted=adjusted,
             reflection_best_pdm_score=redo.get('best_pdm_score'),reflection_best_score=decision['q1'],
             **_mpc_fields(first),**_mpc_fields(redo,'reflection_'),
