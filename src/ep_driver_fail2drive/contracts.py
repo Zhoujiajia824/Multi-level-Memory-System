@@ -10,8 +10,11 @@ import math
 from numbers import Real
 
 
+WORKER_VERSION = "fail2drive-numeric-worker-3.0"
+
+
 class ContractError(ValueError):
-    """Invalid adapter input; never silently converted into an emergency plan."""
+    """Invalid adapter input must be reported to the caller."""
 
 
 def finite(value, name):

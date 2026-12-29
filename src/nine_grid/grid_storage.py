@@ -16,6 +16,7 @@ from .configuration import (grid_distance_config, grid_metric_signature,
                             grid_observation_config, grid_observation_signature)
 
 GRID_STORAGE_VERSION = 'lane-eight-array-1.0'
+PARTIAL_ACCELERATION_STORAGE_VERSION = 'lane-eight-array-1.1'
 SLOTS = (('left_front', 'front', 'right_front'), ('left_side', 'ego', 'right_side'),
          ('left_rear', 'rear', 'right_rear'))
 KINDS = ('vehicle', 'bicycle', 'pedestrian', 'static_obstacle')
@@ -26,7 +27,8 @@ EVIDENCE_FIELDS = ('coverage', 'raw_coverage', 'unobserved_area_m2',
                    'region_area_m2', 'known_area_m2', 'clearance')
 _META_FIELDS = ('version', 'representation_version', 'valid', 'reason', 'invalid_state_ids',
                 'coordinates', 'distance_config', 'metric_signature', 'observation_config',
-                'observation_signature', 'role_range_m', 'assignment_protocol', 'assignment_parameters')
+                'observation_signature', 'role_range_m', 'assignment_protocol', 'assignment_parameters',
+                'unknown_acceleration_ids')
 _SLOT_META = ('reason', 'observation_reason', 'selected_candidate_id')
 _MOTION = (('position', slice(0, 2)), ('velocity', slice(2, 4)),
            ('acceleration', slice(4, 6)), ('heading', slice(6, 7)))
@@ -81,6 +83,11 @@ def _validate_metadata(meta, complete):
         _error('无效对象来源必须为字符串ID列表')
     if meta.get('valid') and meta.get('invalid_state_ids'):
         _error('存在无效对象时不能声明八向有效')
+    if 'unknown_acceleration_ids' in meta:
+        ids=meta['unknown_acceleration_ids']
+        if (not isinstance(ids,list) or not ids or any(not isinstance(value,str) or not value for value in ids)
+                or ids!=sorted(set(ids)) or meta.get('valid') is not False):
+            _error('未知加速度必须保留唯一有序对象ID并明确禁用八向距离通道')
     for key, validator, signature, signed in (
         ('distance_config', grid_distance_config, grid_metric_signature, 'metric_signature'),
         ('observation_config', grid_observation_config, grid_observation_signature, 'observation_signature')):
@@ -124,10 +131,13 @@ def _flag(value, nullable, name):
     return int(value)
 
 
-def _motion(row):
+def _motion(row,allow_missing_acceleration=False):
+    acceleration=row.get('acceleration')
+    acceleration=(np.zeros(2) if acceleration is None and allow_missing_acceleration
+                  else _vector(acceleration,2,'acceleration'))
     return np.concatenate((_vector(row.get('position'), 2, 'position'),
                            _vector(row.get('velocity'), 2, 'velocity'),
-                           _vector(row.get('acceleration'), 2, 'acceleration'),
+                           acceleration,
                            [_finite_number(row.get('heading'), 'heading')]))
 
 
@@ -158,6 +168,8 @@ def grid_to_arrays(grid):
     objects = grid['objects']
     if not isinstance(objects, list):
         _error('objects不是列表')
+    partial=bool(grid.get('unknown_acceleration_ids'))
+    if partial:base['storage_version']=np.array(PARTIAL_ACCELERATION_STORAGE_VERSION)
     by_id = {}
     for obj in objects:
         if not isinstance(obj, dict) or not isinstance(obj.get('id'), str) or not obj['id']:
@@ -167,10 +179,11 @@ def grid_to_arrays(grid):
             _error('对象类型或区域缺失')
         if len(set(obj['slots'])) != len(obj['slots']) or any(slot not in sum(SLOTS, ()) or slot == 'ego' for slot in obj['slots']):
             _error('对象区域非法或重复')
-        state = _motion(obj)
+        state = _motion(obj,partial)
         if identity in by_id:
             previous, previous_state = by_id[identity]
-            if previous['kind'] != obj['kind'] or not np.array_equal(previous_state, state):
+            if (previous['kind'] != obj['kind'] or not np.array_equal(previous_state, state)
+                    or (previous.get('acceleration') is None)!=(obj.get('acceleration') is None)):
                 _error('同ID跨格对象状态矛盾')
             previous['slots'] = sorted(set(previous['slots']) | set(obj['slots']))
         else:
@@ -222,25 +235,29 @@ def grid_to_arrays(grid):
                 if name == 'ego':
                     if slot.get('id') != ego_id:
                         _error('中心格自车ID不一致')
-                    expected = np.concatenate((np.zeros(4), _vector(ego.get('acceleration'), 2, '自车加速度'),
-                                               [_finite_number(ego.get('heading'), '自车朝向')]))
+                    expected = _motion(dict(position=[0.,0.],velocity=[0.,0.],
+                        acceleration=ego.get('acceleration'),heading=ego.get('heading')),partial)
+                    acceleration_missing=ego.get('acceleration') is None
                     base['object_index'][i, j] = -2
                 else:
                     identity = slot.get('id')
                     if identity not in by_id:
                         _error('格子引用不存在的对象')
                     obj, expected = by_id[identity]
+                    acceleration_missing=obj.get('acceleration') is None
                     if obj['kind'] != slot['kind'] or name not in obj['slots']:
                         _error('对象与格子的类别/成员不一致')
                     base['object_index'][i, j] = indices[identity]
                 motion = {}
                 for key, segment in _MOTION:
                     motion[key] = matrices[key][i][j]
-                values = _motion(motion)
-                if not np.array_equal(values, expected):
+                values = _motion(motion,partial)
+                if (not np.array_equal(values, expected)
+                        or (motion.get('acceleration') is None)!=acceleration_missing):
                     _error('矩阵与对象状态不一致')
                 base['values'][i, j] = values
                 base['value_valid'][i, j] = True
+                if acceleration_missing:base['value_valid'][i,j,4:6]=False
             else:
                 if name == 'ego' or slot.get('id') is not None or slot.get('kind') is not None:
                     _error('无对象格不得携带对象身份')
@@ -271,7 +288,8 @@ def _validate_arrays(arrays):
         _error('每个成员必须是无pickle的NumPy数组')
     if not _BASE_KEYS.issubset(arrays):
         _error('缺少存储协议/元数据')
-    if _scalar_text(arrays['storage_version'], 'storage_version') != GRID_STORAGE_VERSION:
+    storage_version=_scalar_text(arrays['storage_version'], 'storage_version')
+    if storage_version not in (GRID_STORAGE_VERSION,PARTIAL_ACCELERATION_STORAGE_VERSION):
         _error('不支持的存储版本')
     layout = np.asarray(arrays['layout'])
     if layout.shape != () or layout.dtype != np.dtype('uint8') or int(layout) not in (0, 1):
@@ -287,6 +305,11 @@ def _validate_arrays(arrays):
     if set(meta) - allowed:
         _error('元数据含未定义字段或重复数值状态')
     _validate_metadata(meta, bool(int(layout)))
+    partial=storage_version==PARTIAL_ACCELERATION_STORAGE_VERSION
+    if partial and ('unknown_acceleration_ids' not in meta or not int(layout)):
+        _error('1.1布局必须声明完整对象中缺失的加速度')
+    if not partial and 'unknown_acceleration_ids' in meta:
+        _error('1.0布局不能携带未支持的对象加速度缺失声明')
     if int(layout) == 0:
         if set(arrays) != _BASE_KEYS or meta['valid'] or set(meta) - set(_META_FIELDS):
             _error('无效诊断布局不得冒充完整有效八向')
@@ -322,8 +345,17 @@ def _validate_arrays(arrays):
     if np.any((flags[..., 0] < -1) | (flags[..., 0] > 1)) or np.any((flags[..., 1:] < 0) | (flags[..., 1:] > 1)):
         _error('格子标志越界')
     occupied = state == 0
-    if np.any(arrays['value_valid'] != occupied[..., None]):
+    expected_valid=np.repeat(occupied[...,None],7,axis=2)
+    if partial:
+        if np.any(arrays['value_valid'][...,4]!=arrays['value_valid'][...,5]):
+            _error('未知加速度的两个分量必须共同缺失')
+        if np.any(arrays['value_valid'][...,4:6] & ~occupied[...,None]):
+            _error('无对象格不能携带已知加速度')
+        expected_valid[...,4:6]=arrays['value_valid'][...,4:6]
+    if np.any(arrays['value_valid'] != expected_valid):
         _error('连续数值掩码与区域状态不一致')
+    if np.any(arrays['values'][~arrays['value_valid']]!=0):
+        _error('未知连续分量不能携带隐藏数值')
     if np.any(arrays['values'][~occupied] != 0) or np.any(kind[~occupied] != -1) or np.any(index[~occupied] != -1):
         _error('无对象格含隐藏状态')
     if np.any(kind[occupied] < 0) or not occupied[1, 1] or index[1, 1] != -2 or np.any(arrays['values'][1, 1, :4] != 0):
@@ -335,9 +367,16 @@ def _validate_arrays(arrays):
         _error('格子对象索引越界')
     if set(index[surrounding].tolist()) != set(range(len(ids))):
         _error('存在没有占格的对象')
+    if partial:
+        unknown_ids=sorted({meta['ego_id'] if index[i,j]==-2 else ids[index[i,j]]
+            for i,j in zip(*np.nonzero(occupied & ~arrays['value_valid'][...,4]))})
+        if unknown_ids!=meta['unknown_acceleration_ids']:
+            _error('加速度未知对象ID与有效掩码不一致')
     for i in range(len(ids)):
         cells = index == i
-        if not np.all(arrays['values'][cells] == arrays['values'][cells][0]) or not np.all(kind[cells] == kind[cells][0]):
+        if (not np.all(arrays['values'][cells] == arrays['values'][cells][0])
+                or not np.all(arrays['value_valid'][cells]==arrays['value_valid'][cells][0])
+                or not np.all(kind[cells] == kind[cells][0])):
             _error('同一对象跨格状态矛盾')
     present, valid, evidence = (np.asarray(arrays[k]) for k in ('evidence_present', 'evidence_valid', 'slot_evidence'))
     if np.any(valid & ~present) or np.any(evidence[~valid] != 0) or np.any(evidence[valid] < 0):
@@ -404,7 +443,8 @@ def grid_from_arrays(arrays):
                 motion = {}
                 for key, segment in _MOTION:
                     values = arrays['values'][i, j, segment]
-                    motion[key] = float(values[0]) if key == 'heading' else values.tolist()
+                    motion[key] = (None if key=='acceleration' and not arrays['value_valid'][i,j,segment].all()
+                                   else float(values[0]) if key == 'heading' else values.tolist())
                     grid['matrices'][key][i][j] = motion[key]
                 if index == -2:
                     grid['ego'] = {'id': meta['ego_id'], 'velocity': arrays['ego_velocity'].tolist(),

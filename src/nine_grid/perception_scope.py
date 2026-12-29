@@ -17,8 +17,16 @@ from .geometry import actor_shape, ego_to_world, world_to_ego
 from .object_scope import select_scope_objects
 
 
-VERSION = 'lane-plus-bev-dynamic-perception-1.0'
+VERSION = 'lane-plus-bev-dynamic-perception-1.1'
 DYNAMIC_KINDS = ('vehicle', 'bicycle', 'pedestrian')
+
+
+def observed_mobile_obstacle(scene,actor):
+    """A current native animal remains an obstacle, never a synthetic pedestrian."""
+    record=scene.diagnostics.get('mobile_obstacle_observations',{}).get(actor.id,{})
+    return bool(actor.kind=='static_obstacle' and record.get('frame_id')==scene.frame_id
+        and record.get('time')==scene.time and record.get('source')=='current_public_native_actor_type'
+        and str(record.get('native_type_id','')).startswith('walker.animal.'))
 # 与既有BEV绘制逐像素一致。配置文件的其它bev取值此前没有改变实际图像。
 BEV_VIEWPORT = dict(front_m=70., rear_m=30., left_m=25., right_m=25.,
                     width_px=500, height_px=1000, meters_per_pixel=.1,
@@ -51,11 +59,14 @@ def bev_viewport_polygon(ego):
 def _selected_signature(scene, actors):
     """验证已筛选冻结帧再次使用时，状态和车道几何没有被原地改变。"""
     def entity(actor):
-        return dict(id=actor.id, kind=actor.kind, position=actor.position,
+        value=dict(id=actor.id, kind=actor.kind, position=actor.position,
                     velocity=actor.velocity, acceleration=actor.acceleration,
                     heading=actor.heading, length=actor.length, width=actor.width,
                     radius=actor.radius, visible=bool(actor.visible), lane_id=actor.lane_id,
                     history=actor.history)
+        if actor.kinematic_observation is not None:
+            value['kinematic_observation']=actor.kinematic_observation
+        return value
 
     def numeric(value):
         if isinstance(value, np.ndarray):
@@ -72,6 +83,9 @@ def _selected_signature(scene, actors):
                              boundaries=lane.boundaries)
                         for lane in sorted(scene.lanes, key=lambda a: a.id)],
                  route=scene.route, route_lane_ids=scene.route_lane_ids)
+    mobile={actor.id:scene.diagnostics['mobile_obstacle_observations'][actor.id]
+        for actor in actors if observed_mobile_obstacle(scene,actor)}
+    if mobile:value['mobile_obstacle_observations']=mobile
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
                      allow_nan=False, default=numeric).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()
@@ -116,7 +130,8 @@ def select_perception_objects(scene, config=None):
     viewport = bev_viewport_polygon(scene.ego)
     dynamic_ids = set()
     for actor in scene.actors:
-        if actor.id == scene.ego.id or not actor.visible or actor.kind not in DYNAMIC_KINDS:
+        if (actor.id == scene.ego.id or not actor.visible
+                or (actor.kind not in DYNAMIC_KINDS and not observed_mobile_obstacle(scene,actor))):
             continue
         # 行人绘图使用24段圆周，保持边缘部分可见准入与实际BEV相同。
         body = (Point(actor.position).buffer(actor.radius or actor.width/2, quad_segs=24)

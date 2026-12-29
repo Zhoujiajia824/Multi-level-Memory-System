@@ -147,6 +147,8 @@ def validate_grid_schema(grid):
         if not isinstance(grid,dict) or grid.get('version')!=FEATURE_VERSION or grid.get('representation_version')!=GRID_REPRESENTATION_VERSION:
             return ['八向表示版本不匹配或缺失']
         if grid.get('valid') is not True:
+            if grid.get('unknown_acceleration_ids'):
+                return ['acceleration_unknown：当前对象加速度未观测，八向距离通道不计算']
             return ['八向投影无效']
         for key,validator,signature,signed in (
             ('distance_config',grid_distance_config,grid_metric_signature,'metric_signature'),
@@ -455,6 +457,9 @@ def retrieve(query:Representations,records,snapshot_id='',config=None)->Retrieva
         return result
     if not valid_dino_signature(query.dino_signature):
         return finish('查询没有有效DINO权重指纹')
+    query_feature_version=(query.grid.get('version') if isinstance(query.grid,dict) else None)
+    if isinstance(query_feature_version,str) and query_feature_version!=FEATURE_VERSION:
+        return finish('查询特征输入范围版本不兼容')
     # 同一经验只选择最高修订；冲突副本拒绝，不依赖遍历顺序。
     groups={}
     for record in records:
@@ -481,13 +486,20 @@ def retrieve(query:Representations,records,snapshot_id='',config=None)->Retrieva
             diag['reason']='经验未启用或同一身份存在冲突副本';continue
         if not isinstance(reps,Representations) or reps.version!=query.version:
             diag['reason']='经验表示未加载或接口版本不兼容';continue
+        stored_grid=reps.grid if isinstance(reps.grid,dict) else {}
+        declared_versions=([record['feature_version']] if 'feature_version' in record else [])
+        if isinstance(stored_grid.get('version'),str):declared_versions.append(stored_grid['version'])
+        if any(value!=FEATURE_VERSION for value in declared_versions):
+            # Scope changes affect the BEV/OCC population too. An explicitly
+            # old input protocol cannot borrow their independent eligibility.
+            # A merely invalid/missing grid still affects only its own channel.
+            diag['reason']='经验特征输入范围版本不兼容';continue
         if not valid_dino_signature(reps.dino_signature) or reps.dino_signature!=query.dino_signature:
             diag['reason']='DINO权重指纹不兼容或缺失';continue
         try:
             occ_signature=occupancy_metric_signature(reps.occupancy_config) if reps.occupancy_config else None
         except (ValueError,TypeError):
             occ_signature=None
-        stored_grid=reps.grid if isinstance(reps.grid,dict) else {}
         diag['versions']=dict(diagnostics['versions'],dino_signature=reps.dino_signature,
             grid_metric_signature=stored_grid.get('metric_signature'),
             grid_observation_signature=stored_grid.get('observation_signature'),

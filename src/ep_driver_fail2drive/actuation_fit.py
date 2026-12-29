@@ -131,6 +131,9 @@ def fit_actuation_candidate(records, *, calibration_id):
     diagnostics = {"reasons": [], "excluded_samples": {}, "monitoring_coverage": False,
                    "startup_pending": True, "moving_steering_pending": True,
                    "minimum_moving_speed_mps": MIN_MOVING_SPEED_MPS, "settle_samples": SETTLE_SAMPLES,
+                   "input_support_requirements": {"moving_samples_per_block": MIN_REGIME_SAMPLES,
+                                                  "separate_blocks_per_level": 2,
+                                                  "minimum_constant_input_observations": SETTLE_SAMPLES-1+MIN_REGIME_SAMPLES},
                    "fit_policy_version": FIT_POLICY_VERSION, "candidate_checks_passed": False,
                    "quality_limits": {"fit_rmse_mps2": MAX_FIT_RMSE_MPS2,
                                       "group_rmse_mps2": MAX_GROUP_RMSE_MPS2},
@@ -175,9 +178,11 @@ def fit_actuation_candidate(records, *, calibration_id):
                     raise ContractError("journal does not use an integer fixed world frequency")
                 estimator = CausalFeedback(hz)
                 if row.get("probe_protocol") is not None:
-                    from .calibration_protocols import validate_probe_protocol, DEFAULT_PROBE_PROFILE
+                    from .calibration_protocols import validate_probe_protocol, IDENTIFICATION_PROFILES
                     declaration = validate_probe_protocol(row["probe_protocol"], world_hz=hz)
-                    new_profile = declaration["profile"] == DEFAULT_PROBE_PROFILE
+                    # A new capture default must not reinterpret sealed older
+                    # identification runs as legacy or change their fit domain.
+                    new_profile = declaration["profile"] in IDENTIFICATION_PROFILES
                     if new_profile:
                         fit_minimum, fit_maximum = declaration["identification_speed_range_mps"]
                 diagnostics.update(probe_profile=declaration["profile"] if declaration else "legacy_unversioned",
@@ -346,13 +351,17 @@ def fit_actuation_candidate(records, *, calibration_id):
             mask = np.asarray([abs(s[1]-level["throttle"]) <= 1e-6 and abs(s[2]-level["brake"]) <= 1e-6
                                for s in samples])
             ids = list(dict.fromkeys(block_ids[index] for index in np.flatnonzero(mask)))
-            qualified = [block for block in ids if sum(mask[index] and block_ids[index] == block
-                                                     for index in range(len(samples))) >= MIN_REGIME_SAMPLES]
+            block_counts = [{"control_block": block,
+                             "moving_samples": sum(bool(mask[index]) and block_ids[index] == block
+                                                   for index in range(len(samples)))} for block in ids]
+            qualified = [item["control_block"] for item in block_counts if item["moving_samples"] >= MIN_REGIME_SAMPLES]
             support = {"level": number, **level, "samples": int(mask.sum()), "control_blocks": ids,
-                       "qualified_control_blocks": qualified}
+                       "qualified_control_blocks": qualified, "block_sample_counts": block_counts,
+                       "required_samples_per_block": MIN_REGIME_SAMPLES}
             level_support.append(support)
             if len(qualified) < 2 or not ids or ids[-1] not in qualified:
-                reasons.append(f"input level {number} requires two separate physical control blocks with at least eight moving samples, including its last block")
+                observed = ", ".join(f"{item['control_block']}:{item['moving_samples']}" for item in block_counts) or "none"
+                reasons.append(f"input level {number} requires two separate physical control blocks with at least eight moving samples, including its last block; observed block:moving_samples = {observed}")
             elif ids:
                 held_blocks.append(ids[-1])
         validation["control_levels"] = level_support

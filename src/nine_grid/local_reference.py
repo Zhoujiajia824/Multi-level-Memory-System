@@ -1,4 +1,4 @@
-"""导航之外的局部几何参考；候选筛选不替代 MPC 的物理验收。"""
+"""导航之外的局部几何参考；参考筛选与MPC物理约束分开处理。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,6 +11,7 @@ from shapely.geometry import LineString, Point, Polygon
 from .geometry import (actor_shape, clean_polyline, polyline_lengths,
                        project_polyline, sample_polyline, wrap_angle)
 from .quintic_reference import quintic_offsets, initial_lateral_state, spatial_samples
+from .lane_roles import trace_lane, borrow_navigation_source
 
 
 DEFAULTS = {
@@ -39,6 +40,7 @@ class LocalReferenceManager:
     """一个几何候选进入同一个 MPC；车道变换过程跨模型帧保持。"""
 
     def __init__(self, config):
+        self.config=deepcopy(config)
         self.p = {**DEFAULTS, **config.get("local_reference", {})}
         self.state = {"phase": "keep", "revision": 0, "source_lane_id": None,
                       "target_lane_id": None, "path": None, "selected_source": "navigation",
@@ -46,7 +48,7 @@ class LocalReferenceManager:
                       "last_completed_at": None, "last_cancelled_at": None,
                       "last_candidate_time": None,
                       "candidate_diagnostics": [], "keep_path": None,
-                      "keep_lane_id": None}
+                      "keep_lane_id": None,"finite_opposing_borrow":None}
 
     def export_state(self):
         """供原帧重放与求解失败回滚使用；不包含平台对象。"""
@@ -67,6 +69,9 @@ class LocalReferenceManager:
         return parts[0] if len(parts) == 2 else str(lane_id)
 
     def _lane(self, scene, lanes):
+        borrowed=borrow_navigation_source(scene)
+        if borrowed is not None:
+            return lanes[borrowed['source_lane_id']]
         # 已完成换道时优先使用实际几何所在车道，不等待平台稳定标签更新。
         def distance(lane):
             if lane is None:return None
@@ -108,20 +113,24 @@ class LocalReferenceManager:
             return min(candidates, key=lambda item: item[0])[1]
         return lanes.get(scene.ego.lane_id)
 
-    def _continuation(self, scene, lane, lanes):
-        """只沿导航声明的有序道路分支，不能从 successors 任挑一个出口。"""
-        if lane.id in scene.route_lane_ids:
-            # 平台导航已处理路口/环岛入口出口的几何连接。重新拼原始车道中心
-            # 会丢掉连接曲线，甚至因端点间隙提前截断，使车停在入口或出口前。
-            # 邻道不在导航序列时仍使用下方拓扑核验，不能强行拉回旧车道。
-            return clean_polyline(scene.route).copy()
-        path = np.asarray(lane.center, float).copy()
+    def _continuation_lanes(self, scene, lane, lanes):
+        """Native polygon owners of this candidate's declared forward branch.
+
+        This is a legal-corridor membership set, not the union of every road
+        visible in the map. Preserve the same neighbour successor selection
+        used by the existing continuation geometry.
+        """
+        if self._opposing(scene,lane):
+            trace=trace_lane(scene,lane.id,back_m=20.,front_m=self.p['lookahead_m'],
+                             center_role=False,travel_direction=-1)
+            return [lanes[key] for key in trace['lane_ids']] if trace is not None else [lane]
+        result=[lane]
         ordered = scene.route_lane_ids
         own_segment = self._segment(lane.id)
-        index = next((i for i, key in enumerate(ordered)
-                      if self._segment(key) == own_segment), None)
+        index = (ordered.index(lane.id) if lane.id in ordered else
+                 next((i for i,key in enumerate(ordered) if self._segment(key)==own_segment),None))
         if index is None:
-            return path
+            return result
         current = lane
         for key in ordered[index+1:]:
             intended = lanes.get(key)
@@ -129,7 +138,7 @@ class LocalReferenceManager:
                 break
             segment = self._segment(key)
             allowed = [lanes[k] for k in current.successors if k in lanes
-                       and self._segment(k) == segment]
+                       and (k==key if lane.id in ordered else self._segment(k)==segment)]
             if not allowed:
                 break
             end_heading = project_polyline(current.center[-1], current.center)[2]
@@ -141,9 +150,30 @@ class LocalReferenceManager:
             gap = float(np.linalg.norm(current.center[-1]-chosen.center[0]))
             if gap > max(3., .8*max(current.width, chosen.width)):
                 break
-            path = np.vstack((path, chosen.center))
+            result.append(chosen)
             current = chosen
-        return clean_polyline(path)
+        return result
+
+    def _continuation(self, scene, lane, lanes):
+        """只沿导航声明的有序道路分支，不能从 successors 任挑一个出口。"""
+        if self._opposing(scene,lane):
+            trace=trace_lane(scene,lane.id,back_m=20.,front_m=self.p['lookahead_m'],
+                             center_role=False,travel_direction=-1)
+            if trace is None:raise ValueError('对向借道缺少原生反向拓扑几何')
+            return trace['points'].copy()
+        if lane.id in scene.route_lane_ids:
+            # 平台导航已处理路口/环岛入口出口的几何连接。重新拼原始车道中心
+            # 会丢掉连接曲线，甚至因端点间隙提前截断，使车停在入口或出口前。
+            # 邻道不在导航序列时仍使用下方拓扑核验，不能强行拉回旧车道。
+            return clean_polyline(scene.route).copy()
+        return clean_polyline(np.vstack([part.center for part in self._continuation_lanes(scene,lane,lanes)]))
+
+    @staticmethod
+    def _opposing(scene,lane):
+        native=project_polyline(scene.ego.position,lane.center)[2]
+        forward=project_polyline(scene.ego.position,scene.route,
+            previous_s=scene.diagnostics.get('route_s'),heading=scene.ego.heading)[2]
+        return bool(np.cos(native-forward)<=-.5)
 
     def _navigation_compatible(self, scene, source, target, lanes):
         if self._segment(source.id) != self._segment(target.id):
@@ -182,6 +212,9 @@ class LocalReferenceManager:
     def _legal(self, scene, source, target, lanes):
         if target.id not in (source.left, source.right):
             return "不是同向相邻车道"
+        if np.cos(project_polyline(scene.ego.position,target.center)[2]
+                  -project_polyline(scene.ego.position,source.center)[2])<=0:
+            return "永久换道不支持对向车道"
         if not self._shared_crossable(source, target, scene.ego.position):
             return "共享边界不可跨越或权限缺失"
         if not self._navigation_compatible(scene, source, target, lanes):
@@ -190,6 +223,31 @@ class LocalReferenceManager:
         distance = polyline_lengths(target.center)[-1]-project_polyline(scene.ego.position, target.center)[0]
         if distance < max(self.p["blend_min_m"], speed*self.p["blend_time_s"])+8.:
             return "目标车道剩余长度不足"
+        return None
+
+    def _legal_local_pass_target(self, scene, source, target, lanes):
+        """A finite pass-through target is not a permanent lane assignment.
+
+        A neighbour with another remote successor is usable only while the
+        source still supports the original navigation. The goal validator
+        must additionally certify a finite, legal return before that fork.
+        Permanent lane-change selection continues to use ``_legal``.
+        """
+        if target.id not in (source.left,source.right):
+            return "不是当前相邻车道"
+        if not self._shared_crossable(source,target,scene.ego.position):
+            return "共享边界不可跨越或权限缺失"
+        source_h=project_polyline(scene.ego.position,source.center)[2]
+        target_h=project_polyline(scene.ego.position,target.center)[2]
+        if np.cos(target_h-source_h)<=0:
+            from .object_scope import adjacent_road_evidence
+            side='left' if source.left==target.id else 'right'
+            evidence=adjacent_road_evidence(scene,source,lanes,side)
+            if evidence.get('borrow_mode')!='finite_opposing_borrow' or not evidence.get('crossable'):
+                return '对向有限借道权限或归道几何不足：'+evidence['reason']
+        if (not self._navigation_compatible(scene,source,target,lanes)
+                and not self._navigation_compatible(scene,source,source,lanes)):
+            return "临时通行后无法返回既有导航"
         return None
 
     def _navigation_change_needed(self, scene, source, target, lanes):
@@ -214,18 +272,22 @@ class LocalReferenceManager:
 
     def _traffic(self, scene, predictions, lane, check_future=True):
         """可见当前净距及 EKF 未来占道检查，仅决定候选是否值得求解。"""
-        ego_s, _, heading = project_polyline(scene.ego.position, lane.center)
+        bank={item.id:item for item in scene.lanes}
+        opposing=self._opposing(scene,lane)
+        lane_center=self._continuation(scene,lane,bank) if opposing else lane.center
+        ego_s, _, heading = project_polyline(scene.ego.position, lane_center)
         tangent = np.array([np.cos(heading), np.sin(heading)])
         ego_speed = max(0., float(scene.ego.velocity @ tangent))
         desired = float(scene.rules.get("desired_speed", ego_speed))
         front = None; rear = None; rejection = None; predicted_gap = float("inf")
-        lane_polygon = Polygon(lane.polygon)
+        lane_polygon = (unary_union([Polygon(part.polygon) for part in self._continuation_lanes(scene,lane,bank)])
+                        if opposing else Polygon(lane.polygon))
         for actor in scene.actors:
             if not actor.visible:
                 continue
             if not actor_shape(actor).intersects(lane_polygon):
                 continue
-            other_s = project_polyline(actor.position, lane.center, previous_s=ego_s,
+            other_s = project_polyline(actor.position, lane_center, previous_s=ego_s,
                                       window=self.p["lookahead_m"]+self.p["rear_gap_m"])[0]
             projected_half = (abs(np.cos(actor.heading-heading))*actor.length
                               + abs(np.sin(actor.heading-heading))*actor.width)/2
@@ -258,7 +320,7 @@ class LocalReferenceManager:
             if not len(rows):
                 continue
             other_s, lateral, tangent_heading = project_polyline(
-                rows[:, :2], lane.center, previous_s=ego_s,
+                rows[:, :2], lane_center, previous_s=ego_s,
                 window=self.p["lookahead_m"]+self.p["rear_gap_m"])
             angle = rows[:, 2]-tangent_heading
             if actor.kind == "pedestrian":
@@ -267,7 +329,7 @@ class LocalReferenceManager:
             else:
                 half_long = (abs(np.cos(angle))*actor.length+abs(np.sin(angle))*actor.width)/2
                 half_lateral = (abs(np.cos(angle))*actor.width+abs(np.sin(angle))*actor.length)/2
-            # 批量投影的包围投影只做保守筛选；真正车体交叠仍由同一MPC逐时验收。
+            # 批量投影的包围投影只做保守筛选；真实车体几何逐时进入MPC避碰约束。
             occupied = abs(lateral)<=lane.width/2+half_lateral
             signed_gap = other_s-(ego_s+ego_speed*times[mask])
             gaps = abs(signed_gap)-half_long-scene.ego.length/2
@@ -292,7 +354,7 @@ class LocalReferenceManager:
     def _path(self, scene, source, target, lanes):
         """五次分段横向插值，终端沿目标中心线延伸，不指定到达时刻。"""
         reference = self._continuation(scene, source, lanes)
-        if target is source:
+        if target is source and borrow_navigation_source(scene) is None:
             # 普通循道沿已连接的导航中心线。按瞬时转角再生成长距离五次
             # “归中”会把入弯时的曲率差放大成外鼓路径，甚至指向出口实线。
             # 实际初始偏差由 MPC 的恢复包络处理，jerk/转角速率保持控制连续。
@@ -336,10 +398,99 @@ class LocalReferenceManager:
         offsets[after] = target_d[after]
         return clean_polyline(base+normals*offsets[:, None])
 
-    def _road_ok(self, scene, path):
+    def _finite_borrow_path(self,scene,source,target,lanes):
+        """Existing C2 pass/return geometry, proposed to the same MPC only."""
+        from .goals import build_goal_reference,validate_local_goal,goal_seed_path
+        reference=build_goal_reference(scene,self.config)
+        line=np.asarray(reference['points'],float)
+        distance=max(self.p['blend_min_m'],float(np.linalg.norm(scene.ego.velocity))*self.p['blend_time_s'])
+        station=reference['s_ego_m']+distance
+        base=sample_polyline(line,station)
+        heading=project_polyline(base,line,previous_s=station,window=5.)[2]
+        target_line=self._continuation(scene,target,lanes)
+        foot=sample_polyline(target_line,project_polyline(base,target_line)[0])
+        lateral=float((foot-base)@np.array([-np.sin(heading),np.cos(heading)]))
+        goal=validate_local_goal(scene,reference,dict(delta_s_m=float(distance),d_m=lateral))
+        return goal_seed_path(scene,goal),goal['goal_reference']['local_pass_navigation_return']
+
+    def _body_profile(self,scene,path,steering_abs_max_rad=None):
+        """Body yaw on the unchanged center curve, bound to the real source.
+
+        Explicit center-bicycle geometry has course chi=psi+beta. Its inverse
+        along any spatial parameter q is dpsi/dq=(y'cos(psi)-x'sin(psi))/lr.
+        This computes geometry only: no time, speed command or control is
+        issued. The C2 interpolant retains every existing center sample and
+        uses the same explicit initial-course convention as the connector.
+        """
+        if scene.ego.wheelbase_m is None and scene.ego.rear_axle_to_center_m is None:
+            return np.asarray(path,float),None,{'method':'legacy_path_tangent_body_assumption'}
+        from scipy.interpolate import CubicSpline
+        from scipy.integrate import solve_ivp
+        from .realtime_solver import bicycle_geometry
+        wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
+        points=np.asarray(path,float)
+        if points.ndim!=2 or points.shape[1]!=2 or len(points)<2 or not np.isfinite(points).all():
+            raise ValueError('车体姿态参考需要有限的二维中心路径')
+        distance=np.linalg.norm(points-scene.ego.position,axis=1);source=int(np.argmin(distance))
+        if distance[source]>1e-7:
+            raise ValueError('车体姿态参考缺少精确当前源位置锚点')
+        # Behind-source Taylor points support projection only. They are not
+        # a fictional driven history and cannot reject a future candidate.
+        points=points[source:];arc=polyline_lengths(points)
+        if len(points)<2 or np.any(np.diff(arc)<=1e-8):
+            raise ValueError('当前源之后的车体姿态参考不足或含重复中心点')
+        speed=float(np.linalg.norm(scene.ego.velocity))
+        course=(float(np.arctan2(scene.ego.velocity[1],scene.ego.velocity[0]))
+                if speed>.3 else float(scene.ego.heading))
+        local=points-points[0]
+        endpoint=CubicSpline(arc,local,axis=0)(arc[-1],1)
+        curve=CubicSpline(arc,local,axis=0,
+            bc_type=((1,np.array([np.cos(course),np.sin(course)])),(1,endpoint)))
+        def derivative(q,yaw):
+            x,y=curve(q,1)
+            return [(y*np.cos(yaw[0])-x*np.sin(yaw[0]))/rear]
+        result=solve_ivp(derivative,(0.,float(arc[-1])),[float(scene.ego.heading)],
+                         t_eval=arc,rtol=1e-9,atol=1e-11,max_step=.25)
+        if not result.success or result.y.shape!=(1,len(points)) or not np.isfinite(result.y).all():
+            raise ValueError('几何中心自行车车体姿态积分失败')
+        headings=result.y[0];headings[0]=scene.ego.heading
+        tangent=curve(arc,1);chi=np.arctan2(tangent[:,1],tangent[:,0])
+        beta=wrap_angle(chi-headings)
+        if np.any(np.cos(beta)<=0.) or np.any(np.linalg.norm(tangent,axis=1)<=1e-8):
+            raise ValueError('中心连接不满足前向自行车运动学')
+        steering=np.arctan(wheelbase/rear*np.tan(beta))
+        limit=float(self.config.get('mpc',{}).get('steering_abs_max_rad',.6)
+                    if steering_abs_max_rad is None else steering_abs_max_rad)
+        if not np.isfinite(limit) or not 0.<limit<np.pi/2:
+            raise ValueError('车体姿态参考缺少有效物理转角边界')
+        profile={'method':'source_bound_geometric_center_bicycle_inverse-1.0',
+            'wheelbase_m':wheelbase,'rear_axle_to_center_m':rear,
+            'source_heading_rad':float(headings[0]),'source_course_rad':course,
+            'source_heading_error_rad':float(headings[0]-scene.ego.heading),
+            'source_position_error_m':float(distance[source]),'past_projection_points_excluded':source,
+            'center_samples_changed':False,'reference_parameter':'center_polyline_arc_m',
+            'interpolation':'C2_through_unchanged_samples;explicit_source_course;not_a_body_heading_chord',
+            'required_steering_abs_max_rad':float(np.abs(steering).max()),
+            'declared_steering_abs_max_rad':limit,
+            'steering_supported':bool(np.all(np.abs(steering)<=limit+1e-8)),
+            'kinematic_sample_spacing_max_m':float(np.diff(arc).max()),
+            'beta_rad':beta,'required_steering_rad':steering}
+        return points,headings,profile
+
+    def _road_ok(self, scene, path,*,steering_abs_max_rad=None):
         if len(path)<2:
             return False
-        headings = np.arctan2(np.gradient(path[:, 1]), np.gradient(path[:, 0]))
+        try:
+            path,headings,profile=self._body_profile(scene,path,steering_abs_max_rad)
+        except ValueError as error:
+            self.last_road_check={'valid':False,'reason':str(error)}
+            return False
+        self.last_road_check={'body_profile':profile,'valid':False}
+        if profile.get('steering_supported') is False:
+            self.last_road_check['reason']='中心连接所需物理转角超过声明边界'
+            return False
+        if headings is None:
+            headings = np.arctan2(np.gradient(path[:, 1]), np.gradient(path[:, 0]))
         # 批量使用完整矩形；只扫描局部包围盒内的实线，避免身体×全地图循环。
         indices = np.arange(0, len(path), max(1, int(2./self.p["sample_m"])))
         positions = path[indices]; angles = headings[indices]
@@ -352,6 +503,7 @@ class LocalReferenceManager:
                             positions[:, 1, None]+s*local[:, 0]+c*local[:, 1]), axis=-1)
         bodies = polygons(corners)
         if not np.all(covers(scene.drivable.buffer(self.p["geometry_margin_m"]), bodies)):
+            self.last_road_check['reason']='当前源或未来连接的完整车体超出合法道路'
             return False
         lo = np.min(corners, axis=(0, 1)); hi = np.max(corners, axis=(0, 1))
         lines = []
@@ -364,7 +516,9 @@ class LocalReferenceManager:
                     continue
                 lines.append(LineString(points))
         if lines and np.any(intersects(unary_union(lines), bodies)):
+            self.last_road_check['reason']='当前源或未来连接的完整车体跨不可越边界'
             return False
+        self.last_road_check.update(valid=True,reason='source_and_future_body_geometry_supported')
         return True
 
     def select(self, scene, predictions):
@@ -385,11 +539,17 @@ class LocalReferenceManager:
             target = lanes.get(self.state["target_lane_id"])
             source = lanes.get(self.state["source_lane_id"])
             if target is not None and source is not None:
-                _, d, tangent = project_polyline(scene.ego.position, target.center)
+                finite_borrow=self.state.get('finite_opposing_borrow')
+                completion_lane=source if finite_borrow else target
+                progress,d,tangent=project_polyline(scene.ego.position,completion_lane.center)
                 lateral_speed = abs(float(scene.ego.velocity @ np.array([-np.sin(tangent), np.cos(tangent)])))
                 complete = (abs(d)<=self.p["complete_lateral_m"]
                             and abs(float(wrap_angle(scene.ego.heading-tangent)))<=self.p["complete_heading_rad"]
                             and lateral_speed<=self.p["complete_lateral_speed_mps"])
+                if finite_borrow:
+                    progress=project_polyline(scene.ego.position,scene.route,
+                        previous_s=scene.diagnostics.get('route_s'),heading=scene.ego.heading)[0]
+                    complete &= progress>=finite_borrow['return_end_s_m']
                 if complete:
                     if self.state["complete_since"] is None:
                         self.state["complete_since"] = float(scene.time)
@@ -419,6 +579,10 @@ class LocalReferenceManager:
                             else self._path(scene, source, target, lanes))
                     self.state["path"] = path.tolist()
                     if self.state["phase"] == "complete":
+                        if finite_borrow:
+                            self.state['target_lane_id']=source.id
+                            self.state['finite_opposing_borrow']=None
+                            target=source
                         path = self._path(scene, target, target, lanes)
                         self.state["path"] = path.tolist()
                     return self._result(path, candidates, started, event)
@@ -447,6 +611,7 @@ class LocalReferenceManager:
         self.state["keep_path"] = path.tolist()
         self.state["keep_lane_id"] = current.id
         selected = current
+        selected_borrow=None
         chosen_source = "navigation"
         can_change = (self.state["last_completed_at"] is None
                       or scene.time-self.state["last_completed_at"]>=self.p["dwell_s"])
@@ -464,8 +629,10 @@ class LocalReferenceManager:
                 if key not in lanes:
                     continue
                 lane = lanes[key]
-                reason = self._legal(scene, current, lane, lanes)
-                navigation_required=self._navigation_change_needed(scene,current,lane,lanes)
+                finite_borrow=self._opposing(scene,lane)
+                reason = (self._legal_local_pass_target(scene,current,lane,lanes) if finite_borrow else
+                          self._legal(scene, current, lane, lanes))
+                navigation_required=not finite_borrow and self._navigation_change_needed(scene,current,lane,lanes)
                 reason = reason or self._right_overtake_reason(scene, current, lane, lanes, own_traffic)
                 traffic = (self._traffic(scene, predictions, lane) if reason is None else
                            {"front": None, "rear": None, "estimated_speed_mps": 0.,
@@ -477,18 +644,28 @@ class LocalReferenceManager:
                 priority = (3 if navigation_required else 2 if gain > self.p['minimum_gain_mps']+1e-9
                             else 1 if keep_right else 0)
                 item = {"lane_id": key, "source": "base", **traffic, "gain_mps": float(gain),
-                        "navigation_required":navigation_required, "keep_right": keep_right}
+                        "navigation_required":navigation_required, "keep_right": keep_right,
+                        "finite_opposing_borrow":finite_borrow,"native_lane_direction_unchanged":True}
                 item["rejection"] = reason or traffic["rejection"]
                 proposed = None
                 preferred = priority > selected_priority or (priority == selected_priority == 2 and gain > best_gain+1e-9)
                 if item["rejection"] is None and preferred:
-                    proposed = self._path(scene, current, lane, lanes)
-                    if not self._road_ok(scene, proposed):
+                    borrow_evidence=None
+                    try:
+                        if finite_borrow:
+                            proposed,borrow_evidence=self._finite_borrow_path(scene,current,lane,lanes)
+                        else:
+                            proposed = self._path(scene, current, lane, lanes)
+                    except ValueError as error:
+                        item['rejection']='有限通行几何候选被拒绝：'+str(error)
+                    if proposed is not None and not self._road_ok(scene, proposed):
                         item["rejection"] = "完整车体粗检超出合法走廊或跨越实线"
                 if item["rejection"] is None and preferred and proposed is not None:
                     selected = lane; path = proposed; best_gain = gain
+                    selected_borrow=borrow_evidence
                     selected_priority = priority
                     chosen_source = ("navigation_lane_change" if navigation_required else
+                                     "base_finite_opposing_borrow" if finite_borrow else
                                      "base_keep_right" if priority == 1 else "base_lane_change")
                 elif item["rejection"] is None and priority == 0:
                     item["rejection"] = "换道收益不足"
@@ -500,13 +677,14 @@ class LocalReferenceManager:
             self.state.update(phase="initiate", source_lane_id=current.id,
                               target_lane_id=selected.id, path=path.tolist(),
                               selected_source=chosen_source, started_at=float(scene.time),
+                              finite_opposing_borrow=selected_borrow,
                               complete_since=None, revision=int(self.state["revision"])+1)
             event = "initiate"
         else:
             if self.state["phase"] not in ("complete", "cancel"):
                 self.state["phase"] = "keep"
             self.state.update(source_lane_id=current.id, target_lane_id=current.id,
-                              selected_source=chosen_source)
+                              selected_source=chosen_source,finite_opposing_borrow=None)
             self.state["path"] = None
         return self._result(path, candidates, started, event)
 
@@ -517,6 +695,7 @@ class LocalReferenceManager:
             "source_lane_id": self.state["source_lane_id"],
             "target_lane_id": self.state["target_lane_id"],
             "selected_source": self.state["selected_source"],
+            "finite_opposing_borrow":deepcopy(self.state.get('finite_opposing_borrow')),
             "reference_geometry": ("quintic_lane_change" if self.state["phase"] in ("initiate", "hold")
                                    else "connected_lane_center_with_mpc_offset_recovery"),
             "candidates": candidates,

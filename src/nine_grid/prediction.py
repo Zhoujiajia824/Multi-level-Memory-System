@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from copy import deepcopy
 import math
 import time
 import numpy as np
@@ -10,7 +11,8 @@ from scipy.linalg import expm
 from scipy.interpolate import CubicSpline
 import shapely
 from shapely.geometry import Polygon
-from .contracts import Actor, PredictionBundle, SceneSnapshot
+from .contracts import Actor, PredictionBundle, SceneSnapshot, KINEMATIC_OBSERVATION_PROTOCOL
+from .perception_scope import observed_mobile_obstacle
 
 _CTRA_PREPARATION_SECONDS=0.
 
@@ -108,6 +110,45 @@ def _ctra_sequence(z,covariance,dt,count,qj=1.,qw=.04,integration_step=.02):
     return np.asarray(function(np.r_[z,np.asarray(covariance).reshape(-1,order='F')],settings)).T
 
 
+@lru_cache(maxsize=1)
+def _forecast_quadrature():
+    return np.polynomial.legendre.leggauss(8)
+
+
+def _positive_acceleration_forecast(z,times,tau):
+    """Finite persistence of positive acceleration; current CTRA yaw is kept.
+
+    This is only a forecast-mean assumption. The EKF posterior/covariance are
+    untouched. v(t)=v0+a0*tau*(1-exp(-t/tau)); XY integrate that same speed
+    and chi0+omega*t on every output interval, without a traffic-speed clamp.
+    Negative acceleration deliberately remains on the legacy CTRA branch.
+    """
+    z=np.asarray(z,float);times=np.asarray(times,float)
+    if (z.shape!=(6,) or not np.isfinite(z).all() or z[2]<0 or z[3]<=0
+            or times.ndim!=1 or not np.isfinite(times).all()
+            or np.any(times<0) or np.any(np.diff(times)<0)
+            or type(tau) not in (int,float) or not math.isfinite(tau) or tau<=0):
+        raise ValueError('positive-acceleration forecast requires finite current state, times and positive tau')
+    if not len(times):
+        return np.empty((0,6))
+    def speed_at(t):
+        scaled=t/tau
+        ratio=np.ones_like(scaled)
+        np.divide(-np.expm1(-scaled),scaled,out=ratio,where=scaled!=0)
+        return z[2]+z[3]*t*ratio
+    starts=np.r_[0.,times[:-1]]
+    duration=times-starts
+    nodes,weights=_forecast_quadrature()
+    probes=starts[:,None]+duration[:,None]*(nodes[None,:]+1)/2
+    velocity=speed_at(probes)
+    course=z[4]+z[5]*probes
+    dx=duration/2*np.sum(weights[None,:]*velocity*np.cos(course),axis=1)
+    dy=duration/2*np.sum(weights[None,:]*velocity*np.sin(course),axis=1)
+    return np.column_stack((z[0]+np.cumsum(dx),z[1]+np.cumsum(dy),
+        speed_at(times),z[3]*np.exp(-times/tau),wrap(z[4]+z[5]*times),
+        np.full(len(times),z[5])))
+
+
 def joseph_update(z, p, measurement, indices, variances, angle_index=None):
     h = np.eye(len(z))[indices]
     # 同一速度、加速度推导出的运动观测存在相关噪声，不能强行独立。
@@ -156,6 +197,19 @@ def motion_measurement(actor, cfg):
         covariance[2:,2:]=jacobian@raw_covariance@jacobian.T
         covariance[5,5]+=rw
     return measurement,covariance,moving
+
+
+def _acceleration_observed(actor,scene=None):
+    evidence=getattr(actor,'kinematic_observation',None)
+    if evidence is None:return True
+    if (not isinstance(evidence,dict) or evidence.get('schema_version')!=KINEMATIC_OBSERVATION_PROTOCOL
+            or type(evidence.get('acceleration_known')) is not bool):
+        raise ValueError('actor acceleration observation mask is malformed')
+    if scene is not None and (evidence.get('frame_id')!=scene.frame_id or evidence.get('time')!=scene.time):
+        raise ValueError('actor acceleration observation belongs to a different source')
+    if not evidence['acceleration_known'] and not np.array_equal(np.asarray(actor.acceleration),np.zeros(2)):
+        raise ValueError('unobserved actor acceleration must retain its explicit zero-mean numerical prior')
+    return evidence['acceleration_known']
 
 
 @lru_cache(maxsize=32)
@@ -319,35 +373,84 @@ class Predictor:
     """每个 track 保存滤波状态；不保存遮挡对象的可执行预测。"""
     def __init__(self, config=None):
         self.cfg = (config or {}).get('prediction', {})
+        self.positive_acceleration_decay_s=self.cfg.get('vehicle_positive_acceleration_decay_s')
+        value=self.positive_acceleration_decay_s
+        if value is not None and (type(value) not in (int,float) or not math.isfinite(value) or value<=0):
+            raise ValueError('vehicle_positive_acceleration_decay_s must be None or finite positive seconds')
+        self.npc_following_mean_enabled=self.cfg.get('npc_following_mean_enabled',False)
+        if type(self.npc_following_mean_enabled) is not bool:
+            raise ValueError('npc_following_mean_enabled must be an explicit boolean')
+        self.npc_current_ego_leader_mean_enabled=self.cfg.get('npc_current_ego_leader_mean_enabled',False)
+        if type(self.npc_current_ego_leader_mean_enabled) is not bool:
+            raise ValueError('npc_current_ego_leader_mean_enabled must be an explicit boolean')
+        if self.npc_current_ego_leader_mean_enabled and not self.npc_following_mean_enabled:
+            raise ValueError('npc_current_ego_leader_mean_enabled requires npc_following_mean_enabled')
         self.tracks = {}
         self.preparation_seconds=0.
 
-    def _observe(self, actor, time):
+    def _observe(self, actor, time,*,acceleration_known=True):
         noise=self.cfg.get('measurement_std',{})
         rp=noise.get('position_m',.05)**2
         rv=noise.get('speed_mps',.1)**2
         ra=noise.get('acceleration_mps2',.2)**2
         old = self.tracks.get(actor.id)
+        evidence=getattr(actor,'kinematic_observation',None)
+        sequence=None if evidence is None else evidence.get('causal_sequence_start')
+        if evidence is not None:
+            if not isinstance(sequence,dict) or not isinstance(evidence.get('source'),dict):
+                raise ValueError('actor motion must bind its causal observation sequence')
+            current=evidence['source']
+            try:
+                same_epoch=(sequence['episode_id']==current['episode_id']
+                    and sequence['episode_start_elapsed_s']==current['episode_start_elapsed_s'])
+                continuous_bound=(type(sequence['world_frame']) is int
+                    and sequence['world_frame']<=current['world_frame']
+                    and math.isfinite(sequence['world_elapsed_s'])
+                    and sequence['world_elapsed_s']<=current['world_elapsed_s'])
+            except (KeyError,TypeError):
+                raise ValueError('actor causal sequence source is malformed') from None
+            if not same_epoch or not continuous_bound:
+                raise ValueError('actor causal sequence is not a past source in the same epoch')
+            # The converter observes every physical source; predictions may
+            # run only1/2/10Hz. A gap/re-entry can occur entirely between two
+            # predictions, so current knownness alone cannot retain old state.
+            if old is not None and old.get('causal_sequence_start')!=sequence:
+                old=None
         if actor.kind == 'pedestrian':
             measurement = np.array([actor.position[0], actor.velocity[0], actor.acceleration[0], actor.position[1], actor.velocity[1], actor.acceleration[1]])
             z, p = measurement.copy(), np.diag(self.cfg.get('pedestrian_initial_variances',[.1]*6))
+            if not acceleration_known:
+                z[[2,5]]=0.
             if old is not None:
                 dt = time-old['time']
                 if dt > 0:
                     f, q = singer_matrices(round(dt, 8), self.cfg.get('singer_tau_s', 1.), self.cfg.get('singer_accel_std_mps2', 1.5))
                     ff = np.kron(np.eye(2), f)
                     z, p = ff@old['z'], ff@old['p']@ff.T + np.kron(np.eye(2), q)
-                    z, p = joseph_update(z, p, measurement, list(range(6)), [rp,rv,ra]*2)
+                    inds=list(range(6)) if acceleration_known else [0,1,3,4]
+                    z, p = joseph_update(z, p, measurement[inds], inds, np.asarray([rp,rv,ra]*2)[inds])
                 else:
                     z, p = old['z'], old['p']
         else:
             measurement,measurement_covariance,moving=motion_measurement(actor,self.cfg)
             z,p=measurement.copy(),measurement_covariance.copy()
+            if not acceleration_known:
+                # These are explicitly unobserved state priors. In
+                # particular, never initialize a persistent CTRA acceleration
+                # from a one-frame SDK registration impulse.
+                z[3]=0.;z[5]=0.
+                p[3,:]=p[:,3]=0.;p[5,:]=p[:,5]=0.
+                p[3,3]=float(self.cfg.get('unobserved_acceleration_variance_m2ps4',1.))
+                p[5,5]=float(self.cfg.get('initial_turn_rate_variance',.1))
+                if min(p[3,3],p[5,5])<=0 or not np.isfinite(p).all():
+                    raise ValueError('unknown actor motion needs finite positive prior variances')
             if old is not None:
                 dt = time-old['time']
                 if dt > 0:
                     z, p = ctra_propagate(old['z'], old['p'], dt, self.cfg.get('ctra_jerk_psd', 1.), self.cfg.get('ctra_yaw_accel_psd', .04),self.cfg.get('integration_step_s',.02))
                     inds=[0,1,2,3,4,5] if moving else [0,1,2,3]
+                    if not acceleration_known:
+                        inds=[index for index in inds if index not in (3,5)]
                     z,p=joseph_update(z,p,measurement[inds],inds,measurement_covariance[np.ix_(inds,inds)],4)
                     z[4] = wrap(z[4])
                 else:
@@ -355,6 +458,7 @@ class Predictor:
         track = dict(old or {})
         track['observation_dt'] = max(0.,time-old['time']) if old else 0.
         track.update(z=z, p=p, time=time)
+        if sequence is not None:track['causal_sequence_start']=deepcopy(sequence)
         self.tracks[actor.id] = track
         return track
 
@@ -588,12 +692,26 @@ class Predictor:
             if not actor.visible:
                 continue
             actors[actor.id] = actor
-            if actor.kind == 'static_obstacle':
+            mobile_obstacle=observed_mobile_obstacle(scene,actor)
+            if actor.kind == 'static_obstacle' and not mobile_obstacle:
                 trajectories[actor.id] = np.tile([*actor.position,actor.heading,0.],(len(times),1))
                 continue
-            track = self._observe(actor,scene.time)
+            acceleration_known=_acceleration_observed(actor,scene)
+            # A velocity-difference acceleration shares its measurements with
+            # the already assimilated velocities. Do not count it again as
+            # an independent acceleration/yaw-rate observation with SDK R.
+            independent_acceleration=acceleration_known
+            if actor.kinematic_observation is not None:
+                independent_acceleration=actor.kinematic_observation.get('acceleration_filter_measurement')
+                if type(independent_acceleration) is not bool:
+                    raise ValueError('actor acceleration filter measurement policy must be explicit')
+                if independent_acceleration and not acceleration_known:
+                    raise ValueError('unobserved actor acceleration cannot be a filter measurement')
+            track = self._observe(actor,scene.time,acceleration_known=independent_acceleration)
             z, p = track['z'].copy(), track['p'].copy()
             output = [[*actor.position,actor.heading,float(np.linalg.norm(actor.velocity))]]
+            finite_positive=(actor.kind=='vehicle' and self.positive_acceleration_decay_s is not None
+                             and z[3]>0)
             if actor.kind == 'pedestrian':
                 f,q = singer_matrices(step,self.cfg.get('singer_tau_s',1.),self.cfg.get('singer_accel_std_mps2',1.5))
                 ff=np.kron(np.eye(2),f);qq=np.kron(np.eye(2),q)
@@ -601,19 +719,67 @@ class Predictor:
                     z,p=ff@z,ff@p@ff.T+qq
                     output.append([z[0],z[3],np.arctan2(z[4],z[1]),np.hypot(z[1],z[4])])
             else:
-                sequence=_ctra_sequence(z,p,step,len(times)-1,self.cfg.get('ctra_jerk_psd',1.),
-                                        self.cfg.get('ctra_yaw_accel_psd',.04),self.cfg.get('integration_step_s',.02))
+                if finite_positive:
+                    forecast=z.copy()
+                    forecast[:2]=actor.position
+                    forecast[2]=float(np.linalg.norm(actor.velocity))
+                    sequence=_positive_acceleration_forecast(forecast,times[1:],
+                                                            self.positive_acceleration_decay_s)
+                else:
+                    sequence=_ctra_sequence(z,p,step,len(times)-1,self.cfg.get('ctra_jerk_psd',1.),
+                                            self.cfg.get('ctra_yaw_accel_psd',.04),self.cfg.get('integration_step_s',.02))
                 headings=wrap(sequence[:,4]+wrap(actor.heading-track['z'][4]))
                 output.extend(np.column_stack([sequence[:,:2],headings,sequence[:,2]]))
-            output,info=self._mapped(actor,scene,track,np.array(output),times)
+            if mobile_obstacle:
+                output=np.array(output)
+                info={'map_applied':False,'valid':True,
+                      'reason':'observed_native_mobile_obstacle;no_motor_lane_intent_assumed'}
+            else:
+                output,info=self._mapped(actor,scene,track,np.array(output),times)
             # 地图先验失败不等于基础物理预测不存在；保留对象和失败原因，明确实际来源。
             info['map_valid']=bool(info.get('map_applied') and info.get('valid'))
             info['trajectory_source']='map_conditioned_ekf' if info['map_valid'] else ('singer' if actor.kind=='pedestrian' else 'ctra_ekf')
             info['kinematic_valid']=bool(np.isfinite(output).all() and np.all(output[:,3]>=-1e-8))
+            if actor.kind=='vehicle' and self.positive_acceleration_decay_s is not None:
+                info['positive_acceleration_persistence']={
+                    'version':'positive-acceleration-finite-persistence-1.0',
+                    'source_frame_id':scene.frame_id,'source_time':scene.time,
+                    'decay_applied_when':'positive_filter_acceleration',
+                    'applied':bool(finite_positive),'tau_s':float(self.positive_acceleration_decay_s),
+                    'observed_current_speed_mps':float(np.linalg.norm(actor.velocity)),
+                    'current_filtered_speed_mps':float(z[2]),
+                    'current_filtered_acceleration_mps2':float(z[3]),
+                    'current_filtered_acceleration_variance_m2ps4':float(p[3,3]),
+                    'future_initial_state':'observed_position_and_speed;posterior_course_acceleration_yawrate' if finite_positive else 'unchanged_legacy_CTRA',
+                    'mean_assumption':'a(t)=a0*exp(-t/tau);not_a_guarantee_of_another_driver_behavior',
+                    'nonpositive_acceleration':'unchanged_legacy_CTRA_deceleration_and_stop',
+                    'speed_clamp':False,'objects_omitted':False,
+                    'EKF_estimation_changed':False,'future_covariance_exported':False}
+            if actor.kinematic_observation is not None:
+                prior_variances=self.cfg.get('pedestrian_initial_variances',[.1]*6)
+                prior_evidence=({'model':'singer','state_indices':[2,5],
+                    'variance_m2ps4':[float(prior_variances[2]),float(prior_variances[5])],
+                    'configuration':'prediction.pedestrian_initial_variances[2,5]'} if actor.kind=='pedestrian' else
+                    {'model':'ctra','state_indices':[3],
+                     'variance_m2ps4':[float(self.cfg.get('unobserved_acceleration_variance_m2ps4',1.))],
+                     'configuration':'prediction.unobserved_acceleration_variance_m2ps4'})
+                info['acceleration_observation']={
+                    'known':acceleration_known,
+                    'source':actor.kinematic_observation['acceleration_source'],
+                    'independent_filter_measurement':independent_acceleration,
+                    'filter_policy':'position_velocity_innovations_only;no_duplicate_velocity_difference_measurement' if not independent_acceleration else 'independent_acceleration_measurement',
+                    'unobserved_initial_acceleration_prior':prior_evidence if not independent_acceleration else None}
             if not info['kinematic_valid']:
                 raise ValueError(f'对象 {actor.id} 的物理预测包含非法数值')
             trajectories[actor.id],diag[actor.id]=output,info
         # 留历史只用于再次观测滤波；从不为被遮挡对象输出当前预测。
         self.tracks={k:v for k,v in self.tracks.items() if scene.time-v['time'] <= 3.}
         self.preparation_seconds=_CTRA_PREPARATION_SECONDS-preparation_before
-        return PredictionBundle(scene.frame_id,scene.time,times,trajectories,actors,diag)
+        bundle=PredictionBundle(scene.frame_id,scene.time,times,trajectories,actors,diag)
+        if self.npc_following_mean_enabled:
+            from .vehicle_interactions import apply_npc_following_mean
+            if self.npc_current_ego_leader_mean_enabled:
+                bundle=apply_npc_following_mean(scene,bundle,current_ego_leader=True,map_predictor=self)
+            else:
+                bundle=apply_npc_following_mean(scene,bundle)
+        return bundle

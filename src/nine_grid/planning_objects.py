@@ -1,7 +1,7 @@
 """优化对象为车道范围内全部实体与最多三个模型关注对象的并集。
 
 八向代表只描述检索角色，不再截断势场/碰撞约束。BEV感知与EKF集合
-在 perception_scope 中独立构建，独立执行审计可检查更大的感知集合。
+在 perception_scope 中独立构建，质量指标按完整感知集合计算。
 """
 from __future__ import annotations
 

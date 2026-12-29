@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 import numpy as np
 from shapely.geometry import Point, Polygon, LineString
+from shapely.ops import unary_union
 
 from .geometry import (clean_polyline, polyline_lengths, project_polyline,
-                       sample_polyline, rectangle_corners, wrap_angle)
+                       sample_polyline, rectangle_corners, wrap_angle,actor_shape)
 from .quintic_reference import quintic_offsets, initial_lateral_state, spatial_samples
+from .lane_roles import borrow_navigation_source
+from .contracts import plain
 
 
 DEFAULTS = {
@@ -28,7 +32,11 @@ def _digest(value):
 def build_goal_reference(scene, config=None, request_version=0):
     """冻结已确认自车导航中心线。与九宫格参考分开命名，不改变检索语义。"""
     from .local_reference import LocalReferenceManager
-    parameters = {**DEFAULTS, **(config or {}).get('local_goal', {})}
+    configured=(config or {}).get('local_goal', {})
+    admission=configured.get('guidance_admission_policy','strict')
+    if admission not in ('strict','soft_guidance'):
+        raise ValueError('未知局部目标准入策略')
+    parameters = {**DEFAULTS, **{key:value for key,value in configured.items() if key!='guidance_admission_policy'}}
     reference = clean_polyline(scene.route).copy()
     if len(reference) < 2 or not np.isfinite(reference).all():
         raise ValueError('目标参考线缺失或无效')
@@ -36,6 +44,10 @@ def build_goal_reference(scene, config=None, request_version=0):
         previous_s=scene.diagnostics.get('route_s'), heading=scene.ego.heading)
     source_lane = scene.diagnostics.get('stable_navigation_lane_id', scene.ego.lane_id)
     reported_lane=source_lane;confirmation='平台已确认车道'
+    borrowed_navigation=borrow_navigation_source(scene)
+    if borrowed_navigation is not None:
+        source_lane=borrowed_navigation['source_lane_id']
+        confirmation='实际处于对向有限借道车道；坐标仍沿原导航，原生车道身份及方向保持不变'
     reference_valid=True;reference_rejection=None
     confirmed=next((lane for lane in scene.lanes if lane.id==source_lane),None)
     if confirmed is not None and source_lane not in scene.route_lane_ids:
@@ -70,7 +82,7 @@ def build_goal_reference(scene, config=None, request_version=0):
         foot=sample_polyline(confirmed.center,project_polyline(scene.ego.position,confirmed.center,
             heading=scene.ego.heading)[0])
         # 导航包含道路内的平滑连接段，不能要求每个点与原始折线中心完全重合。
-        # 此项只检查坐标参考身份；不修改道路、车体和实体碰撞验收容差。
+        # 此项只检查坐标参考身份；不修改道路和实体避碰约束的数值容差。
         deviation_limit=max(.1,(confirmed.width-scene.ego.width)/2+.1)
         if LineString(reference).distance(Point(foot))>deviation_limit:
             reference_valid=False
@@ -81,11 +93,12 @@ def build_goal_reference(scene, config=None, request_version=0):
     version = scene.diagnostics.get('reference_revision', 0)
     identity = _digest({'points': reference.tolist(), 'lanes': scene.route_lane_ids,
                         'stable_lane': source_lane, 'revision': version})
-    return {'frame_id': scene.frame_id, 'time': float(scene.time),
+    result={'frame_id': scene.frame_id, 'time': float(scene.time),
         'reference_id': identity, 'reference_version': version,
         'request_version': int(request_version), 'points': reference.tolist(),
         's_ego_m': float(s), 'd_ego_m': float(d), 'source_lane_id': source_lane,
         'reported_lane_id':reported_lane,'lane_confirmation':confirmation,
+        'finite_opposing_borrow_navigation_chart':borrowed_navigation,
         'semantic_reference_valid':reference_valid,'reference_rejection':reference_rejection,
         'source_pose': [*scene.ego.position.tolist(), float(scene.ego.heading)],
         'vehicle_constraints': {'steering_abs_max_rad':float((config or {}).get('mpc',{}).get('steering_abs_max_rad',.6)),
@@ -95,6 +108,8 @@ def build_goal_reference(scene, config=None, request_version=0):
         'local_reference_parameters': deepcopy(LocalReferenceManager(config or {}).p),
         'definition': ('已确认行驶车道中心线，沿已知自车导航连续延伸；s沿道路向前，d左正右负，米'
                        if reference_valid else '仅供诊断的已知导航参考，当前车道身份核验未通过；不允许输出可执行目标')}
+    if admission=='soft_guidance':result['guidance_admission_policy']=admission
+    return result
 
 
 def _source_lane(scene, reference):
@@ -103,6 +118,44 @@ def _source_lane(scene, reference):
     if lane is None:
         lane = lanes.get(scene.ego.lane_id)
     return lane, lanes
+
+
+def _official_goal_reference_cap(scene,reference):
+    """Express the real task endpoint in this frozen chart, not its tail.
+
+    ``goal_s`` is on scene.route. An actual neighbour's frozen reference can
+    have another prefix or arc origin; copying that scalar mixes charts.
+    Project the unchanged public endpoint and retain both coordinates.
+    """
+    value=scene.rules.get('goal_s')
+    if value is None:return None
+    import math
+    if (isinstance(value,(bool,np.bool_)) or not isinstance(value,(int,float,np.integer,np.floating))
+            or not math.isfinite(value)):
+        raise ValueError('真实导航终点弧长缺失或非法')
+    navigation=np.asarray(scene.route,float);length=float(polyline_lengths(navigation)[-1])
+    if not 0<=value<=length:
+        raise ValueError('真实导航终点不在已知导航参考内')
+    endpoint=sample_polyline(navigation,float(value))
+    heading=project_polyline(endpoint,navigation,previous_s=float(value),window=5.)[2]
+    frozen=np.asarray(reference['points'],float)
+    if np.array_equal(frozen,navigation):
+        station=float(value)
+    else:
+        current_global=project_polyline(scene.ego.position,navigation,
+            previous_s=scene.diagnostics.get('route_s'),heading=scene.ego.heading)[0]
+        # The endpoint can be hundreds of metres past the current source.
+        # Anchor its projection near its own future station, never the ego's
+        # short local window (which would clip a distant loop onto this road).
+        hint=reference['s_ego_m']+float(value)-current_global
+        station,_,_=project_polyline(endpoint,frozen,previous_s=hint,heading=heading,window=160.)
+    projected=sample_polyline(frozen,station)
+    return {'source':'actual_navigation_goal_projected_on_frozen_goal_reference',
+        'navigation_goal_s_m':float(value),'frozen_reference_goal_s_m':float(station),
+        'official_goal_world_m':endpoint.tolist(),'projection_world_m':projected.tolist(),
+        'projection_distance_m':float(np.linalg.norm(endpoint-projected)),
+        'goal_coordinates_or_arrival_tolerance_changed':False,
+        'numerical_planning_tail_does_not_extend_return_permission':True}
 
 
 def _candidate_lanes(scene, reference):
@@ -118,9 +171,56 @@ def _candidate_lanes(scene, reference):
     result = [(source, None)]
     for key in (source.left, source.right):
         if key in lanes:
-            reason = manager._legal(scene, source, lanes[key], lanes)
+            reason = manager._legal_local_pass_target(scene, source, lanes[key], lanes)
             reason = reason or manager._right_overtake_reason(scene, source, lanes[key], lanes)
             result.append((lanes[key], reason))
+    return result
+
+
+def model_rule_summary(scene, reference):
+    """Current-source model context only; raw rules and MPC inputs stay intact."""
+    import math
+    line=np.asarray(reference['points'],float)
+    coverage=float(polyline_lengths(line)[-1]-reference['s_ego_m'])
+    forward=max(0.,min(float(reference['limits']['maximum_delta_s_m']),coverage))
+    # stop_s belongs to scene.route, not a possibly different local goal chart.
+    anchor=scene.diagnostics.get('route_s')
+    route_s=float(project_polyline(scene.ego.position,scene.route,previous_s=anchor,
+                                  heading=scene.ego.heading)[0])
+    result={key:deepcopy(scene.rules[key]) for key in
+            ('desired_speed','speed_limit','must_wait','wait_reason','crosswalks') if key in scene.rules}
+    def finite(value):
+        return (isinstance(value,(int,float,np.integer,np.floating))
+                and not isinstance(value,(bool,np.bool_)) and math.isfinite(value))
+    stop=scene.rules.get('stop_s')
+    if finite(stop):
+        result.update(stop_s=float(stop),stop_distance_ahead_m=float(stop-route_s))
+    fields=('id','state','affected_lane_ids','current_ego_affected','association_valid',
+            'association_reason','observed_stop_completed','painted_stop_line_observed')
+    for name in ('traffic_lights','stop_signs'):
+        if name not in scene.rules:
+            continue
+        controls=[]
+        for entry in scene.rules[name]:
+            current=entry.get('current_ego_affected') is True
+            associated=entry.get('association_valid') is True and finite(entry.get('stop_s'))
+            distance=float(entry['stop_s']-route_s) if associated else None
+            local_forward=associated and -1e-5<=distance<=forward
+            if not current and not local_forward:
+                continue
+            control={key:deepcopy(entry[key]) for key in fields if key in entry}
+            control.update(stop_s=float(entry['stop_s']) if associated else None,
+                stop_distance_ahead_m=distance,
+                model_context_relation=('current_ego_control_unmapped' if current and not associated else
+                    'current_ego_affected' if current else 'confirmed_navigation_control_ahead'),
+                association_unknown=not associated)
+            controls.append(control)
+        result[name]=controls
+    result.update(traffic_control_context_forward_m=forward,
+        traffic_control_summary_version='navigation-associated-model-rules-1.0',
+        traffic_control_summary_policy='associated_forward_controls_within_goal_context;current_ego_affected_retained_even_if_unmapped',
+        must_wait_semantics='原规则在本帧冻结的停车约束，需结合stop_distance_ahead_m；不表示立即在原地停车',
+        traffic_light_state_semantics='仅为当前源帧灯态，不是自车未来到达时的灯态；未映射的当前受控项保持未知')
     return result
 
 
@@ -128,14 +228,21 @@ def goal_reference_context(scene, reference):
     """只外发解释目标所需的参考摘要，不发送完整地图或内部控制缓存。"""
     line = np.asarray(reference['points'], float)
     total = polyline_lengths(line)[-1]
+    reference_heading=float(project_polyline(scene.ego.position,line,
+        previous_s=reference['s_ego_m'],heading=scene.ego.heading)[2])
     candidates = []
     for lane, reason in _candidate_lanes(scene, reference):
-        along = project_polyline(scene.ego.position, lane.center)[0]
+        along,_,lane_heading = project_polyline(scene.ego.position, lane.center)
         point = sample_polyline(lane.center, along)
         _, lateral, _ = project_polyline(point, line, previous_s=reference['s_ego_m'])
         candidates.append({'lane_id': lane.id, 'center_d_m': float(lateral),
             'width_m': float(lane.width), 'goal_candidate_legal': reason is None,
-            'rejection': reason})
+            'rejection': reason,
+            'public_geometry_direction':('same_direction' if np.cos(lane_heading-reference_heading)>.5 else
+                'opposing_direction' if np.cos(lane_heading-reference_heading)<-.5 else 'crossing_or_unaligned'),
+            'heading_difference_from_reference_rad':float(wrap_angle(lane_heading-reference_heading)),
+            'heading_difference_from_ego_rad':float(wrap_angle(lane_heading-scene.ego.heading)),
+            'direction_source':'current_public_lane_center_tangent;not_other_actor_intent'})
     samples = []
     for distance in (0., 10., 20., 40., 70.):
         arc = reference['s_ego_m']+distance
@@ -156,8 +263,7 @@ def goal_reference_context(scene, reference):
         'candidate_lanes': candidates, 'reference_distance_labels': samples,
         'navigation': {'known_ego_route_lane_ids': reference['route_lane_ids'],
             'other_actor_hidden_routes_available': False},
-        'rules': {key: scene.rules.get(key) for key in ('desired_speed', 'speed_limit', 'must_wait',
-            'wait_reason', 'traffic_lights', 'crosswalks') if key in scene.rules},
+        'rules': model_rule_summary(scene,reference),
         'coordinate_warning': 'BEV横纵刻度是自车笛卡尔米；delta_s是沿本参考线的道路弧长，两者不能直接混用。'}
 
 
@@ -198,19 +304,32 @@ def goal_seed_path(scene, goal):
     offset[before]=start[0]+(arc[before]-s0)*start[1]+.5*(arc[before]-s0)**2*start[2]
     # 非中心目标可以是换道中间位置；后续回中不能跳变，也不改目标本身。
     after=arc>sg
-    tail=min(end-sg,max(20.,float(np.linalg.norm(scene.ego.velocity))*2.))
+    return_evidence=goal['goal_reference'].get('local_pass_navigation_return')
+    tail=min(end-sg,return_evidence['return_span_m'] if return_evidence else max(20.,float(np.linalg.norm(scene.ego.velocity))*2.))
     if after.any() and tail>1e-6:
         final_s=sg+tail
-        final=(float(np.interp(final_s,arc,center_d)),float(np.interp(final_s,arc,first)),
-               float(np.interp(final_s,arc,second)))
+        if return_evidence:
+            navigation=np.asarray(return_evidence['navigation_points'],float)
+            navigation_s=project_polyline(base,navigation,previous_s=return_evidence['navigation_s_at_request_m'],window=160.)[0]
+            navigation_points=sample_polyline(navigation,navigation_s)
+            navigation_d=np.sum((navigation_points-base)*normal,axis=1)
+            navigation_first=np.gradient(navigation_d,arc);navigation_second=np.gradient(navigation_first,arc)
+            final=(float(np.interp(final_s,arc,navigation_d)),float(np.interp(final_s,arc,navigation_first)),
+                   float(np.interp(final_s,arc,navigation_second)))
+        else:
+            final=(float(np.interp(final_s,arc,center_d)),float(np.interp(final_s,arc,first)),
+                   float(np.interp(final_s,arc,second)))
         offset[after]=quintic_offsets(arc[after]-sg,tail,finish,final)
         finished=arc>=final_s
-        offset[finished]=center_d[finished]
+        offset[finished]=navigation_d[finished] if return_evidence else center_d[finished]
     return clean_polyline(base+normal*offset[:, None])
 
 
-def validate_local_goal(scene, reference, value):
+def validate_local_goal(scene, reference, value, *, admission_policy='strict'):
     """严格原帧解释，不夹紧、不吸附、不按新帧重新加 delta_s。"""
+    if admission_policy not in ('strict','soft_guidance'):
+        raise ValueError('未知局部目标准入策略')
+    soft=admission_policy=='soft_guidance'
     if not isinstance(reference, dict) or reference.get('frame_id') != scene.frame_id or reference.get('time') != scene.time:
         raise ValueError('目标参考与原模型输入帧不一致')
     if reference.get('semantic_reference_valid',True) is not True:
@@ -234,46 +353,133 @@ def validate_local_goal(scene, reference, value):
     point = sample_polyline(line, sg)
     heading = project_polyline(point, line, previous_s=sg, window=5.)[2]
     world = point+d*np.array([-np.sin(heading), np.cos(heading)])
-    if scene.drivable is None or not scene.drivable.covers(Point(world)):
-        raise ValueError('目标不在真实可行驶区域')
-    if abs(d-reference['d_ego_m']) > delta*limits['maximum_lateral_slope']:
+    lateral_slope_valid=abs(d-reference['d_ego_m']) <= delta*limits['maximum_lateral_slope']
+    if not lateral_slope_valid and not soft:
         raise ValueError('目标横向位移与前向距离不满足几何可达性')
     candidates = _candidate_lanes(scene, reference)
     target = None;rejected_reasons=[]
     from .local_reference import LocalReferenceManager
     manager = LocalReferenceManager({'local_reference': reference['local_reference_parameters']})
-    _, lanes = _source_lane(scene, reference)
+    source, lanes = _source_lane(scene, reference)
+    margin=manager.p['geometry_margin_m']
+    candidate_shapes={lane.id:unary_union([Polygon(part.polygon)
+        for part in manager._continuation_lanes(scene,lane,lanes)])
+        for lane,reason in candidates if reason is None}
+    legal_corridor=unary_union(list(candidate_shapes.values()))
+    # Match the pre-existing geometric coarse check precision. This does not
+    # alter the raw road polygons, configure a wider margin or relax the MPC.
+    corridor_membership=legal_corridor.buffer(margin)
+    if scene.drivable is None or not corridor_membership.covers(Point(world)):
+        reasons=[reason for lane,reason in candidates if reason is not None
+                 and Polygon(lane.polygon).buffer(margin).covers(Point(world))]
+        if reasons:raise ValueError('目标被拒绝：'+'；'.join(dict.fromkeys(reasons)))
+        raise ValueError('目标不在合法且导航相容的可行驶走廊')
     best = float('inf')
+    target_body=None
     for lane, reason in candidates:
         if reason is not None:
             if Polygon(lane.polygon).covers(Point(world)):
                 rejected_reasons.append(reason)
             continue
-        # 当前车道的已核查导航含连接段；邻道只能沿相容公开后继。
+        # A pass gate may straddle a broken shared boundary. The center's
+        # nominal native lane determines tangent derivatives; the complete
+        # body belongs to the union of legally reachable corridor polygons.
+        if not candidate_shapes[lane.id].buffer(margin).covers(Point(world)):
+            continue
         path = line if lane.id == reference['source_lane_id'] else manager._continuation(scene, lane, lanes)
         _, lateral, tangent = project_polyline(world, path, heading=heading)
-        if abs(lateral) > lane.width/2-scene.ego.width/2+1e-6:
-            continue
         corners = rectangle_corners(world, tangent, scene.ego.length, scene.ego.width)
-        if not scene.drivable.covers(Polygon(corners)):
+        body=Polygon(corners)
+        if not corridor_membership.covers(body) and not soft:
             continue
         if abs(lateral) < best:
-            best = abs(lateral); target = lane
+            best = abs(lateral); target = lane;target_body=body
     if target is None:
         if rejected_reasons:
             raise ValueError('目标被拒绝：'+'；'.join(dict.fromkeys(rejected_reasons)))
         raise ValueError('目标车体不属于合法且导航相容的车道走廊')
     payload = {'local_goal': dict(value), 'goal_reference': deepcopy(reference),
         'world_goal': world, 'target_lane_id': target.id, 's_goal_m': sg}
-    seed = goal_seed_path(scene, payload)
+    borrowed=[lane for lane,reason in candidates if reason is None and lane.id!=source.id
+              and (candidate_shapes[lane.id].covers(Point(world)) if soft else
+                   target_body.intersection(candidate_shapes[lane.id]).area>1e-10)]
+    ego_body=actor_shape(scene.ego)
+    return_source=source
+    # A same-direction temporary branch has its own honest model chart. If
+    # its successor diverges from navigation, the only already-legal
+    # canonical neighbour identifies home; do not mistake the native chart
+    # owner for the return destination or invent a new branch connection.
+    if (not manager._navigation_compatible(scene,source,source,lanes)
+            and ego_body.intersection(candidate_shapes[source.id]).area>1e-10):
+        homes=[lane for lane,reason in candidates if reason is None and lane.id in scene.route_lane_ids
+               and manager._navigation_compatible(scene,source,lane,lanes)]
+        if len(homes)>1:
+            raise ValueError('当前临时车道的原导航归道关联不唯一')
+        if homes:return_source=homes[0]
+    occupied_temporary=[lane for lane,reason in candidates if reason is None and lane.id!=return_source.id
+        and (manager._opposing(scene,lane) or not manager._navigation_compatible(scene,return_source,lane,lanes))
+        and ego_body.intersection(candidate_shapes[lane.id]).area>1e-10]
+    temporary={lane.id:lane for lane in borrowed if manager._opposing(scene,lane)
+               or not manager._navigation_compatible(scene,return_source,lane,lanes)}
+    temporary.update({lane.id:lane for lane in occupied_temporary})
+    return_lanes=list(temporary.values())
+    finite_return=bool(return_lanes)
+    if finite_return:
+        returns_at_goal=bool(occupied_temporary and
+            candidate_shapes[return_source.id].buffer(margin).covers(target_body))
+        return_span=0. if returns_at_goal else max(20.,float(np.linalg.norm(scene.ego.velocity))*2.)
+        required=float(delta)+return_span+scene.ego.length/2
+        def available(lane):
+            path=manager._continuation(scene,lane,lanes) if manager._opposing(scene,lane) else lane.center
+            return float(polyline_lengths(path)[-1]-project_polyline(scene.ego.position,path)[0])
+        remaining={lane.id:available(lane) for lane in (return_source,*return_lanes)}
+        if min(remaining.values())<required or sg+return_span>arc[-1]-1e-6:
+            raise ValueError('局部通过目标没有在真实车道末端或分叉前完成合法返回的空间')
+        official_cap=_official_goal_reference_cap(scene,reference)
+        if official_cap is not None and sg+return_span>official_cap['frozen_reference_goal_s_m']:
+            raise ValueError('有限借道必须在真实导航终点前完成归道，数值规划补尾不授予通行权限')
+        navigation_s=project_polyline(scene.ego.position,scene.route,previous_s=scene.diagnostics.get('route_s'))[0]
+        payload['goal_reference']['local_pass_navigation_return']={
+            'source_lane_id':return_source.id,'temporary_lane_id':return_lanes[0].id,
+            'goal_reference_source_lane_id':source.id,
+            'temporary_lane_ids':[lane.id for lane in return_lanes],'nominal_goal_lane_id':target.id,
+            'return_span_m':return_span,
+            'return_completed_at_goal':returns_at_goal,
+            'return_end_s_m':sg+return_span,'navigation_points':np.asarray(scene.route,float).tolist(),
+            'navigation_s_at_request_m':float(navigation_s),'native_remaining_m':remaining,
+            'required_native_extent_m':required,'permanent_lane_change_qualification_unchanged':True,
+            'opposing_native_lane_ids':[lane.id for lane in return_lanes if manager._opposing(scene,lane)],
+            'temporary_native_lane_chains':{lane.id:[part.id for part in manager._continuation_lanes(scene,lane,lanes)]
+                                            for lane in return_lanes},
+            'source_native_lane_chain':[part.id for part in manager._continuation_lanes(scene,return_source,lanes)],
+            'official_goal_return_cap':official_cap,
+            'native_lane_directions_unchanged':True}
+    try:
+        seed = goal_seed_path(scene, payload)
+    except (ValueError,FloatingPointError) as error:
+        if not soft:raise
+        payload['goal_reference']['guidance_admission_policy']='soft_guidance'
+        payload['goal_reference']['guidance_geometry_diagnostic']={
+            'role':'soft_attractor;fixed_seed_unavailable',
+            'goal_center_legal':True,'goal_body_covered':bool(corridor_membership.covers(target_body)),
+            'lateral_slope_valid':bool(lateral_slope_valid),'lateral_slope_is_advisory':True,
+            'seed_generation_error':str(error),'raw_goal_unchanged':True,
+            'actual_mpc_body_and_rule_constraints_required':True}
+        payload['goal_id'] = _digest({'frame_id': scene.frame_id, 'source_time': scene.time,
+            'reference_id': reference['reference_id'], 'request_version': reference['request_version'], 'local_goal': value})
+        return payload
     seed_s=project_polyline(seed,line,previous_s=reference['s_ego_m'],window=160.)[0]
     # 只检查原帧当前中心开始的未来连接，不能把初值查询用的身后段算作未来折弯。
-    before=(seed_s>=reference['s_ego_m']-1e-6)&(seed_s<=sg+.1)
-    if not manager._road_ok(scene, seed[before]):
+    checked_end=sg+return_span+.1 if finite_return else sg+.1
+    before=(seed_s>=reference['s_ego_m']-1e-6)&(seed_s<=checked_end)
+    road_valid=manager._road_ok(replace(scene,drivable=legal_corridor), seed[before],
+                           steering_abs_max_rad=reference['vehicle_constraints']['steering_abs_max_rad'])
+    if not road_valid and not soft:
         raise ValueError('目标几何连接不满足真实车体道路或不可跨越边界')
     section=seed[before]
     headings=np.unwrap(np.arctan2(np.diff(section[:,1]),np.diff(section[:,0])))
     lengths=np.linalg.norm(np.diff(section,axis=0),axis=1)
+    curvature_valid=True;maximum_curvature=0.;declared_curvature=None
     if len(headings)>1:
         curvature=np.abs(np.diff(headings))/np.maximum((lengths[:-1]+lengths[1:])/2,1e-9)
         # 仅排除方向盘极限下也无法通过的几何弯曲；不指定通过速度或到达时间。
@@ -282,8 +488,27 @@ def validate_local_goal(scene, reference, value):
         wheelbase,rear=bicycle_geometry(constraints['length_m'],constraints.get('wheelbase_m'),
                                        constraints.get('rear_axle_to_center_m'))
         maximum=np.sin(np.arctan(rear/wheelbase*np.tan(constraints['steering_abs_max_rad'])))/rear
-        if np.any(curvature>maximum+1e-6):
+        maximum_curvature=float(np.max(curvature));declared_curvature=float(maximum)
+        curvature_valid=not np.any(curvature>maximum+1e-6)
+        if not curvature_valid and not soft:
             raise ValueError('目标连接曲率超过车辆转弯几何能力')
+    if soft:
+        road_check=plain(manager.last_road_check)
+        if isinstance(road_check.get('body_profile'),dict):
+            road_check['body_profile']={key:value for key,value in road_check['body_profile'].items()
+                if key not in ('beta_rad','required_steering_rad')}
+        payload['goal_reference']['guidance_admission_policy']='soft_guidance'
+        payload['goal_reference']['guidance_geometry_diagnostic']={
+            'role':'soft_attractor_and_numerical_seed;not_an_executed_body_pose_or_trajectory',
+            'goal_center_legal':True,'goal_body_covered':bool(corridor_membership.covers(target_body)),
+            'lateral_slope_valid':bool(lateral_slope_valid),'lateral_slope_is_advisory':True,
+            'requested_lateral_slope':float(abs(d-reference['d_ego_m'])/delta),
+            'configured_lateral_slope_advice':float(limits['maximum_lateral_slope']),
+            'goal_body_outside_legal_corridor_area_m2':float(target_body.difference(legal_corridor).area),
+            'seed_body_and_boundary_valid':bool(road_valid),'seed_road_check':road_check,
+            'seed_curvature_valid':bool(curvature_valid),'seed_maximum_curvature_inv_m':maximum_curvature,
+            'seed_declared_curvature_limit_inv_m':declared_curvature,
+            'raw_goal_unchanged':True,'actual_mpc_body_and_rule_constraints_required':True}
     payload['goal_id'] = _digest({'frame_id': scene.frame_id, 'source_time': scene.time,
         'reference_id': reference['reference_id'], 'request_version': reference['request_version'], 'local_goal': value})
     return payload
@@ -349,7 +574,7 @@ def first_arrival_residual(positions, reference, goal_s, world_goal, sqrt_weight
             jac=np.einsum('ij,jnk->ink',projected['jacobian'][0],jac)
         else:
             # 不可行的SQP试探不应使整轮崩溃；此处不是定义域外势能为零。
-            # 屏蔽数值残差槽，并由调用方明确拒绝该候选的安全认证。
+            # 屏蔽域外残差，保留势场有效性诊断和独立车道域约束。
             residual=np.zeros(2);jac[:]=0.
     jac=np.einsum('ij,jnk->ink',root,jac)
     return residual,jac,{'mode':mode,'interval_index':k,'alpha':fraction,

@@ -1,6 +1,6 @@
 """道路拓扑限定的八向区域范围；模型/EKF另有BEV动态候选扩展。
 
-只接受当前车道与当前位置可跨越同向邻道的唯一前后链。量程沿各链弧长，
+接受当前车道、可跨越同向邻道及有有限归道证据的临时对向车道链。量程沿各链弧长，
 不是圆形距离。原始快照保留供审计及图像上下文，不被原地修改。
 """
 from __future__ import annotations
@@ -12,10 +12,11 @@ from shapely.geometry import LineString, Point, Polygon
 
 from .geometry import actor_shape
 from .lane_roles import (ASSIGNMENT_PROTOCOL, trace_lane, lane_owner,
-                         belongs_to_trace, project)
+                         belongs_to_trace, project, shared_boundary_permission,
+                         borrow_navigation_source)
 from .navigation_connections import active_navigation_connection
 
-VERSION = 'lane-local-object-scope-1.0'
+VERSION = 'lane-local-object-scope-1.1'
 KINDS = ('vehicle', 'bicycle', 'pedestrian', 'static_obstacle')
 ROLES = ('left_front', 'front', 'right_front', 'left_side', 'right_side',
          'left_rear', 'rear', 'right_rear')
@@ -50,11 +51,40 @@ def adjacent_road_evidence(scene, current, lanes, side, tolerance=.3):
     try:
         _, a, heading, _ = project(current.center, scene.ego.position)
         _, b, other_heading, _ = project(target.center, a)
-        if math.cos(other_heading-heading) <= 0:
-            return dict(known=True, exists=False, crossable=False, reason='no_same_direction_adjacent_lane')
+        opposing=math.cos(other_heading-heading)<=-.5
+        if math.cos(other_heading-heading)<=0 and not opposing:
+            return dict(known=True,exists=True,crossable=False,reason='adjacent_direction_not_parallel')
         lateral = float(np.dot(b-a, [-math.sin(heading), math.cos(heading)]))
         if (side == 'left' and lateral <= 0) or (side == 'right' and lateral >= 0):
             return dict(unknown, reason='adjacent_lane_side_mismatch')
+        if opposing:
+            permission=shared_boundary_permission(current,target,scene.ego.position,require_broken=True)
+            if not permission['known'] or not permission['crossable']:
+                return dict(known=permission['known'],exists=True,crossable=False,
+                    reason=permission['reason'],boundary_evidence=permission.get('boundary_evidence',[]))
+            # A temporary opposing corridor requires a real return to the
+            # original navigation, not an unconditional permanent assignment.
+            if current.id not in scene.route_lane_ids:
+                return dict(known=True,exists=True,crossable=False,reason='opposing_borrow_has_no_original_navigation')
+            required=2.+20.+scene.ego.length/2
+            traces=[trace_lane(scene,lane.id,front_m=120.,back_m=20.,center_role=lane is current,
+                travel_direction=-1 if lane is target else 1) for lane in (current,target)]
+            ahead=[float(np.linalg.norm(np.diff(trace['points'],axis=0),axis=1).sum())-trace['ego_s']
+                   if trace is not None else 0. for trace in traces]
+            target_strip=Polygon(target.polygon).intersection(
+                LineString(target.center).buffer(target.width/2,cap_style=2))
+            # Native centre ownership changes before the complete body has
+            # cleared the shared boundary. Keep actual occupancy observable
+            # through the final corner, without granting a new short borrow.
+            returning=bool(actor_shape(scene.ego).intersection(target_strip).area>1e-10)
+            if min(ahead)<required and not returning:
+                return dict(known=True,exists=True,crossable=False,reason='opposing_borrow_lacks_finite_native_return',
+                            native_forward_extent_m=ahead,minimum_return_extent_m=required)
+            return dict(known=True,exists=True,crossable=True,reason=(
+                'current_physical_opposing_return_corridor' if returning else 'finite_opposing_borrow_broken_boundary'),
+                native_travel_direction=-1,borrow_mode='finite_opposing_borrow',
+                new_entry_permitted=min(ahead)>=required,current_physical_occupancy=returning,
+                boundary_evidence=permission['boundary_evidence'],native_forward_extent_m=ahead)
         middle = Point((a+b)/2)
         permissions = []
         for lane in (current, target):
@@ -78,6 +108,9 @@ def lane_role_geometry(scene, current_lane_id=None, front_m=40., rear_m=20.):
     identity = (active['connection']['from_lane_id'] if active is not None
                 else current_lane_id if current_lane_id is not None else scene.ego.lane_id)
     current = lanes.get(identity)
+    borrowed=borrow_navigation_source(scene) if current_lane_id is None and active is None else None
+    if borrowed is not None:
+        current=lanes[borrowed['source_lane_id']]
     # 连接中途没有源车道在当前位置的共同边界证据，不能继承其旧邻道权限。
     roads = ({side: dict(known=False, exists=None, crossable=None,
                         reason='active_navigation_connection_no_current_shared_boundary')
@@ -91,7 +124,10 @@ def lane_role_geometry(scene, current_lane_id=None, front_m=40., rear_m=20.):
             traces[side] = None
         else:
             traces[side] = trace_lane(scene, identity, back_m=rear_m, front_m=front_m,
-                                      center_role=side == 'center')
+                                      center_role=side == 'center',
+                                      travel_direction=(roads[side].get('native_travel_direction',1) if side!='center' else 1))
+            if traces[side] is not None and borrowed is not None:
+                traces[side]['finite_opposing_borrow_navigation_chart']=borrowed
             if side == 'center' and active is not None and traces[side] is not None:
                 traces[side]['current_lane_association'] = active['evidence']
     cache = {key: (lane, Polygon(lane.polygon), LineString(lane.center))

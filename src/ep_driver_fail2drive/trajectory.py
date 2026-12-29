@@ -1,6 +1,6 @@
 """Source-bound trajectory packet, separate from control and driving policy.
 
-No pedal mapping, emergency decision, or CARLA command is implemented here.
+The packet carries a planner iterate or an explicit calibration signal.
 """
 from __future__ import annotations
 
@@ -22,14 +22,16 @@ def _rows(rows, width, name):
     return result
 
 
+PLANNED_MODES = ("mpc_iterate", "selected_trajectory", "minimum_risk_zero_score")
+
+
 @dataclass(frozen=True)
 class TrajectoryPacket:
     source: FrameStamp
     grid: TimeGrid
     states: tuple
     controls: tuple
-    safety_feasible: bool
-    execution_mode: str
+    execution_mode: str = "mpc_iterate"
 
     def __post_init__(self):
         if not isinstance(self.source, FrameStamp) or not isinstance(self.grid, TimeGrid):
@@ -42,12 +44,8 @@ class TrajectoryPacket:
         # values for audit; this boundary does not silently clamp the result.
         if any(row[3] < -STATE_TOLERANCE for row in self.states):
             raise ContractError("this forward-only core contract does not accept negative speed")
-        if type(self.safety_feasible) is not bool:
-            raise ContractError("safety_feasible must be explicit, never inferred from plan.valid")
-        if self.execution_mode not in ("normal", "safe_brake", "emergency_unverified", "calibration_signal"):
-            raise ContractError("unknown core execution mode")
-        if self.safety_feasible == (self.execution_mode in ("emergency_unverified", "calibration_signal")):
-            raise ContractError("safety result contradicts the core execution mode")
+        if self.execution_mode not in (*PLANNED_MODES, "calibration_signal"):
+            raise ContractError("unknown trajectory source")
 
     @classmethod
     def from_core_plan(cls, plan, source, grid, *, source_state, core_step_s,
@@ -66,8 +64,9 @@ class TrajectoryPacket:
             raise ContractError("unexpected core data contract version")
         if not math.isclose(finite(core_step_s, "core_step_s"), grid.step_s, rel_tol=0, abs_tol=1e-12):
             raise ContractError("core sampling interval differs from the execution grid")
-        if type(core_physics_substeps) is not int or core_physics_substeps != grid.world_ticks_per_control:
-            raise ContractError("core integration substeps differ from world ticks per control")
+        # Integration resolution is independent of the observed simulator frame rate.
+        if type(core_physics_substeps) is not int or core_physics_substeps < 1:
+            raise ContractError("core numerical integration substeps must be a positive integer")
         if plan.frame_id != source.frame_id or not math.isclose(
                 finite(plan.time, "plan.time"), source.episode_time_s, rel_tol=0, abs_tol=1e-8):
             raise ContractError("plan source differs from the frozen observation")
@@ -75,13 +74,19 @@ class TrajectoryPacket:
             raise ContractError("unexpected core trajectory coordinates")
         if plan.valid is not True:
             raise ContractError("core did not produce an executable trajectory")
-        diagnostics = plan.diagnostics
-        if not isinstance(diagnostics, Mapping) or "safety_feasible" not in diagnostics or "execution_mode" not in diagnostics:
-            raise ContractError("core safety evidence is missing")
-        packet = cls(source, grid, plan.states, plan.controls,
-                     diagnostics["safety_feasible"], diagnostics["execution_mode"])
-        if packet.execution_mode == "calibration_signal":
-            raise ContractError("calibration signals cannot be exported as paper-planner results")
+        if not isinstance(plan.diagnostics, Mapping):
+            raise ContractError("core trajectory diagnostics must be a mapping")
+        mode = plan.diagnostics.get("execution_mode", "mpc_iterate")
+        if mode not in PLANNED_MODES:
+            raise ContractError("unsupported trajectory source")
+        if mode != "mpc_iterate":
+            score = finite(plan.diagnostics.get("final_score"), "final_score")
+            if (plan.diagnostics.get("planner_backend") not in ("pdm", "pdm_mpc")
+                    or plan.diagnostics.get("final_source") not in (
+                        "base_pdm", "semantic_pdm", "regular_mpc", "reflection_pdm", "reflection_mpc")
+                    or not 0 <= score <= 1 or (score == 0) != (mode == "minimum_risk_zero_score")):
+                raise ContractError("inconsistent PDM selection metadata")
+        packet = cls(source, grid, plan.states, plan.controls, mode)
         observed = _rows([source_state], 4, "source_state")[0]
         initial = packet.states[0]
         difference = [initial[i] - observed[i] for i in range(4)]

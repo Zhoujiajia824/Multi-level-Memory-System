@@ -9,6 +9,15 @@ VERSION = "nine-grid-v1.0"
 ANSWER_PROTOCOL_VERSION = "local-goal-frenet-1.0"
 MODEL_OUTPUT_PROTOCOL_VERSION = "driving-decision-2.0"
 LEGACY_MODEL_OUTPUT_PROTOCOL_VERSION = "attention-goal-explanation-1.0"
+PDM_OUTPUT_PROTOCOL_VERSION = "driving-decision-4.0"
+
+
+def output_protocol(config=None):
+    backend = (config or {}).get("planner", {}).get("backend", "mpc")
+    return PDM_OUTPUT_PROTOCOL_VERSION if backend in ("pdm", "pdm_mpc") else MODEL_OUTPUT_PROTOCOL_VERSION
+
+
+KINEMATIC_OBSERVATION_PROTOCOL = "causal-current-actor-motion-1.0"
 
 
 @dataclass
@@ -28,6 +37,9 @@ class Actor:
     # CARLA几何中心运动学参数；None保持原highway车体模型，不把车长当真实轴距。
     wheelbase_m: float | None = None
     rear_axle_to_center_m: float | None = None
+    # None preserves legacy platforms. Explicit unknown acceleration is a
+    # numerical prior, not a measured zero; model/grid/filter use this mask.
+    kinematic_observation: dict | None = None
 
 
 @dataclass
@@ -110,6 +122,9 @@ class ModelAnswer:
     # 输出文本协议与Frenet几何协议分开版本化；旧记忆不需要迁移。
     output_protocol_version: str = LEGACY_MODEL_OUTPUT_PROTOCOL_VERSION
     model_output: dict = field(default_factory=dict)
+    longitudinal_strategy: str = "L0"
+    lateral_strategy: str = "T0"
+    pdm_parameters: dict | None = None
 
 
 @dataclass
@@ -162,7 +177,7 @@ class ReflectionTask:
     raw_answer: str
     errors: list[str]
     plan: PlanResult
-    baseline: PlanResult
+    baseline: PlanResult | dict
     quality: QualityReport
     retrieval: RetrievalResult
     frame_id: str = field(init=False)

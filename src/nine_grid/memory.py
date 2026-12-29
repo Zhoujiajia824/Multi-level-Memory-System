@@ -23,7 +23,8 @@ from .configuration import (GRID_METRIC_VERSION, OCC_METRIC_VERSION, RETRIEVAL_M
                             occupancy_metric_signature)
 from .retrieval import representation_channel_eligibility, validate_representations
 from .paths import filesystem_path
-from .grid_storage import GRID_STORAGE_VERSION, load_grid, save_grid
+from .grid_storage import (GRID_STORAGE_VERSION, PARTIAL_ACCELERATION_STORAGE_VERSION,
+                           load_grid, save_grid)
 
 
 def _sha(path):
@@ -61,7 +62,8 @@ def _read_grid_asset(base, record):
     if suffix not in ('.npz','.json'):
         raise ValueError('八向资产必须显式声明为 .npz 或旧 .json')
     storage_version=record.get('grid_storage_version')
-    if storage_version is not None and (storage_version!=GRID_STORAGE_VERSION or suffix!='.npz'):
+    if storage_version is not None and (storage_version not in
+            (GRID_STORAGE_VERSION,PARTIAL_ACCELERATION_STORAGE_VERSION) or suffix!='.npz'):
         raise ValueError('经验八向存储版本与声明文件格式不符')
     other=_asset_path(base,str(Path(name).with_suffix('.json' if suffix=='.npz' else '.npz')))
     if other.exists():
@@ -72,6 +74,10 @@ def _read_grid_asset(base, record):
     if hashlib.sha256(data).hexdigest()!=record['checksums'][name]:
         raise ValueError('经验八向资产校验不符')
     grid=load_grid(BytesIO(data)) if suffix=='.npz' else json.loads(data.decode('utf-8'))
+    if suffix=='.npz' and storage_version is not None:
+        with np.load(BytesIO(data),allow_pickle=False) as archive:
+            if archive['storage_version'].item()!=storage_version:
+                raise ValueError('经验八向存储版本的内外声明不一致')
     if not isinstance(grid,dict):
         raise ValueError('九宫格资产必须解码为对象')
     return grid,asset
@@ -144,8 +150,26 @@ def _validate_metadata(record):
             or not vector(actor.get('尺寸'),2) or any(x<=0 for x in actor['尺寸'])):
             raise ValueError('经验情境中的对象信息不完整或数值非法')
         identities.add(actor['id'])
-    if not isinstance(answer,dict) or set(answer)!={'attention','local_goal','explanation'}:
+    pdm_fields = {'pdm_parameters','selected_source','quality_before_mpc','quality_after_mpc','reflection_adopted'}
+    if not isinstance(answer,dict) or set(answer)-pdm_fields-{'strategy'}!={'attention','local_goal','explanation'}:
         raise ValueError('经验参考答案结构不完整')
+    if pdm_fields.intersection(answer):
+        from .pdm_parameters import validate_fields
+        params = answer.get('pdm_parameters')
+        validate_fields(params, continuous=True)
+        if (params['centerline'] not in ('CURRENT','LEFT','RIGHT','RETURN','ROUTE')
+                or params['leading_agent'] != 'AUTO' and params['leading_agent'] not in identities
+                or not 0 < params['speed_fraction'] <= 1 or params['speed_cap_mps'] < 0
+                or any(params[k] <= 0 for k in ('headway_s','min_gap_m','acceleration_mps2','deceleration_mps2'))):
+            raise ValueError('经验PDM参数与原帧对象不符或物理量非法')
+        if ('selected_source' in answer and answer['selected_source'] not in
+                ('base_pdm','semantic_pdm','regular_mpc','reflection_pdm','reflection_mpc')):
+            raise ValueError('经验轨迹来源非法')
+        for field in ('quality_before_mpc','quality_after_mpc'):
+            if field in answer and answer[field] is not None and not (number(answer[field]) and 0 <= answer[field] <= 1):
+                raise ValueError('经验PDM或MPC评分非法')
+        if 'reflection_adopted' in answer and type(answer['reflection_adopted']) is not bool:
+            raise ValueError('经验反思采用标记须为布尔值')
     explanation=answer['explanation']
     if (not isinstance(explanation,dict) or set(explanation)!={'情境','依据','参考答案','适用条件'}
         or any(not isinstance(x,str) or not x.strip() for x in explanation.values())
@@ -162,19 +186,31 @@ def _validate_metadata(record):
             or not isinstance(item['reason'],str) or not item['reason'].strip()):
             raise ValueError('经验关注项 ID、排序或依据非法')
         identities.add(item['id'])
-    if (not isinstance(goal,dict) or set(goal)!={'delta_s_m','d_m'}
-        or not number(goal['delta_s_m']) or goal['delta_s_m']<=0 or not number(goal['d_m'])):
-        raise ValueError('经验单Frenet目标缺失、非有限或字段非法')
-    limits=reference['limits']
-    if (any(not number(limits.get(key)) or limits[key]<=0 for key in
-            ('minimum_delta_s_m','maximum_delta_s_m','maximum_lateral_slope'))
-        or limits['maximum_delta_s_m']<limits['minimum_delta_s_m']
-        or not limits['minimum_delta_s_m']<=goal['delta_s_m']<=limits['maximum_delta_s_m']
-        or abs(goal['d_m']-reference['d_ego_m'])>goal['delta_s_m']*limits['maximum_lateral_slope']):
-        raise ValueError('经验单目标违反原帧固定范围或横向几何界')
-    reference_length=float(np.linalg.norm(np.diff(np.asarray(reference['points']),axis=0),axis=1).sum())
-    if reference['s_ego_m']<0 or reference['s_ego_m']+goal['delta_s_m']>reference_length-1e-6:
-        raise ValueError('经验单目标超出原帧参考覆盖')
+    strategy=answer.get('strategy')
+    if 'strategy' in answer:
+        from .strategy import LONGITUDINAL,LATERAL
+        if (not isinstance(strategy,dict) or set(strategy)!={'longitudinal','lateral'} or
+                strategy['longitudinal'] not in LONGITUDINAL or strategy['lateral'] not in LATERAL):
+            raise ValueError('经验策略编号非法')
+    if strategy is None and 'maximum_lateral_slope' not in reference['limits']:
+        raise ValueError('Missing legacy goal limits')
+    if not (goal is None and strategy and strategy['longitudinal']=='L5'):
+        if (not isinstance(goal,dict) or set(goal)!={'delta_s_m','d_m'}
+            or not number(goal['delta_s_m']) or goal['delta_s_m']<=0 or not number(goal['d_m'])):
+            raise ValueError('经验单Frenet目标缺失、非有限或字段非法')
+        limits=reference['limits']
+        if (any(not number(limits.get(key)) or limits[key]<=0 for key in
+                ('minimum_delta_s_m','maximum_delta_s_m'))
+            or limits['maximum_delta_s_m']<limits['minimum_delta_s_m']
+            or not limits['minimum_delta_s_m']<=goal['delta_s_m']<=limits['maximum_delta_s_m']
+            or ('maximum_lateral_slope' in limits and
+                (not number(limits['maximum_lateral_slope']) or limits['maximum_lateral_slope']<=0 or
+                 abs(goal['d_m']-reference['d_ego_m'])>goal['delta_s_m']*limits['maximum_lateral_slope']))):
+            raise ValueError('经验单目标违反原帧固定范围或横向几何界')
+        reference_length=reference.get('chart_length_m',float(np.linalg.norm(np.diff(np.asarray(reference['points']),axis=0),axis=1).sum()))
+        if not number(reference_length): raise ValueError('经验弧长必须有限')
+        if reference['s_ego_m']<0 or reference['s_ego_m']+goal['delta_s_m']>reference_length-1e-6:
+            raise ValueError('经验单目标超出原帧参考覆盖')
     if (not isinstance(quality,dict) or not same_frame(quality) or quality.get('version')!=record.get('version')
         or quality.get('valid') is not True or not number(quality.get('score')) or not 0<=quality['score']<=1
         or quality.get('collision') is not False or quality.get('precollision') is not False

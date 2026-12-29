@@ -137,13 +137,13 @@ FIXED_CONTRACT = {
     "occupancy_distance":{"metric":"observed_soft_iou_with_confirmed_empty"},
     "risk":{"rank_weight":"1/rank"},
     "mpc":{"state":["x","y","psi","v"],"control":["a","delta"],"minimum_speed_mps":0,
-           "constraint_policy":"safety_first_tracking_v2"},
+           "constraint_policy":"mpc_tracking_v3"},
     "models":{"max_total_attempts":6,"sdk_max_retries":0,"retry_backoff_s":[1,2,4,8,16],
               "attention_max_count":3,"answer_protocol_version":"local-goal-frenet-1.0","experience_max_characters":10000,
               "reflection_workers":1,"reflection_waiting_capacity":2},
     "memory":{"snapshot_scope":"episode","drain_before_next_episode":True,"auto_seed":False,"admit_requires_all_checks":True},
-    "execution":{"no_feasible_plan":"minimum_risk_brake_emergency","independent_risk_alarm_with_feasible_plan":"recompute_brake_before_execution",
-                 "invalid_fast_answer":"clear_entire_semantics_same_mpc_base","network_failure_without_answer":"same_mpc_base_audit_only",
+    "execution":{"control_source":"mpc_iterate",
+                 "invalid_fast_answer":"clear_entire_semantics_same_mpc_base","network_failure_without_answer":"same_mpc_base",
                  "reflection_control_effect":"none","reflection_failed_admission":"reject_no_second_reflection"},
 }
 
@@ -286,6 +286,9 @@ def validate_config(config):
         fixed=copy.deepcopy(FIXED_CONTRACT)
         fixed['perception']['fully_occluded_in_current_planning']=True
     _check_fixed(result,fixed)
+    extra_execution=set(result.get('execution',{}))-set(fixed['execution'])
+    if extra_execution:
+        raise ValueError(f'execution 含有停用或未知配置项 {sorted(extra_execution)}')
     from .planning_objects import validate_planning_object_config
     result['planning_objects']=validate_planning_object_config(result.get('planning_objects'))
     if 'bev' in result:
@@ -372,7 +375,6 @@ def validate_config(config):
                 'tracking_max_error_m','tracking_recovery_distance_m','follow_time_headway_s','follow_min_gap_m','terminal_braking_mps2'):
         if key in mpc:_positive(mpc[key],'mpc.'+key)
     if 'body_constraint_tolerance_m' in mpc:_nonnegative(mpc['body_constraint_tolerance_m'],'mpc.body_constraint_tolerance_m')
-    if 'speed_numerical_tolerance_mps' in mpc:_nonnegative(mpc['speed_numerical_tolerance_mps'],'mpc.speed_numerical_tolerance_mps')
     if 'warm_start_recovery_speed_mps' in mpc:
         _nonnegative(mpc['warm_start_recovery_speed_mps'],'mpc.warm_start_recovery_speed_mps')
     if mpc.get('acceleration_min_mps2',-6)>=0 or mpc.get('acceleration_max_mps2',3)<=0:

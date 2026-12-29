@@ -40,19 +40,20 @@ class ProbeSegment:
             raise ContractError("probe segment must contain 1..600 ticks")
         for name in ("throttle", "brake", "steer"):
             object.__setattr__(self, name, finite(getattr(self, name), name))
-        if not 0 <= self.throttle <= .5 or not 0 <= self.brake <= 1 or abs(self.steer) > .2:
+        steering_bound = .55 if self.fit_role == "steering_response" else .2
+        if not 0 <= self.throttle <= .5 or not 0 <= self.brake <= 1 or abs(self.steer) > steering_bound:
             raise ContractError("probe pedal or steering exceeds the bounded calibration envelope")
         if self.throttle > 0 and self.brake > 0:
             raise ContractError("probe cannot request simultaneous throttle and brake")
-        if self.fit_role not in ("legacy", "identification", "transition", "stop_response"):
+        if self.fit_role not in ("legacy", "identification", "transition", "stop_response", "steering_response", "pedal_diagnostic"):
             raise ContractError("unknown probe fitting role")
         if self.entry_speed_range_mps is not None:
             try:
                 interval = tuple(finite(v, "entry_speed_range_mps") for v in self.entry_speed_range_mps)
             except TypeError as exc:
                 raise ContractError("entry speed range must contain two finite speeds") from exc
-            if len(interval) != 2 or not 0 <= interval[0] < interval[1] or self.fit_role != "identification":
-                raise ContractError("entry speed range requires a positive ordered identification domain")
+            if len(interval) != 2 or not 0 <= interval[0] < interval[1] or self.fit_role not in ("identification", "pedal_diagnostic"):
+                raise ContractError("entry speed range requires a positive ordered identification or diagnostic domain")
             object.__setattr__(self, "entry_speed_range_mps", interval)
         if self.speed_ceiling_mps is not None:
             ceiling = positive(self.speed_ceiling_mps, "speed_ceiling_mps")
@@ -61,8 +62,8 @@ class ProbeSegment:
             object.__setattr__(self, "speed_ceiling_mps", ceiling)
         if self.speed_floor_mps is not None:
             floor = positive(self.speed_floor_mps, "speed_floor_mps")
-            if self.throttle or self.steer or self.until_speed_mps is not None or self.fit_role != "identification":
-                raise ContractError("speed floor requires a straight fixed coast/brake identification pulse")
+            if self.throttle or self.steer or self.until_speed_mps is not None or self.fit_role not in ("identification", "pedal_diagnostic"):
+                raise ContractError("speed floor requires a straight fixed coast/brake identification or diagnostic pulse")
             object.__setattr__(self, "speed_floor_mps", floor)
         if self.until_speed_mps is not None:
             target = finite(self.until_speed_mps, "until_speed_mps")
@@ -125,7 +126,9 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
                        wheel_locations=None, submit_control=None, probe_protocol=None):
     """Run a finite development probe and retain actual next-frame evidence.
 
-    The overall protocol is capped at 600 physical ticks. Speed-ended inputs
+    The overall protocol is capped at 600 physical ticks; only the explicitly
+    frozen high-speed direct-pedal profile permits up to1200 ticks, and the
+    repeated low-speed throttle/coast diagnostic permits up to900. Speed-ended inputs
     remain constant until three consecutive measured feedbacks meet the target
     or their finite tick cap expires; an already-reached target is skipped.
     An initial brake-only
@@ -153,13 +156,23 @@ def run_actuator_probe(world, vehicle, *, segments, control_factory, episode_id,
         raise ContractError("probe segments must be an explicit finite sequence") from exc
     if not protocol or any(not isinstance(s, ProbeSegment) for s in protocol):
         raise ContractError("probe segments must be nonempty validated ProbeSegment objects")
-    if sum(s.ticks for s in protocol) > 600:
-        raise ContractError("complete probe protocol cannot exceed 600 physical ticks")
+    maximum_ticks = 600
     if probe_protocol is not None:
-        from .calibration_protocols import validate_probe_protocol
+        from .calibration_protocols import (HIGH_SPEED_PROBE_PROFILE,
+            LOW_SPEED_THROTTLE_COAST_DIAGNOSTIC_PROFILE, validate_probe_protocol)
         probe_protocol = validate_probe_protocol(probe_protocol, protocol, world_hz=world_hz)
+        if probe_protocol["profile"] == HIGH_SPEED_PROBE_PROFILE:
+            maximum_ticks = 1200
+            if speed_limit > 10. or distance_limit > 250.:
+                raise ContractError("high-speed direct-pedal probe is bounded to10m/s and250m")
+        elif probe_protocol["profile"] == LOW_SPEED_THROTTLE_COAST_DIAGNOSTIC_PROFILE:
+            maximum_ticks = 900
+            if speed_limit > 3. or distance_limit > 80.:
+                raise ContractError("low-speed throttle/coast diagnostic is bounded to3m/s and80m")
     elif any(segment.fit_role != "legacy" for segment in protocol):
         raise ContractError("non-legacy fitting roles require a complete declared probe protocol")
+    if sum(s.ticks for s in protocol) > maximum_ticks:
+        raise ContractError(f"complete probe protocol cannot exceed {maximum_ticks} physical ticks")
     first, last = protocol[0], protocol[-1]
     if first.throttle or first.steer or first.brake < .3 or first.ticks < 3 or first.until_speed_mps is not None:
         raise ContractError("first segment must provide at least three straight brake-only warmup ticks")
@@ -361,7 +374,9 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
 
     The supplied provider is a calibration fixture or the real planner, never
     an implicit replacement policy. Four brake-only warmup ticks precede the
-    requested 1..600 tracking ticks. A fresh follower is required so warmup
+    requested 1..600 tracking ticks. Only the frozen high-speed narrow S test
+    permits its exact780 tracking ticks, within a dedicated800-tick cap.
+    A fresh follower is required so warmup
     cannot silently skip frames within an existing PI session. Completion queues
     a terminal brake without ticking, leaving the dedicated world synchronous
     and paused. It does not prove that brake was applied or that a moving car
@@ -369,7 +384,18 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
     Real sessions inject a synchronous no-tick submit_control barrier; None
     remains an explicitly labelled legacy path for offline fixtures only.
     """
-    if exclusive_world is not True or type(steps) is not int or not 1 <= steps <= 600:
+    maximum_steps = 600
+    from .calibration_protocols import (HIGH_SPEED_STEERING_PROFILES, LOW_CREEP_DIAGNOSTIC_TRACKING_PROFILE,
+        TrackingSchedule, validate_tracking_protocol)
+    if isinstance(plan_provider, TrackingSchedule) and plan_provider.profile in HIGH_SPEED_STEERING_PROFILES:
+        if not isinstance(follower, TrajectoryFollower):
+            raise ContractError("high-speed steering calibration requires its actual fresh follower")
+        declared = validate_tracking_protocol(plan_provider.protocol, model=follower.model,
+                                              geometry=plan_provider.geometry)
+        if world_hz != declared["world_hz"] or steps != declared["protocol_max_ticks"]:
+            raise ContractError("high-speed steering calibration must execute its exact frozen clock")
+        maximum_steps = 800
+    if exclusive_world is not True or type(steps) is not int or not 1 <= steps <= maximum_steps:
         raise ContractError("tracking probe requires exclusive ownership and 1..600 steps")
     if not callable(plan_provider) or not callable(record_callback) or not callable(control_factory):
         raise ContractError("tracking plan provider, artifact callback and control factory are required")
@@ -384,7 +410,16 @@ def run_tracking_probe(world, vehicle, *, plan_provider, follower, steps, contro
         raise ContractError("world_hz must be a positive integer")
     step = 1 / positive(world_hz, "world_hz")
     speed_limit, distance_limit = positive(speed_limit_mps, "speed_limit_mps"), positive(distance_limit_m, "distance_limit_m")
-    estimator = CausalFeedback(world_hz)
+    if isinstance(plan_provider, TrackingSchedule) and plan_provider.profile == LOW_CREEP_DIAGNOSTIC_TRACKING_PROFILE:
+        declared = validate_tracking_protocol(plan_provider.protocol, model=follower.model)
+        if world_hz != 20 or steps != declared["protocol_max_ticks"]:
+            raise ContractError("low-creep diagnostic must execute its exact frozen600-step20Hz clock")
+        if speed_limit > 3. or distance_limit > 80.:
+            raise ContractError("low-creep tracking diagnostic is bounded to3m/s and80m")
+    projected=follower.velocity_pi is not None and follower.velocity_pi.forward_velocity_projection
+    estimator = (CausalFeedback(world_hz,forward_only=True,planar_stop_acquisition=True)
+        if getattr(follower.velocity_pi,'planar_stop_acquisition',False) else
+        (CausalFeedback(world_hz,forward_only=True) if projected else CausalFeedback(world_hz)))
     latest = {"observation": None, "feedback": None, "initial": None}
 
     def emit(row):

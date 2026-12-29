@@ -13,7 +13,7 @@ from shapely.ops import unary_union
 
 from .navigation_connections import confirmed_navigation_connections
 
-ASSIGNMENT_PROTOCOL = "lane-topology-role-assignment-1.1"
+ASSIGNMENT_PROTOCOL = "lane-topology-role-assignment-1.2"
 # 开发默认值；仅用于地图连接/数值消歧，不是交通安全距离。
 PARAMETERS = {"connection_gap_m": 2., "connection_angle_rad": math.pi / 3,
               "geometry_tolerance_m": 1e-5,
@@ -84,13 +84,64 @@ def _connection(source, target):
     return distance, angle
 
 
-def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
+def shared_boundary_permission(source, target, position, *, require_broken=False):
+    """Current shared physical boundary evidence; never an invented lane link."""
+    if source is None or target is None or target.id not in (source.left,source.right):
+        return dict(known=False,crossable=False,reason='not_public_adjacent_lane')
+    _,a,_,_=project(source.center,position)
+    _,b,_,_=project(target.center,a)
+    middle=Point((a+b)/2)
+    evidence=[]
+    for lane in (source,target):
+        nearby=[edge for edge in lane.boundaries if len(edge.get('points',[]))>=2
+                and LineString(edge['points']).distance(middle)<=.3]
+        if not nearby or any(type(edge.get('crossable')) is not bool for edge in nearby):
+            return dict(known=False,crossable=False,reason='shared_boundary_permission_unknown')
+        if require_broken and any('broken' not in str(edge.get('kind','')).lower()
+                or 'virtual' in str(edge.get('kind','')).lower() for edge in nearby):
+            return dict(known=True,crossable=False,reason='opposing_borrow_requires_observed_broken_physical_boundary')
+        evidence.extend(dict(lane_id=lane.id,id=edge.get('id'),kind=edge.get('kind'),
+                             crossable=edge['crossable']) for edge in nearby)
+    allowed=all(edge['crossable'] for edge in evidence)
+    return dict(known=True,crossable=allowed,reason='shared_physical_boundary_crossable' if allowed else
+                'noncrossable_shared_boundary',boundary_evidence=evidence)
+
+
+def borrow_navigation_source(scene):
+    """Original navigation lane while ego physically occupies an opposing lane.
+
+    This returns a chart owner, never rewrites the actual native actor lane or
+    the native traffic direction. Missing/ambiguous return evidence is unknown.
+    """
+    lanes={lane.id:lane for lane in scene.lanes}
+    actual=lanes.get(scene.ego.lane_id)
+    if actual is None:return None
+    _,_,native_heading,_=project(actual.center,scene.ego.position)
+    if math.cos(native_heading-scene.ego.heading)>=0:return None
+    candidates=[]
+    for key in (actual.left,actual.right):
+        lane=lanes.get(key)
+        if lane is None or lane.id not in scene.route_lane_ids:continue
+        _,_,heading,_=project(lane.center,scene.ego.position)
+        if math.cos(heading-scene.ego.heading)<=.5:continue
+        permission=shared_boundary_permission(lane,actual,scene.ego.position,require_broken=True)
+        if permission['known'] and permission['crossable']:
+            candidates.append((lane,permission))
+    if len(candidates)!=1:return None
+    lane,permission=candidates[0]
+    return dict(source_lane_id=lane.id,actual_native_lane_id=actual.id,
+                permission=permission,reference_semantics='original_navigation_chart_during_finite_opposing_borrow')
+
+
+def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True, travel_direction=1):
     """为一个角色延伸唯一公开链；导航lane序列优先，完整导航几何消歧。"""
     lanes = {lane.id: lane for lane in scene.lanes}
     if origin_id not in lanes:
         return None
+    if travel_direction not in (-1,1):raise ValueError('native travel direction must be explicit +1/-1')
     origin = lanes[origin_id]
-    points = _clean(origin.center)
+    geometry=lambda lane:_clean(lane.center)[::travel_direction].copy()
+    points = geometry(origin)
     if len(points) < 2:
         return None
     used, decisions = [origin.id], []
@@ -106,16 +157,16 @@ def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
     def choose(source, candidates, forward):
         ranked = []
         for lane in candidates:
-            geometry = _clean(lane.center)
+            lane_geometry = geometry(lane)
             pair = (source.id, lane.id) if forward else (lane.id, source.id)
-            bridge = confirmed.get(pair)
-            connection = (_connection(source.center, geometry) if forward else
-                          _connection(geometry, source.center))
+            bridge = confirmed.get(pair) if travel_direction==1 else None
+            connection = (_connection(geometry(source), lane_geometry) if forward else
+                          _connection(lane_geometry, geometry(source)))
             if bridge is not None:
                 connection = (float(np.linalg.norm(np.diff(bridge['points'], axis=0), axis=1).sum()), 0.)
             if connection is None:
                 continue
-            line = LineString(geometry)
+            line = LineString(lane_geometry)
             distances = np.linspace(0., line.length, max(3, int(line.length/PARAMETERS['branch_sample_step_m'])+1))
             # 整段而非第3个顶点：在共同起段之后仍能辨别直行/转向分支。
             cost = []
@@ -123,7 +174,7 @@ def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
                 p = np.asarray(line.interpolate(float(s)).coords[0])
                 _, foot, h, distance = project(route, p)
                 side = float(np.dot(p-foot, [-math.sin(h), math.cos(h)]))
-                _, _, lane_h, _ = project(geometry, p)
+                _, _, lane_h, _ = project(lane_geometry, p)
                 cost.append(abs(side-expected_d)+distance-abs(side)+2*abs(_wrap(lane_h-h)))
             explicit = 1
             if center_role and lane.id in route_order and source.id in route_order:
@@ -131,6 +182,10 @@ def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
                     explicit = 0
             ranked.append((explicit, float(np.mean(cost))+connection[0]+connection[1], lane.id, lane))
         if not ranked:
+            return None
+        if travel_direction==-1 and len(ranked)!=1:
+            decisions.append(dict(from_lane_id=source.id,direction='forward' if forward else 'backward',
+                source='ambiguous_reverse_native_topology',alternatives=len(ranked)))
             return None
         ranked.sort(key=lambda value: value[:3])
         best = ranked[0]
@@ -146,14 +201,15 @@ def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
     for _ in range(PARAMETERS['max_chain_segments']):
         if project(points, scene.ego.position)[0] >= back_m:
             break
-        candidates = [lane for lane in lanes.values() if before.id in lane.successors and lane.id not in used]
+        candidates = ([lane for lane in lanes.values() if before.id in lane.successors and lane.id not in used]
+            if travel_direction==1 else [lanes[key] for key in before.successors if key in lanes and key not in used])
         previous = choose(before, candidates, False)
         if previous is None:
             break
         used.insert(0, previous.id)
-        bridge = confirmed.get((previous.id, before.id))
-        points = (_join_navigation_connection(previous.center, points, bridge)
-                  if bridge is not None else _join(previous.center, points))
+        bridge = confirmed.get((previous.id, before.id)) if travel_direction==1 else None
+        points = (_join_navigation_connection(geometry(previous), points, bridge)
+                  if bridge is not None else _join(geometry(previous), points))
         if bridge is not None:
             used_connections.insert(0, bridge)
         before = previous
@@ -162,14 +218,15 @@ def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
         s = project(points, scene.ego.position)[0]
         if np.linalg.norm(np.diff(points, axis=0), axis=1).sum()-s >= front_m:
             break
-        candidates = [lanes[key] for key in after.successors if key in lanes and key not in used]
+        candidates = ([lanes[key] for key in after.successors if key in lanes and key not in used]
+            if travel_direction==1 else [lane for lane in lanes.values() if after.id in lane.successors and lane.id not in used])
         following = choose(after, candidates, True)
         if following is None:
             break
         used.append(following.id)
-        bridge = confirmed.get((after.id, following.id))
-        points = (_join_navigation_connection(points, following.center, bridge)
-                  if bridge is not None else _join(points, following.center))
+        bridge = confirmed.get((after.id, following.id)) if travel_direction==1 else None
+        points = (_join_navigation_connection(points, geometry(following), bridge)
+                  if bridge is not None else _join(points, geometry(following)))
         if bridge is not None:
             used_connections.append(bridge)
         after = following
@@ -177,7 +234,8 @@ def trace_lane(scene, origin_id, *, back_m=30., front_m=70., center_role=True):
     shapes.extend(connection['shape'] for connection in used_connections)
     return {"points": points, "lane_ids": used, "shape": unary_union(shapes) if shapes else None,
             "ego_s": project(points, scene.ego.position)[0], "decisions": decisions,
-            "navigation_connections": used_connections}
+            "navigation_connections": used_connections,"native_travel_direction":travel_direction,
+            "native_lane_directions_unchanged":True}
 
 
 def lane_owner(actor, lane_cache):

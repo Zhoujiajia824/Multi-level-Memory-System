@@ -44,7 +44,7 @@ class ActuationModel:
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ContractError(f"{name} is required")
-        if self.provenance not in ("synthetic_fixture", "candidate_from_measurements"):
+        if self.provenance not in ("synthetic_fixture", "candidate_from_measurements", "measurement_nominal_unverified"):
             raise ContractError("actuator maps must be identified as synthetic or measurement candidates")
         if self.steering_scope not in ("full_candidate", "straight_only"):
             raise ContractError("unexpected steering calibration scope")

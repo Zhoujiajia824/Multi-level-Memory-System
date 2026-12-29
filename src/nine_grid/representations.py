@@ -13,7 +13,8 @@ import shapely
 from PIL import Image, ImageDraw, ImageFont
 from .paths import filesystem_path
 from .lane_roles import (ASSIGNMENT_PROTOCOL, PARAMETERS as LANE_ROLE_PARAMETERS,
-                         trace_lane, lane_owner, belongs_to_trace, forward_reachable)
+                         trace_lane, lane_owner, belongs_to_trace, forward_reachable,
+                         borrow_navigation_source)
 from shapely.geometry import Polygon, Point, LineString, box
 from shapely.ops import unary_union
 
@@ -23,9 +24,10 @@ from .configuration import (grid_distance_config, grid_metric_signature,
                             grid_observation_config, grid_observation_signature,
                             occupancy_distance_config, bev_label_config)
 
-# 静态实体不再绘制方向箭头，改变了无字BEV及其DINO输入；旧库保留但不可混检。
-FEATURE_VERSION = "bev-occ-grid-2.1"
-GRID_REPRESENTATION_VERSION = "lane-eight-interaction-2.0"
+# 有限对向借道及公开动物动态候选改变输入对象范围；DINO权重身份不变。
+# 旧库原样保留，必须从原始数据重建表示才能与新范围混检。
+FEATURE_VERSION = "bev-occ-grid-2.2"
+GRID_REPRESENTATION_VERSION = "lane-eight-interaction-2.1"
 OCC_REPRESENTATION_VERSION = "area-occupancy-evidence-2.0"
 CHANNELS = ("crosswalk", "ego", "vehicle", "bicycle", "pedestrian", "static_obstacle")
 # NAVSIM官方对象配色；保留本项目真实尺寸和行人圆形表示。
@@ -150,8 +152,13 @@ def _project(points, data, anchor_s=None):
 
 
 def _frenet(actor, data, anchor_s=None):
+    observed=getattr(actor,'kinematic_observation',None)
+    acceleration_known=observed is None or observed.get('acceleration_known') is True
     if any(np.asarray(value).shape != (2,) or not np.all(np.isfinite(value))
-           for value in (actor.position, actor.velocity, actor.acceleration)) or not np.isfinite(actor.heading):
+           for value in (actor.position, actor.velocity)) or not np.isfinite(actor.heading):
+        return None
+    if acceleration_known and (np.asarray(actor.acceleration).shape!=(2,)
+                               or not np.isfinite(actor.acceleration).all()):
         return None
     s, d, angle, k, kp = _project(actor.position, data, anchor_s)[0]
     t = np.array([math.cos(angle), math.sin(angle)])
@@ -162,10 +169,13 @@ def _frenet(actor, data, anchor_s=None):
     sd = float(np.dot(actor.velocity, t) / denominator)
     dd = float(np.dot(actor.velocity, n))
     # 真值世界加速度转换成 Frenet 坐标的二阶导数，包含曲率耦合项。
-    sdd = float((np.dot(actor.acceleration, t) + kp*d*sd**2 + 2*k*sd*dd) / denominator)
-    ddd = float(np.dot(actor.acceleration, n) - k*denominator*sd**2)
+    acceleration=None
+    if acceleration_known:
+        sdd = float((np.dot(actor.acceleration, t) + kp*d*sd**2 + 2*k*sd*dd) / denominator)
+        ddd = float(np.dot(actor.acceleration, n) - k*denominator*sd**2)
+        acceleration=[sdd,ddd]
     yaw = float((actor.heading-angle+math.pi) % (2*math.pi)-math.pi)
-    return {"position": [float(s), float(d)], "velocity": [sd, dd], "acceleration": [sdd, ddd],
+    return {"position": [float(s), float(d)], "velocity": [sd, dd], "acceleration": acceleration,
             "heading": yaw, "reference_heading": float(angle)}
 
 
@@ -213,6 +223,9 @@ def build_grid(scene: SceneSnapshot, reference=None, current_lane_id=None, refer
     ego_s = ego_f["position"][0]
     lane_by_id = {lane.id: lane for lane in scene.lanes}
     current = lane_by_id.get(current_lane_id or scene.ego.lane_id)
+    borrowed_navigation=borrow_navigation_source(scene)
+    if borrowed_navigation is not None:
+        current=lane_by_id[borrowed_navigation['source_lane_id']]
     # 连续坐标参考可以暂存，但当前车道未被地图确认时不得把旧角色当成当前观测。
     if scene.ego.lane_id not in lane_by_id:
         current = None
@@ -229,7 +242,8 @@ def build_grid(scene: SceneSnapshot, reference=None, current_lane_id=None, refer
         if lane is None:
             lane_shapes[role] = None
             continue
-        trace = trace_lane(scene, lane_id, back_m=rear_m, front_m=front_m, center_role=role == 'center')
+        trace = trace_lane(scene, lane_id, back_m=rear_m, front_m=front_m, center_role=role == 'center',
+                          travel_direction=roads[role].get('native_travel_direction',1) if role!='center' else 1)
         traces[role] = trace
         lane_shapes[role] = trace['shape'] if trace is not None else None
         if trace is not None:
@@ -401,21 +415,30 @@ def build_grid(scene: SceneSnapshot, reference=None, current_lane_id=None, refer
                 slots[name] = dict(shared, **evidence, state="empty" if clear else "unknown",
                                    applicable=True, clear=bool(clear), reason="observed_empty" if clear else evidence["observation_reason"])
     distance_config=grid_distance_config(distance_config)
-    return {"version": FEATURE_VERSION, "representation_version": GRID_REPRESENTATION_VERSION,
-            "valid": not invalid_state_ids, "reason": "可见对象状态无效" if invalid_state_ids else "",
+    unknown_acceleration_ids=sorted([identity for identity,row in selected.items() if row['acceleration'] is None]
+                                    +([scene.ego.id] if ego_f['acceleration'] is None else []))
+    grid={"version": FEATURE_VERSION, "representation_version": GRID_REPRESENTATION_VERSION,
+            "valid": not invalid_state_ids and not unknown_acceleration_ids,
+            "reason": ("可见对象状态无效" if invalid_state_ids else
+                       "acceleration_unknown" if unknown_acceleration_ids else ""),
             "invalid_state_ids": sorted(invalid_state_ids), "coordinates": "common_route_frenet", "slots": slots, "roads": roads,
             "distance_config":distance_config,"metric_signature":grid_metric_signature(distance_config),
             "observation_config": observation_config,
             "observation_signature": grid_observation_signature(observation_config),
             "role_range_m": {"front_m": front_m, "rear_m": rear_m},
             "assignment_protocol": ASSIGNMENT_PROTOCOL, "assignment_parameters": dict(LANE_ROLE_PARAMETERS),
-            "lane_roles": {key: {'lane_ids': value['lane_ids'], 'decisions': value['decisions']}
+            "lane_roles": {key: {'lane_ids': value['lane_ids'], 'decisions': value['decisions'],
+                'native_travel_direction':value['native_travel_direction']}
                            for key, value in traces.items() if value is not None},
+            "finite_opposing_borrow_navigation_chart":borrowed_navigation,
             "object_lane_assignment": sorted(ownership_diagnostics, key=lambda row: row['id']),
             "matrices": matrices, "objects": [selected[key] for key in sorted(selected)],
             "ego": dict(ego_f, id=scene.ego.id, world_position=np.asarray(scene.ego.position).tolist(),
-                        world_velocity=np.asarray(scene.ego.velocity).tolist(), world_acceleration=np.asarray(scene.ego.acceleration).tolist(),
+                        world_velocity=np.asarray(scene.ego.velocity).tolist(),
+                        world_acceleration=(None if ego_f['acceleration'] is None else np.asarray(scene.ego.acceleration).tolist()),
                         world_heading=scene.ego.heading, length=scene.ego.length, width=scene.ego.width)}
+    if unknown_acceleration_ids:grid['unknown_acceleration_ids']=unknown_acceleration_ids
+    return grid
 
 
 class NineGridBuilder:
@@ -466,6 +489,9 @@ class NineGridBuilder:
             raise ValueError("九宫格构建器不可跨轮复用，必须重置状态")
         lanes = {lane.id:lane for lane in scene.lanes}
         observed = scene.ego.lane_id
+        borrowed_navigation=borrow_navigation_source(scene)
+        if borrowed_navigation is not None:
+            observed=borrowed_navigation['source_lane_id']
         switch = self.lane_id is None
         if switch:
             self.lane_id = observed
@@ -802,20 +828,35 @@ def render_bev(scene, labels=True):
     return image.resize((500,1000),Image.Resampling.LANCZOS)
 
 
-def render_goal_overlay(scene,plan):
+def render_goal_overlay(scene,plan, *, stages=()):
     """独立回放图：不回写原模型输入，也不参与图像检索特征。"""
     image=render_bev(scene,labels=True)
     draw=ImageDraw.Draw(image)
-    if len(plan.states)>1:
-        points=_pixel(np.asarray(plan.states)[:,:2],scene.ego)
-        draw.line([tuple(point) for point in points],fill=(0,150,220),width=2)
+    def trajectory(candidate, color, width):
+        if candidate is None or len(candidate.states) < 2:
+            return
+        xy = np.asarray(candidate.states)[:, :2]
+        if np.isfinite(xy).all():
+            draw.line([tuple(point) for point in _pixel(xy, scene.ego)], fill=color, width=width)
+
+    for index, stage in enumerate(stages):
+        for candidate in stage.candidates:
+            if candidate.diagnostics.get("source") == "base_pdm":
+                if index == 0:
+                    trajectory(candidate, (175, 181, 190), 1)
+            else:
+                trajectory(candidate, (204, 165, 230) if index else (123, 195, 242), 1)
+    for index, stage in enumerate(stages):
+        trajectory(stage.winner, (110, 42, 175) if index else (22, 82, 205), 2)
+        trajectory(stage.optimized, (162, 65, 204) if index else (246, 129, 28), 2)
+    trajectory(plan, (0, 154, 75) if stages else (0, 150, 220), 4 if stages else 2)
     state=plan.diagnostics.get('goal_state',{})
     goal=state.get('active_goal')
     if goal is None and state.get('events'):
         goal=state['events'][-1]
     if goal is not None:
         point=_pixel([goal['world_goal']],scene.ego)[0]
-        color=(0,130,60) if goal['status']=='active' else (120,120,120)
+        color=((240,180,0) if stages else (0,130,60)) if goal['status']=='active' else (120,120,120)
         if 0<=point[0]<500 and 0<=point[1]<1000:
             x,y=point;draw.ellipse((x-5,y-5,x+5,y+5),outline=color,width=2)
             draw.line((x-7,y,x+7,y),fill=color,width=1)

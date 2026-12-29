@@ -39,7 +39,7 @@ class EpisodeWriter:
         return str(target.resolve())
 
 
-def make_record(scene,reps,answer,quality,asset_path=None):
+def make_record(scene,reps,answer,quality,asset_path=None,*,plan=None):
     # 经验正文只保存本帧实际允许给模型的对象；完整原帧仍留在审计资产中。
     from .perception_scope import perception_scene
     scene, scope = perception_scene(scene)
@@ -52,6 +52,22 @@ def make_record(scene,reps,answer,quality,asset_path=None):
         situation['观测来源']=scene.diagnostics['observation_policy']
     situation['对象输入范围']={'version':scope['version'], **scope['settings']}
     selected={'attention':answer.attention,'local_goal':answer.local_goal,'explanation':answer.explanation}
+    from .contracts import PDM_OUTPUT_PROTOCOL_VERSION
+    if answer.output_protocol_version == PDM_OUTPUT_PROTOCOL_VERSION:
+        selected['strategy']={'longitudinal':answer.longitudinal_strategy,'lateral':answer.lateral_strategy}
+        # 语义采样的中心参数与实际胜出候选可以不同。缺少规划证据时只保留模型配置。
+        if plan is None:
+            selected['pdm_parameters']=copy.deepcopy(answer.pdm_parameters)
+        else:
+            if plan.frame_id!=scene.frame_id or plan.time!=scene.time:
+                raise ValueError('不能使用其他帧的PDM规划证据建立经验')
+            pdm=plan.diagnostics['pdm']
+            source=plan.diagnostics['final_source']
+            selected.update(pdm_parameters=copy.deepcopy(pdm['selected_pdm_parameters']),
+                            selected_source=source,
+                            quality_before_mpc=pdm['best_pdm_score'],
+                            quality_after_mpc=pdm['mpc_score'],
+                            reflection_adopted=source in ('reflection_pdm','reflection_mpc'))
     assets={**scene.assets}
     if asset_path:
         assets['original_scene']=asset_path

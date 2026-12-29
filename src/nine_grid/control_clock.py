@@ -26,8 +26,8 @@ def _integer_ratio(value, name):
 def execution_prefix_count(config=None):
     """返回一次重规划之间必须执行的 MPC 控制段数，不修改配置。
 
-    例如物理 50Hz、MPC 网格 0.1s、重规划 1Hz 时，每个 MPC 段
-    仍含 5 个物理子步；本次控制窗口消费 10 段，而非保持首控制 1s。
+    例如物理50Hz、MPC网格0.1s、重规划1Hz时，每段含5个真实
+    物理帧，本次窗口消费10段；数值积分子步独立，不决定世界帧数。
     """
     if config is None:
         config = {}
@@ -39,10 +39,10 @@ def execution_prefix_count(config=None):
     physics_hz = _positive(clock.get('physics_hz', 50), 'clock.physics_hz')
     planner_hz = _positive(clock.get('planner_hz', 10), 'clock.planner_hz')
     step_s = _positive(mpc.get('step_s', .1), 'mpc.step_s')
-    physics_steps = _integer_ratio(step_s * physics_hz, '每个 MPC 段的物理子步数')
+    _integer_ratio(step_s * physics_hz, '每个 MPC 段的真实物理帧数')
     substeps = mpc.get('physics_substeps', 5)
-    if type(substeps) is not int or substeps != physics_steps:
-        raise ValueError('MPC 子步数必须等于 MPC 采样间隔乘物理频率')
+    if type(substeps) is not int or substeps < 1:
+        raise ValueError('MPC 数值积分子步数必须为正整数')
     prefix = _integer_ratio(1. / (planner_hz * step_s), '重规划周期包含的 MPC 控制段数')
     horizon_steps = mpc.get('horizon_steps', 30)
     if type(horizon_steps) is not int or horizon_steps < 2:

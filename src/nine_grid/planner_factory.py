@@ -4,10 +4,8 @@ def create_planner(config):
     if backend == 'mpc':
         from .planner import Planner
         return Planner(config)
-    if backend == 'pdm':
-        try:
-            from .pdm_planner import Planner as PDMPlanner
-        except ImportError as exc:
-            raise ValueError('本分支未安装PDM规划后端，请使用EP-Driver-CARLA-PDM分支') from exc
-        return PDMPlanner(config)
+    if backend in ('pdm', 'pdm_mpc'):
+        from .pdm_config import configure_pdm
+        from .pdm_mpc_planner import PDMPlanner
+        return PDMPlanner(configure_pdm(config))
     raise ValueError('未知规划后端：' + str(backend))

@@ -16,6 +16,8 @@
 # 运行配置与安全模板；个人模型地址、密钥配置不上传。
 /config/*
 !/config/parameters.json
+!/config/pdm.json
+!/config/pdm_prompts.yaml
 !/config/prompts.yaml
 !/config/scenarios.yaml
 !/config/verified_dependencies.txt
@@ -44,6 +46,8 @@
 !/scripts/run_highway.py
 !/scripts/inspect_fail2drive_vehicle.py
 !/scripts/calibrate_fail2drive_vehicle.py
+!/scripts/run_fail2drive.py
+!/scripts/view_fail2drive.py
 !/scripts/capture_highway.py
 !/scripts/memory_admin.py
 
@@ -74,6 +78,7 @@
 !/docs/
 /docs/*
 !/docs/eight_grid_storage.md
+!/docs/FAIL2DRIVE_PDM.md
 /outputs/
 /data/
 /.cache/

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shapely
 
+from .geometry import polygonal_part
 from .object_scope import lane_role_geometry
 
 
@@ -20,7 +21,7 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
                 continue
             lane, polygon, center = cache[identity]
             # 宽大的交叉口地图面不能授权横向支路。保留真实多边形与车道宽带的交集。
-            part = polygon.intersection(center.buffer(float(lane.width)/2, cap_style=2))
+            part = polygonal_part(polygon.intersection(center.buffer(float(lane.width)/2, cap_style=2)))
             if not part.is_empty:
                 parts.append(part)
                 selected.add(identity)
@@ -33,11 +34,13 @@ def build_lane_potential_domain(scene, front_m=120., rear_m=20.):
                 connections.add(pair)
     if not parts:
         raise ValueError('势场缺少已确认的当前车道几何，不能使用整个可行驶地图代替')
-    domain = shapely.union_all(parts).intersection(scene.drivable)
+    clipped = shapely.union_all(parts).intersection(scene.drivable)
+    domain = polygonal_part(clipped)
     if domain.is_empty or not domain.is_valid:
         raise ValueError('导航车道势场域为空或几何无效')
     return domain, {
         'version': 'lane-potential-domain-1.1',
+        'clip_type': clipped.geom_type, 'domain_type': domain.geom_type,
         'lane_ids': sorted(selected),
         'chains': {side: None if trace is None else trace['lane_ids'] for side, trace in traces.items()},
         'current_lane_association': (traces['center'].get('current_lane_association')

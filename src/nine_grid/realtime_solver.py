@@ -67,7 +67,7 @@ class Dynamics:
 
 
 class QuadraticSolver:
-    """OSQP 只负责当前线性化子问题；最终执行资格由真实几何复核决定。"""
+    """OSQP求解线性化子问题，输出供SQP线搜索使用的方向。"""
     def __init__(self,n,maximum_iterations=600,tolerance=1e-6):
         self.n=n;self.maximum_iterations=maximum_iterations;self.tolerance=tolerance
         self.solvers={}
@@ -77,7 +77,7 @@ class QuadraticSolver:
     def solve(self,hessian,gradient,matrix,lower,upper,step_lower,step_upper):
         begin=time.perf_counter()
         # 空的物理控制箱与信赖域交集没有可解QP，不能交给CasADi抛异常，
-        # 更不能交换上下界或裁剪边界来掩盖不可行。调用方仍只可执行已验收候选。
+        # 不能交换上下界或裁剪边界来掩盖不可行。
         self.last_diagnostics={'valid':False,'scaled_stationarity_inf':None,'scaled_primal_violation':None}
         invalid_box=np.flatnonzero(np.asarray(step_lower)>np.asarray(step_upper))
         if len(invalid_box):
@@ -102,7 +102,7 @@ class QuadraticSolver:
         if key not in self.solvers:
             if len(self.solvers)>=8:self.solvers.pop(next(iter(self.solvers)))
             rr,cc=np.nonzero(mask);sparsity=ca.Sparsity.triplet(rows,self.n,rr.tolist(),cc.tolist())
-            # 仅消去在信赖域内必然不活跃的线性约束；真实几何仍完整复核。
+            # 仅消去在信赖域内必然不活跃的线性约束。
             setup_started=time.perf_counter()
             self.solvers[key]=(ca.conic('real_time_qp','osqp',
                 {'h':ca.Sparsity.dense(self.n,self.n),'a':sparsity},
@@ -118,6 +118,7 @@ class QuadraticSolver:
         rr,cc=sparsity.get_triplet()
         scaled_hessian=hessian*scale[:,None]*scale[None,:];scaled_gradient=gradient*scale
         result=solver(h=scaled_hessian,g=scaled_gradient,
+                      x0=np.zeros(len(scale)), lam_a0=np.zeros(rows), lam_x0=np.zeros(len(scale)),
             a=ca.DM(sparsity,scaled[rr,cc]),lba=lower,uba=upper,lbx=low_box,ubx=high_box)
         z=result['x'].full().ravel();step=z*scale
         dual_rows=result['lam_a'].full().ravel();dual_box=result['lam_x'].full().ravel()
@@ -134,8 +135,7 @@ class QuadraticSolver:
                     scaled_primal_violation=primal_violation)
         stats=solver.stats()
         status=str(stats.get('return_status','未知'))
-        # 固定迭代RTI允许检查已优化但未达到QP终止精度的迭代点；
-        # 只有后续原动力学、实体、道路与全部控制边界验收合格才能执行。
+        # 迭代上限或精度不足时仍可用有限方向试探目标改进。
         eligible=bool(stats.get('success',False)) or status in ('maximum iterations reached','solved inaccurate')
         return step,eligible,status,time.perf_counter()-begin
 
