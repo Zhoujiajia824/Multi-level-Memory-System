@@ -1,10 +1,10 @@
-"""模型四部分回答与旧经验存储之间的显式兼容层；不改变控制或目标语义。"""
+"""MPC 3.0 和 PDM 4.0 模型回答的结构校验及旧经验兼容层。"""
 from __future__ import annotations
 
 import math
 
-from .contracts import MODEL_OUTPUT_PROTOCOL_VERSION
-
+from .contracts import MODEL_OUTPUT_PROTOCOL_VERSION, PDM_OUTPUT_PROTOCOL_VERSION
+from .pdm_parameters import validate_fields
 from .strategy import LATERAL as LATERAL_ACTIONS, LONGITUDINAL as LONGITUDINAL_ACTIONS
 
 
@@ -18,13 +18,18 @@ def _text(value, label):
         raise ValueError(f"{label}必须为非空字符串")
 
 
-def normalize_model_output(data):
-    """在线只接受3.0，已有经验独立按存储协议读取。"""
+def normalize_model_output(data, *, protocol=MODEL_OUTPUT_PROTOCOL_VERSION, continuous=False):
+    """协议由运行后端指定，模型不能通过修改回答字段自行切换到连续调参。"""
     if not isinstance(data, dict):
         raise ValueError("回答必须为JSON对象")
-    modern = set(data) == {"scene", "decision", "attention", "local_goal"}
-    if not modern:
-        raise ValueError("driving-decision-3.0要求四个顶层字段")
+    fields = ("scene", "decision", "attention", "local_goal")
+    if protocol == PDM_OUTPUT_PROTOCOL_VERSION:
+        _object(data, (*fields, "pdm_parameters"), protocol)
+        validate_fields(data["pdm_parameters"], continuous)
+    elif protocol == MODEL_OUTPUT_PROTOCOL_VERSION:
+        _object(data, fields, protocol)
+    else:
+        raise ValueError("未知的模型回答协议")
     scene = data["scene"]
     _object(scene, ("description", "reason"), "scene")
     for key in ("description", "reason"):
@@ -62,7 +67,7 @@ def normalize_model_output(data):
         if not finite:
             raise ValueError("local_goal坐标必须为有限数值，不接受布尔值")
     lateral, longitudinal = decision["lateral"], decision["longitudinal"]
-    # 仅供旧经验契约及GoalManager使用的投影。完整四部分另存ModelAnswer.model_output。
+    # 仅供旧经验契约及GoalManager使用的投影。完整回答另存ModelAnswer.model_output。
     # “适用条件”是程序兼容说明，不冒充模型生成的额外结论。
     explanation = {
         "情境": scene["description"],
@@ -74,4 +79,4 @@ def normalize_model_output(data):
         ),
         "适用条件": scene["reason"],
     }
-    return attention, goal, explanation, MODEL_OUTPUT_PROTOCOL_VERSION
+    return attention, goal, explanation, protocol

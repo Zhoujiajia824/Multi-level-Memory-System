@@ -144,8 +144,27 @@ def _validate_metadata(record):
             or not vector(actor.get('尺寸'),2) or any(x<=0 for x in actor['尺寸'])):
             raise ValueError('经验情境中的对象信息不完整或数值非法')
         identities.add(actor['id'])
-    if not isinstance(answer,dict) or set(answer)-{'strategy'}!={'attention','local_goal','explanation'}:
+    # 老库只保存原帧目标与关注，策略、PDM及优化证据仅在有真实记录时读取。
+    pdm_fields = {'pdm_parameters','selected_source','quality_before_mpc','quality_after_mpc','reflection_adopted'}
+    if not isinstance(answer,dict) or set(answer)-pdm_fields-{'strategy'}!={'attention','local_goal','explanation'}:
         raise ValueError('经验参考答案结构不完整')
+    if pdm_fields.intersection(answer):
+        from .pdm_parameters import validate_fields
+        params = answer.get('pdm_parameters')
+        validate_fields(params, continuous=True)
+        if (params['centerline'] not in ('CURRENT','LEFT','RIGHT','RETURN','ROUTE')
+                or params['leading_agent'] != 'AUTO' and params['leading_agent'] not in identities
+                or not 0 < params['speed_fraction'] <= 1 or params['speed_cap_mps'] < 0
+                or any(params[k] <= 0 for k in ('headway_s','min_gap_m','acceleration_mps2','deceleration_mps2'))):
+            raise ValueError('经验PDM参数与原帧对象不符或物理量非法')
+        if ('selected_source' in answer and answer['selected_source'] not in
+                ('base_pdm','semantic_pdm','regular_mpc','reflection_pdm','reflection_mpc')):
+            raise ValueError('经验轨迹来源非法')
+        for field in ('quality_before_mpc','quality_after_mpc'):
+            if field in answer and answer[field] is not None and not (number(answer[field]) and 0 <= answer[field] <= 1):
+                raise ValueError('经验PDM或MPC评分非法')
+        if 'reflection_adopted' in answer and type(answer['reflection_adopted']) is not bool:
+            raise ValueError('经验反思采用标记须为布尔值')
     explanation=answer['explanation']
     if (not isinstance(explanation,dict) or set(explanation)!={'情境','依据','参考答案','适用条件'}
         or any(not isinstance(x,str) or not x.strip() for x in explanation.values())

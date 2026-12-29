@@ -2,7 +2,27 @@
 from __future__ import annotations
 
 import numpy as np
-from shapely.geometry import Point, Polygon
+from shapely.geometry import MultiPolygon, Point, Polygon
+
+
+def iter_polygons(geometry):
+    """只遍历面分量，点、线接触没有占据面积，面内孔洞保持不变。"""
+    if geometry.is_empty:
+        return
+    if geometry.geom_type == "Polygon":
+        yield geometry
+    elif geometry.geom_type in ("MultiPolygon", "GeometryCollection"):
+        for part in geometry.geoms:
+            yield from iter_polygons(part)
+
+
+def polygonal_part(geometry):
+    """从道路裁剪结果取全部面。无面时返回空面，交由调用方检查。"""
+    if geometry.geom_type in ("Polygon", "MultiPolygon"):
+        return geometry
+    # 两个区域可能在别处仅边界相切。不能用凸包、扩边或选最大面替代原区域。
+    parts = list(iter_polygons(geometry))
+    return parts[0] if len(parts) == 1 else MultiPolygon(parts)
 
 
 def lane_speed_limits(scene, maximum):

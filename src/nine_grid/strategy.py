@@ -40,9 +40,12 @@ def validate_strategy(settings):
 
 def profile(config, longitudinal, lateral):
     settings = config.get("strategy") or defaults()["strategy"]
+    if (len(settings["longitudinal"][longitudinal])!=len(LONG_FIELDS)
+            or len(settings["lateral"][lateral])!=len(LAT_FIELDS)):
+        raise ValueError("策略参数维度不匹配")
     return dict(longitudinal=longitudinal, lateral=lateral,
-                **dict(zip(LONG_FIELDS, settings["longitudinal"][longitudinal], strict=True)),
-                **dict(zip(LAT_FIELDS, settings["lateral"][lateral], strict=True)))
+                **dict(zip(LONG_FIELDS, settings["longitudinal"][longitudinal])),
+                **dict(zip(LAT_FIELDS, settings["lateral"][lateral])))
 
 
 def rejection(matrix, longitudinal, lateral, facts):

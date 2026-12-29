@@ -19,6 +19,7 @@ from shapely.ops import unary_union
 
 from .contracts import Actor, SceneSnapshot, Representations
 from .grid_storage import save_grid
+from .geometry import iter_polygons as _iter_polygons
 from .configuration import (grid_distance_config, grid_metric_signature,
                             grid_observation_config, grid_observation_signature,
                             occupancy_distance_config, bev_label_config)
@@ -512,12 +513,6 @@ class NineGridBuilder:
         self.cached_frame,self.cached_grid = None,None
 
 
-def _iter_polygons(geometry):
-    if geometry.is_empty:
-        return []
-    return [geometry] if geometry.geom_type == "Polygon" else [g for g in geometry.geoms if g.geom_type == "Polygon"]
-
-
 def _crosswalks(scene):
     return [Polygon(p) for p in scene.rules.get("crosswalks", []) if len(p) >= 3]
 
@@ -902,7 +897,8 @@ class DINOExtractor:
         array = (array-np.array([.485,.456,.406],dtype=np.float32))/np.array([.229,.224,.225],dtype=np.float32)
         return array.transpose(2,0,1).copy()
 
-    def __call__(self, image_path):
+    def load(self):
+        """Load local weights and verify their identity without retrieving a memory."""
         import torch
         if self._model is None:
             from transformers import AutoModel
@@ -913,6 +909,11 @@ class DINOExtractor:
             # 一次加载只计算一次身份；后续帧直接复用，不再次遍历权重。
             self.signature=dino_state_signature(model.state_dict(),model.config.to_dict())
             self._model=model
+        return self.signature
+
+    def __call__(self, image_path):
+        import torch
+        self.load()
         tensor = torch.from_numpy(self.preprocess(image_path)).unsqueeze(0).to(self.device)
         with torch.inference_mode():
             result = self._model(pixel_values=tensor).last_hidden_state[:,0,:]

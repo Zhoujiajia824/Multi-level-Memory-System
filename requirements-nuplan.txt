@@ -1,0 +1,16 @@
+# EP-Plan overlay for a separate Linux nuPlan devkit v1.2 Python 3.9 environment.
+# Install the official SDK and its own dependencies first, including PyTorch.
+# Do not use the highway-env Python 3.12 environment or its requirements.
+numpy==1.23.4
+scipy==1.13.1
+shapely==2.0.7
+casadi==3.7.2
+pillow>=9.1,<12
+pandas>=1.5,<2.1
+pyarrow>=10
+PyYAML>=6
+# Optional for groups B and C
+openai>=1.50,<2
+# Additional dependencies for C1 (read-only local DINOv2)
+transformers>=4.41,<4.52
+safetensors>=0.4

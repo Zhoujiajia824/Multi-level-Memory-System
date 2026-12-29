@@ -146,8 +146,8 @@ FIXED_CONTRACT = {
               "attention_max_count":3,"answer_protocol_version":"local-goal-frenet-1.0","experience_max_characters":10000,
               "output_protocol":"driving-decision-3.0","model_id":"qwen3-vl-32b"},
     "memory":{"snapshot_scope":"episode","drain_before_next_episode":True,"auto_seed":False,"admit_requires_all_checks":True},
-    "execution":{"no_feasible_plan":"minimum_risk_brake_emergency","independent_risk_alarm_with_feasible_plan":"recompute_brake_before_execution",
-                 "invalid_fast_answer":"clear_entire_semantics_same_mpc_base","network_failure_without_answer":"same_mpc_base_audit_only",
+    "execution":{"control_source":"mpc_iterate",
+                 "invalid_fast_answer":"clear_entire_semantics_same_mpc_base","network_failure_without_answer":"same_mpc_base",
                  "reflection_control_effect":"same_frame_non_degrading","reflection_failed_admission":"reject_no_second_reflection"},
 }
 
@@ -270,6 +270,77 @@ def _unit_interval(value,name):
     if not 0<=value<=1:raise ValueError(f'{name} 必须位于 [0,1]')
 
 
+def _configure_pdm(result, fixed):
+    """旧命令保持 MPC 3.0。新后端的实际契约一并写入运行快照。"""
+    from .strategy import defaults
+    from .pdm_parameters import validate_pdm_parameters
+    if not isinstance(result.get('pdm', {}), dict):
+        raise ValueError("pdm 必须为对象")
+    pdm = result['pdm'] = _merge(defaults()['pdm'], result.get('pdm', {}))
+    validate_pdm_parameters(result)
+    quality = result.get('quality', {})
+    comfort = quality.get('comfort')
+    if not isinstance(comfort,dict) or set(comfort) != set(defaults()['quality']['comfort']):
+        raise ValueError('quality.comfort 必须完整提供评分和优化共用的七项阈值')
+    _positive(quality.get('progress_floor_m'), 'quality.progress_floor_m')
+    for key in ('score_tolerance', 'idm_exponent', 'q_longitudinal', 'r_longitudinal',
+                'r_lateral', 'lqr_min_speed_mps', 'transition_time_s', 'transition_min_m'):
+        _positive(pdm[key], 'pdm.' + key)
+    _unit_interval(pdm['reflection_threshold'], 'pdm.reflection_threshold')
+    if pdm['score_tolerance'] >= 1:
+        raise ValueError('pdm.score_tolerance 必须小于 1')
+    trigger = pdm['mpc_trigger']
+    if (not isinstance(trigger, dict) or set(trigger) != {'mode', 'threshold'}
+            or trigger['mode'] not in ('non_perfect', 'always', 'threshold', 'off')):
+        raise ValueError('pdm.mpc_trigger 仅支持 non_perfect、always、threshold 或 off')
+    _positive(trigger['threshold'], 'pdm.mpc_trigger.threshold')
+    _unit_interval(trigger['threshold'], 'pdm.mpc_trigger.threshold')
+    _unit_interval(pdm['lqr_first_preview_ratio'], 'pdm.lqr_first_preview_ratio')
+    for key in ('debug_trajectories','suppress_repeat_reflection'):
+        if type(pdm[key]) is not bool:
+            raise ValueError('pdm.'+key+' 必须为布尔值')
+    if type(pdm['lqr_horizon_steps']) is not int or pdm['lqr_horizon_steps'] < 1:
+        raise ValueError('pdm.lqr_horizon_steps 必须为正整数')
+    for key, values, count in [('q_lateral', pdm['q_lateral'], 3),
+                               ('regular', pdm['sampling']['regular'], 2),
+                               ('reflection', pdm['sampling']['reflection'], 2)]:
+        if not isinstance(values, list) or len(values) != count:
+            raise ValueError('pdm.'+key+' 维度错误')
+        for value in values:
+            _positive(value,'pdm.'+key)
+    offsets = pdm['base_offsets_m']
+    if (not isinstance(offsets, list) or not 1 <= len(offsets) <= 3 or 0 not in offsets
+            or any(type(v) not in (int,float) or v not in pdm['offsets_m'] for v in offsets)
+            or len(set(offsets)) != len(offsets)):
+        raise ValueError('基础偏移必须含中心线且最多三种合法偏移')
+    r = pdm['refinement']
+    if not isinstance(r,dict):
+        raise ValueError('pdm.refinement 必须为对象')
+    for key in ('formal_sqp_max_iterations', 'development_sqp_max_iterations'):
+        if type(r[key]) is not int or r[key] < 1:
+            raise ValueError('pdm.refinement.'+key+' 必须为正整数')
+    for key in ('min_cost_improvement', 'speed_weight', 'lateral_weight',
+                'acceleration_weight', 'steering_weight', 'reference_min_scale',
+                'reference_max_scale', 'comfort_mean_weight', 'comfort_peak_weight'):
+        _nonnegative(r[key], 'pdm.refinement.'+key)
+    if r['reference_min_scale'] > r['reference_max_scale']:
+        raise ValueError('pdm.refinement.reference_min_scale 不能超过 reference_max_scale')
+    _positive(r['reference_exponent'], 'pdm.refinement.reference_exponent')
+    for key in ('reference_cost', 'apf_enabled'):
+        if type(r[key]) is not bool:
+            raise ValueError('pdm.refinement.'+key+' 必须为布尔值')
+    fixed = copy.deepcopy(fixed)
+    fixed['quality']['minimum_score'] = pdm['reflection_threshold']
+    fixed['models']['output_protocol'] = 'driving-decision-4.0'
+    fixed['execution'].update(control_source='selected_trajectory',
+        invalid_fast_answer='clear_entire_semantics_base_pdm', network_failure_without_answer='base_pdm',
+        reflection_control_effect='same_frame_strict_improvement')
+    for name, key in [('quality', 'minimum_score'), ('models','output_protocol')]:
+        result.setdefault(name,{})[key] = fixed[name][key]
+    result.setdefault('execution',{}).update(fixed['execution'])
+    return fixed
+
+
 def validate_config(config):
     """返回独立副本，拒绝固定契约变更、时钟冲突和无意义的数值配置。"""
     if not isinstance(config,dict):raise ValueError('配置必须为对象')
@@ -289,7 +360,19 @@ def validate_config(config):
         # CARLA按本轮明确授权采用范围真值，不继续套用highway的遮挡权限。
         fixed=copy.deepcopy(FIXED_CONTRACT)
         fixed['perception']['fully_occluded_in_current_planning']=True
+    backend = result.get('planner',{}).get('backend','mpc')
+    if backend not in ('mpc','pdm','pdm_mpc'):
+        raise ValueError('planner.backend必须是mpc、pdm或pdm_mpc')
+    if backend != 'mpc':
+        if result.get('platform','highway') not in ('highway','highway-env','nuplan'):
+            raise ValueError('当前两个PDM后端只适配 highway-env 和 nuPlan')
+        if result.get('platform')=='nuplan' and result['clock']['planner_hz']!=10:
+            raise ValueError('nuPlan闭环按官方10Hz场景回调重规划')
+        fixed = _configure_pdm(result, fixed)
     _check_fixed(result,fixed)
+    unknown_execution=set(result.get('execution',{}))-set(fixed['execution'])
+    if unknown_execution:
+        raise ValueError(f'execution 包含已停用或未知的配置项 {sorted(unknown_execution)}')
     from .planning_objects import validate_planning_object_config
     result['planning_objects']=validate_planning_object_config(result.get('planning_objects'))
     if 'bev' in result:
@@ -321,8 +404,8 @@ def validate_config(config):
     for key in ('enabled','dino'):
         if key in diagnostics and type(diagnostics[key]) is not bool:
             raise ValueError('diagnostics.'+key+'必须为布尔值')
-    if result.get('planner',{}).get('backend','mpc') not in ('mpc','pdm'):
-        raise ValueError('planner.backend必须是mpc或pdm')
+    if backend != 'mpc' and (physics != 50 or fast != 1):
+        raise ValueError('PDM后端要求50Hz物理推进和1Hz常规决策')
     for name,value in (('physics_hz',physics),('planner_hz',planner),('fast_hz',fast)):
         _positive(value,'clock.'+name)
     if 'episode_seconds' in clock:_positive(clock['episode_seconds'],'clock.episode_seconds')
@@ -467,6 +550,7 @@ def validate_config(config):
         if key in quality:_positive(quality[key],'quality.'+key)
     for key,value in quality.get('comfort',{}).items():
         if key=='long_accel_min_mps2':
+            _number(value,'quality.comfort.'+key)
             if value>=0:raise ValueError('舒适制动加速度下界必须为负')
         else:_positive(value,'quality.comfort.'+key)
     models=result.get('models',{})
@@ -487,8 +571,8 @@ def validate_config(config):
         validate_scenario_settings(settings,name)
         if 'env_id' in settings and settings['env_id']!=env_ids[name]:raise ValueError(f'{name} 的环境实现固定为 {env_ids[name]}')
     platform = result.get('platform', 'highway')
-    if platform not in ('highway', 'carla'):
-        raise ValueError('platform仅支持highway或carla')
+    if platform not in ('highway', 'carla', 'nuplan'):
+        raise ValueError('platform仅支持highway、nuplan或carla')
     if platform == 'highway':
         highway_settings(result,result.get('scenario','highway'))
     return result

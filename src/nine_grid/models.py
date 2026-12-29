@@ -12,9 +12,10 @@ from pathlib import Path
 import numpy as np
 import yaml
 from shapely.geometry import LineString,box
-from .contracts import ModelAnswer, plain
+from .contracts import ModelAnswer, PDM_OUTPUT_PROTOCOL_VERSION, output_protocol, plain
 from .geometry import world_to_ego, wrap_angle
 from .decision_protocol import normalize_model_output
+from .pdm_parameters import continuous_mode, pdm_options, resolve_parameters, validate_live_pdm
 from .object_scope import scope_scene
 from .perception_scope import perception_scene
 
@@ -40,8 +41,8 @@ def _unique_prompt_mapping(loader,node):
 _PromptLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,_unique_prompt_mapping)
 
 
-def load_system_prompts(path=DEFAULT_PROMPTS_PATH):
-    """从UTF-8 YAML加载两份独立系统提示词，保留原文及换行，不做格式插值。"""
+def load_system_prompts(path=DEFAULT_PROMPTS_PATH, config=None):
+    """按运行协议选择模板。旧的双模板配置仍可用于 MPC。"""
     path=Path(path).resolve()
     try:
         data=yaml.load(path.read_text(encoding='utf-8-sig'),Loader=_PromptLoader)
@@ -49,12 +50,22 @@ def load_system_prompts(path=DEFAULT_PROMPTS_PATH):
         raise ValueError(f'无法读取提示词YAML：{path}（{type(exc).__name__}）') from None
     if not isinstance(data,dict) or set(data)!={'fast','reflection'}:
         raise ValueError('提示词YAML必须且仅包含 fast、reflection')
-    for role in ('fast','reflection'):
+    pdm = output_protocol(config) == PDM_OUTPUT_PROTOCOL_VERSION
+    for role,parts in (("fast", {"pdm_shared","pdm_discrete"}), ("reflection", {"pdm_revision","pdm_continuous"})):
         entry=data[role]
-        if not isinstance(entry,dict) or set(entry)!={'system'}:
-            raise ValueError(f'提示词 {role} 必须且仅包含 system')
-        if not isinstance(entry['system'],str) or not entry['system'].strip():
-            raise ValueError(f'提示词 {role}.system 必须为非空文本')
+        if not isinstance(entry,dict) or set(entry) not in ({"system"}, {"system"} | parts):
+            raise ValueError(f"提示词 {role} 缺少 system 或存在未识别的模板字段")
+        if not all(isinstance(part, str) and part.strip() for part in entry.values()):
+            raise ValueError(f"提示词 {role} 各模板必须为非空文本")
+        if pdm and not parts.issubset(entry):
+            raise ValueError("PDM 后端需要完整的 driving-decision-4.0 提示词")
+    if pdm:
+        common, discrete = data["fast"]["pdm_shared"], data["fast"]["pdm_discrete"]
+        if config.get("platform") == "nuplan":
+            common = common.replace("原生图向右+x向下+y。", "图像仅为当前闭环BEV。")
+        revision = data["reflection"]["pdm_revision"]
+        response = data["reflection"]["pdm_continuous"] if continuous_mode(config, "reflection") else discrete
+        return {"fast": common + discrete, "reflection": common + revision + response}
     return {role:data[role]['system'] for role in ('fast','reflection')}
 
 
@@ -63,7 +74,7 @@ class CommunicationFailure(RuntimeError):
 
 
 class VisionClient:
-    def __init__(self,role,settings,transport=None,sleeper=time.sleep):
+    def __init__(self,role,settings,transport=None,sleeper=time.sleep,config=None):
         if role not in ('fast','reflection'):
             raise ValueError('模型角色必须为 fast 或 reflection')
         self.role=role
@@ -79,7 +90,7 @@ class VisionClient:
             return
         system=settings.get('system_prompt')
         if system is None:
-            system=load_system_prompts()[role]
+            system=load_system_prompts(config=config)[role]
             self.settings['prompts_config']=str(DEFAULT_PROMPTS_PATH)
         if not isinstance(system,str) or not system.strip():
             raise ValueError(f'{role} 系统提示词必须为非空文本')
@@ -208,7 +219,10 @@ def parse_answer(raw,scene,source='fast',max_characters=6000,reference=None,conf
         data=json.loads(serialized,object_pairs_hook=_unique_answer_object)
     except (ValueError,TypeError):
         raise ValueError('回答不是单个有效 JSON') from None
-    attention,goal,explanation,output_protocol=normalize_model_output(data)
+    protocol = output_protocol(config)
+    is_pdm = protocol == PDM_OUTPUT_PROTOCOL_VERSION
+    continuous = is_pdm and continuous_mode(config, source)
+    attention,goal,explanation,_=normalize_model_output(data, protocol=protocol, continuous=continuous)
     scene, _ = perception_scene(scene, config)
     ids={actor.id for actor in scene.actors}
     seen=set()
@@ -236,11 +250,15 @@ def parse_answer(raw,scene,source='fast',max_characters=6000,reference=None,conf
     explanation["适用条件"] = (
         f"动作阶段{facts['phase']}，目标车道{facts['targets'][lateral]}，"
         f"停车依据{facts['stop_basis'] or '无'}，右侧超越或绕行许可{facts['right_pass']}")
-    return ModelAnswer(scene.frame_id,scene.time,attention,selected['local_goal'],explanation,
+    answer = ModelAnswer(scene.frame_id,scene.time,attention,selected['local_goal'],explanation,
                        selected['world_goal'],selected['goal_reference'],selected['goal_id'],raw,source,
                        target_lane_id=selected['target_lane_id'],
-                       output_protocol_version=output_protocol,model_output=data,
+                       output_protocol_version=protocol,model_output=data,
                        longitudinal_strategy=longitudinal,lateral_strategy=lateral)
+    if is_pdm:
+        answer.pdm_parameters = resolve_parameters(scene, config, data["pdm_parameters"], continuous)
+        validate_live_pdm(scene, config, answer, facts)
+    return answer
 
 
 def local_line(points,origin,radius=120.):
@@ -288,15 +306,47 @@ def _current_actor(actor, ego):
                 yaw_deg=np.degrees(wrap_angle(actor.heading - ego.heading)), **row)
 
 
-def scene_text(scene, representations):
-    """感知范围和关注ID与解析端一致，不外发全局姿态、内部标识和历史状态。"""
-    scene, _ = perception_scene(scene)
+def _pdm_actor(actor, scene, scope):
+    """只对当前候选补充相对运动及车道方向净距，不发送完整历史。"""
+    row = _current_actor(actor, scene.ego)
+    if actor is scene.ego:
+        row.update(lane=actor.lane_id, applied=scene.diagnostics.get("previous_control"))
+    else:
+        row.update(lane=actor.lane_id, rel_v=world_to_ego(actor.velocity-scene.ego.velocity, (0.,0.), scene.ego.heading))
+        memberships = scope["objects"][actor.id].get("memberships", {})
+        if memberships:
+            match = min(memberships.values(), key=lambda item:abs(item["delta_s_m"]))
+            row.update(ds_m=match["delta_s_m"], gap_m=match["longitudinal_gap_m"])
+    previous = next((h for h in reversed(actor.history)
+                     if h.get("observed") and h.get("time", scene.time) < scene.time and "velocity" in h), None)
+    if previous:
+        row["dv_recent"] = [scene.time-previous["time"], np.linalg.norm(actor.velocity)-np.linalg.norm(previous["velocity"])]
+    return row
+
+
+def scene_text(scene, representations, config=None, source="fast"):
+    """感知范围和关注ID与解析端一致，只展示必要的本帧观测及短时变化。"""
+    scene, scope = perception_scene(scene, config)
     from .goals import goal_reference_context
     cameras = _camera_entries(scene)
-    data = {"场景": scene.scenario, "自车": _current_actor(scene.ego, scene.ego),
-            "候选对象": [_current_actor(actor, scene.ego) for actor in scene.actors],
-            "规划参考": goal_reference_context(scene, _goal_reference(scene)),
+    reference = _goal_reference(scene, config)
+    pdm = output_protocol(config) == PDM_OUTPUT_PROTOCOL_VERSION
+    def describe(actor):
+        return _pdm_actor(actor, scene, scope) if pdm else _current_actor(actor, scene.ego)
+    data = {"场景": scene.scenario, "自车": describe(scene.ego),
+            "候选对象": [describe(actor) for actor in scene.actors],
+            "规划参考": goal_reference_context(scene, reference),
             "图序": [item["view"] for item in cameras] + ["BEV"]}
+    if pdm:
+        data["PDM"] = pdm_options(scene, reference, config, continuous_mode(config, source))
+        if scene.diagnostics.get("executed_maneuver"):
+            info=data["规划参考"]
+            info["requested_strategy"]=info.pop("current_strategy")
+            info["executed"]=scene.diagnostics["executed_maneuver"]
+        end, s = scene.rules.get("goal_s"), scene.diagnostics.get("route_s")
+        if end is not None and s is not None and math.isfinite(end):
+            data["规划参考"]["remaining_m"] = end - s
+        data["规划参考"]["destination"] = scene.diagnostics.get("navigation", {}).get("destination")
     if scene.diagnostics.get("observation_policy") == "range_limited_ground_truth_no_occlusion-1.0":
         data["观测"] = "范围真值，未判遮挡"
     return _compact_json(data)
@@ -322,6 +372,10 @@ def _memory_example(record):
         experience["情境"] = situation.get("情境")
     experience["自车速度"] = situation.get("自车速度")
     experience["策略"] = answer.get("strategy")
+    if answer.get("pdm_parameters"):
+        experience["PDM"] = {k:v for k,v in answer["pdm_parameters"].items() if k != "leading_agent"}
+        experience.update({k:answer[k] for k in ("selected_source", "quality_before_mpc",
+                                                "quality_after_mpc", "reflection_adopted") if k in answer})
     experience["关注依据"] = [item["reason"] for item in answer.get("attention", [])]
     return experience
 
@@ -360,31 +414,45 @@ def _reflection_diagnostics(value):
 
 def _revision_summary(task):
     diagnostic = task.plan.diagnostics
+    pdm = diagnostic.get("pdm") or {}
+    optimization = pdm.get("mpc") or diagnostic
     strategy = diagnostic.get("strategy") or {}
-    goal = diagnostic.get("goal_evaluation") or {}
+    goal = optimization.get("goal_evaluation") or {}
     metrics = task.quality.metrics
-    margins = diagnostic.get("constraint_minima", {})
+    margins = optimization.get("constraint_minima") or {}
     # 只突出影响决策的安全裕量与所有越界项。不同单位的裕量不能直接排序。
     actor_margins = {k:v for k,v in margins.items() if k.startswith("actor_clearance:") and v is not None}
     important = {"road_clearance", "noncrossable_line_clearance",
                  "yield_stop_line", "terminal_stopping", "speed_limit", "lateral_acceleration"}
     if actor_margins:
         important.add(min(actor_margins, key=actor_margins.get))
-    return {
+    result = {
         "原因": task.errors, "q": task.quality.score,
         "分项": {k:metrics.get(k) for k in ("progress", "ttc", "comfort")},
         "未通过": [k for k,v in metrics.get("gates", {}).items() if not v],
         "实际策略": {k:strategy.get(k) for k in ("longitudinal", "lateral")},
         "语义拒绝": diagnostic.get("semantic_rejection"),
         "目标": {k:goal.get(k) for k in ("crossed", "es_m", "ed_m")},
-        "非零代价": {k:v for k,v in diagnostic.get("cost_terms", {}).items() if v and round(v, 4)},
+        "非零代价": {k:v for k,v in (optimization.get("cost_terms") or {}).items() if v and round(v, 4)},
         "约束裕量": {k:v for k,v in margins.items() if v is not None and (k in important or v <= 0)},
-        "跟车欠距裕量": (diagnostic.get("following") or {}).get("minimum_predicted_headway_margin_m"),
-        "求解": diagnostic.get("optimizer_termination"), "等待": diagnostic.get("wait_reason")}
+        "跟车欠距裕量": (optimization.get("following") or {}).get("minimum_predicted_headway_margin_m"),
+        "求解": optimization.get("optimizer_termination"), "等待": diagnostic.get("wait_reason")}
+    if pdm:
+        result["PDM"] = {k:pdm.get(k) for k in (
+            "resolved_pdm_parameters", "best_pdm_candidate_id", "best_pdm_score", "semantic_lane_disagreement",
+            "mpc_triggered", "mpc_trigger_reason", "mpc_status", "mpc_score", "mpc_score_delta", "selected_id")}
+        result["PDM"].update(regular_best_score=pdm.get("stage_score", task.quality.score),
+                             final_source=diagnostic.get("final_source"))
+        result["对比"] = pdm.get("representatives", [])[:5]
+        result["冲突"] = {k:metrics.get(k) for k in (
+            "collision_actor_ids", "first_collision_s", "ttc_actor_ids", "first_ttc_s",
+            "min_clearance_m", "progress_m", "reference_progress_m", "maximum_overspeed_mps",
+            "stop_excess_m", "offroad_samples", "line_violation_samples")}
+    return result
 
 
-def build_prompt(scene, reps, retrieval=None, reflection=None):
-    prompt = "当前帧\n" + scene_text(scene, reps)
+def build_prompt(scene, reps, retrieval=None, reflection=None, config=None):
+    prompt = "当前帧\n" + scene_text(scene, reps, config, "fast" if reflection is None else "reflection")
     if reflection is None:
         return prompt
     # 保留首轮原文，尤其是无效回答。诊断不重复控制序列或求解器参数。

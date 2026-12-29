@@ -1,4 +1,91 @@
-# EP-Driver 运行指令与参数
+# EP-Driver-NUPLAN 闭环测评
+
+本分支基于 EP-Driver 的 `development-2.4.0-quality-refinement`。nuPlan 入口为 `scripts/run_nuplan.py`。文末保留原 highway-env 命令，两套环境分开使用。
+
+## 服务器环境和数据
+
+使用单独的 Linux Python 3.9 环境，先按 [nuPlan devkit v1.2](https://github.com/motional/nuplan-devkit/tree/nuplan-devkit-v1.2) 配置官方模拟器、地图依赖和 PyTorch。以下命令从本分支根目录运行。修改路径以匹配本机数据。若 SDK 已安装为 Python 包，可以省略 PYTHONPATH 设置。脚本直接引入本仓库 src，勿用 highway-env 的 Python 3.12 依赖覆盖该环境。
+
+```bash
+export NUPLAN_DEVKIT=/path/to/nuplan-devkit
+export PYTHONPATH="$NUPLAN_DEVKIT${PYTHONPATH:+:$PYTHONPATH}"
+export MAPS=/path/to/maps
+export VAL_DB=/path/to/nuplan-v1.1/trainval
+export TEST_DB=/path/to/nuplan-v1.1/test
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+python -m pip install -r requirements-nuplan.txt
+python -m pip check
+python -c 'from nuplan.planning.script.builders.simulation_builder import build_simulations'
+```
+
+地图根目录应有 `nuplan-maps-v1.0.json` 及对应城市和版本下的 `map.gpkg`。数据库目录应分别指向含验证日志和含测试日志的目录，支持递归扫描 .db。只用 SDK 的 DetectionsTracks、已观测历史、信号、地图、任务目标和公开路线。模型接收模拟自车当前的结构化 BEV 及环境文本，不读取原始车辆未来轨迹或未对齐相机图像。地图边界按原生同向相邻关系和共享边界判断，未推断地图未提供的标线颜色或类型。
+
+| 参数 | 公开清单 | 场景 ID 数 |
+|---|---|---:|
+| `val14` 或 `val-14` | [tuPlan Garage Val14](https://github.com/autonomousvision/tuplan_garage/blob/b51d5d04fac1bd4389653b9ab2ff73ea88f435a3/tuplan_garage/planning/script/config/common/scenario_filter/val14_split.yaml) | 1118 |
+| `test14-hard`、`test-14-hard` 或 `test-hard14` | [PlanTF Test14-hard](https://github.com/jchengai/planTF/blob/f54060850649710af8999c12d50598c8aeaa69aa/config/scenario_filter/test14-hard.yaml) | 272 |
+
+两套清单各覆盖 14 类，不能用整套 trainval 或 test 的均分代替。仓库保存清单的来源版本、源文件校验值及场景 ID。清单名称只决定场景，闭环模式需另选。默认 `--challenge nonreactive` 回放周车，`--challenge reactive` 使用官方交互周车。两者分别运行、分别报告。
+
+## 先预检，再单场景验证
+
+省略数据路径时仅核对内置清单和配置。提供数据路径且不加 `--run` 会检查日志、地图文件和 SDK 实际筛出的 ID，不启动仿真，不调用大模型。数据缺失、重复或筛选结果与清单不符会报错。预检无法代替真实地图解码与闭环验证。
+
+```bash
+python scripts/run_nuplan.py --split val14 --db-dir "$VAL_DB" --map-root "$MAPS"
+python scripts/run_nuplan.py --split test14-hard --db-dir "$TEST_DB" --map-root "$MAPS"
+```
+
+准备好后再运行单场景。使用 `--token` 的报告带有 `subset=true`，只用于检查接口和产物。每次运行使用新目录，指定的 `--output-dir` 必须不存在。
+
+```bash
+python scripts/run_nuplan.py --split val14 --db-dir "$VAL_DB" --map-root "$MAPS" --group G1 --challenge nonreactive --token fa20c34947a8558d --run
+```
+
+## 完整测评命令
+
+以下命令会开始全量仿真，按实验计划各自执行。采用 SDK 顺序工作进程，每个场景重新初始化驾驶和预测状态。单场景运行异常由 SDK 记录并继续后续场景，缺失或失败的整批不发布有效总分。
+
+```bash
+python scripts/run_nuplan.py --split val14 --db-dir "$VAL_DB" --map-root "$MAPS" --group G1 --challenge nonreactive --run
+python scripts/run_nuplan.py --split test14-hard --db-dir "$TEST_DB" --map-root "$MAPS" --group G1 --challenge nonreactive --run
+```
+
+## nuPlan 六组递进实验
+
+Val14 和 Test14-hard 共用下表。用 `--group G1` 至 `--group G6` 选组，也可用数字 1 至 6。省略该参数时运行 G1。旧的 A0 至 C1 分组仅适用于文末的 highway-env 入口。
+
+| 组别 | PDM 参数 | MPC 优化 | 反思 | 经验检索 | 与上一组相比检验的因素 |
+|---|---|---|---|---|---|
+| G1 | 固定 | 关 | 关 | 关 | 普通 PDM 基线 |
+| G2 | 模型选参 | 关 | 关 | 关 | 常规模型调参 |
+| G3 | 模型选参 | 普通 MPC | 关 | 关 | 连续轨迹优化 |
+| G4 | 模型选参 | 势场 MPC | 关 | 关 | 风险排斥和局部目标吸引 |
+| G5 | 模型选参 | 势场 MPC | 开 | 关 | 评分反馈与反思调参 |
+| G6 | 模型选参 | 势场 MPC | 开 | 三通道只读 | 历史经验对反思的贡献 |
+
+G1 使用固定的 PDM 采样配置，按当前交通和导航条件生成并评分多条候选。G2 至 G6 均保留这套基础候选，再根据模型选择的离散参数增加语义候选。G3 与 G4 的 MPC 共用相同的 PDM 初值、策略矩阵、跟车项、车体碰撞和道路规则约束。G3 在求解时跳过排斥势场和目标吸引势场的残差及导数。G4 至 G6 启用这两项。最终评分始终独立于势场代价。
+
+G2 至 G6 需增加 `--models-config config/nuplan/models.example.json`。示例为本机 8003 端口的 OpenAI 兼容接口，常规与反思模型均使用 `qwen3-vl-32b`。按需在环境变量 `EP_PLAN_QWEN_KEY` 中提供密钥。使用私有地址时将本地配置放在被忽略的目录中。语义不可用时回到基础规划，比较实验时需核对模型失败和无效回答的比例。
+
+仅 G6 需要 `--memory-read-dir /path/to/approved_memory --dino-dir /path/to/dinov2-base`。使用不含评测数据的已审核记忆库。需要真实权重和兼容的特征指纹，Git LFS 指针文件不能代替权重。G5 不加载记忆库或检索用 DINO 模型。
+
+常规决策按仿真时间 1 Hz 更新，规划跟随官方场景回调（默认 10 Hz）。内部规划时域 3 秒，控制间隔 0.1 秒，内部积分间隔 0.02 秒。实际车辆由官方 TwoStageController 跟踪，下一轮使用模拟器反馈。期望速度初值 16 m/s，继续受道路限速和曲率约束。
+
+G3 至 G6 默认仅在最优 PDM 有效得分低于 0.999999 时优化一次，保留优化前后的较优结果。`--mpc-trigger always` 可用于单独的触发方式对照。G5 和 G6 在常规择优后有效分数低于 0.85 时才允许同帧反思，同一决策窗口抑制重复事件。仅 G6 在此时执行三通道检索。两组反思默认都连续调整 PDM 参数，只有同帧重规划严格提高评分才采纳。可用 `--reflection-parameter-mode discrete` 单独对照。比较六组时保持触发方式、反思调参方式、场景清单和闭环模式一致。
+
+## 检查报告
+
+默认输出到 `outputs/nuplan/<时间>_<清单>_<闭环>_<分组>/`。运行时打印绝对路径。
+
+- `selection.json` 和 `nuplan.yaml` 保存实际场景 ID、EP-Plan 配置和 SDK 配置。
+- `ep_plan/<token>/` 保存规划、控制响应、模型、反思与分阶段耗时。出现适配异常时先检查 `failure.json`。
+- `runner_report.parquet` 保存逐场景完成状态，`closed_loop_*_agents_metrics/` 保存分项，`aggregator_metric/` 保存官方聚合结果。`simulation_log/` 和 `.nuboard` 用于官方回放，回放环境需能导入本仓库 src。
+- 先核对 `coverage.json` 中的 `complete=true`、`subset=false`、分组、挑战和场景数。启动器检查每个场景的总分及所选挑战要求的 8 个评分分项。只有覆盖完整的对应清单才能报告全量成绩。`official_score` 来自 SDK 聚合器，规划期间的 Q 仅用于候选择优和反思。
+
+---
+
+# 原 highway-env 运行指令与参数
 
 > 当前版本使用公开导航几何和终端车道区域软偏好。动作意图只影响合法车道选择、配置参数与风险场，MPC对同一组物理约束求解。正式模式记忆库只读。
 

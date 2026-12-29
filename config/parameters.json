@@ -1,6 +1,10 @@
 {
   "theory_version": "nine-grid-rag-mpc-1.0",
-  "parameter_version": "development-2.1.0-frenet-idm",
+  "parameter_version": "development-2.4.0-quality-refinement",
+  "nuplan": {
+    "desired_speed_mps": 16.0,
+    "map_radius_m": 120.0
+  },
   "status": "initial_validation_values_not_optimal",
   "clock": {
     "physics_hz": 50,
@@ -355,10 +359,9 @@
     }
   },
   "execution": {
-    "no_feasible_plan": "minimum_risk_brake_emergency",
-    "independent_risk_alarm_with_feasible_plan": "recompute_brake_before_execution",
+    "control_source": "mpc_iterate",
     "invalid_fast_answer": "clear_entire_semantics_same_mpc_base",
-    "network_failure_without_answer": "same_mpc_base_audit_only",
+    "network_failure_without_answer": "same_mpc_base",
     "reflection_control_effect": "same_frame_non_degrading",
     "reflection_failed_admission": "reject_no_second_reflection"
   },
@@ -423,6 +426,54 @@
   },
   "planner": {
     "backend": "mpc"
+  },
+  "pdm": {
+    "offsets_m": [-1, -0.5, 0, 0.5, 1],
+    "base_offsets_m": [-1, 0, 1],
+    "speed_fractions": [0.2, 0.4, 0.6, 0.8, 1.0],
+    "following_profiles": {"F0": [1.2, 1.5], "F1": [1.5, 2], "F2": [1.8, 3], "F3": [2.2, 4], "F4": [2.5, 5]},
+    "dynamics_profiles": {"D0": [1, 2], "D1": [1.5, 3], "D2": [2, 3], "D3": [2.5, 3.5], "D4": [3, 4]},
+    "speed_cap_profiles": {"V0": 0.4, "V1": 0.6, "V2": 0.8, "V3": 1.0},
+    "continuous_bounds": {
+      "speed_fraction": [0.05, 1.0], "headway_s": [1, 3], "min_gap_m": [1, 6],
+      "acceleration_mps2": [0.5, 3], "deceleration_mps2": [1, 4.5]
+    },
+    "sampling": {"regular": [0.5, 0.2], "reflection": [0.25, 0.1]},
+    "idm_exponent": 4,
+    "lqr_horizon_steps": 15,
+    "lqr_first_preview_ratio": 0.75,
+    "q_lateral": [1, 10, 0.1],
+    "r_lateral": 1,
+    "q_longitudinal": 10,
+    "r_longitudinal": 1,
+    "lqr_min_speed_mps": 0.5,
+    "transition_time_s": 2.6,
+    "transition_min_m": 12,
+    "score_tolerance": 0.000001,
+    "mpc_trigger": {
+      "mode": "non_perfect",
+      "threshold": 0.95
+    },
+    "reflection_parameter_mode": "continuous",
+    "reflection_threshold": 0.85,
+    "suppress_repeat_reflection": true,
+    "debug_trajectories": false,
+    "refinement": {
+      "formal_sqp_max_iterations": 2,
+      "development_sqp_max_iterations": 4,
+      "min_cost_improvement": 0.000001,
+      "apf_enabled": true,
+      "reference_cost": true,
+      "lateral_weight": 0.5,
+      "speed_weight": 0.5,
+      "acceleration_weight": 0.1,
+      "steering_weight": 0.2,
+      "reference_min_scale": 0.5,
+      "reference_max_scale": 2.0,
+      "reference_exponent": 2.0,
+      "comfort_mean_weight": 1.0,
+      "comfort_peak_weight": 0.25
+    }
   },
   "diagnostics": {
     "enabled": true,
