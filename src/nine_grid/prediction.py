@@ -694,7 +694,10 @@ class Predictor:
             actors[actor.id] = actor
             mobile_obstacle=observed_mobile_obstacle(scene,actor)
             if actor.kind == 'static_obstacle' and not mobile_obstacle:
-                trajectories[actor.id] = np.tile([*actor.position,actor.heading,0.],(len(times),1))
+                # t=0 是观测，CARLA 的物理道具可能仍有速度。固定占据假设只用于未来。
+                stationary = np.tile([*actor.position, actor.heading, 0.], (len(times), 1))
+                stationary[0, 3] = np.linalg.norm(actor.velocity)
+                trajectories[actor.id] = stationary
                 continue
             acceleration_known=_acceleration_observed(actor,scene)
             # A velocity-difference acceleration shares its measurements with

@@ -238,6 +238,7 @@ class NumericPipeline:
             raise ContractError("quality threshold must lie in[0,1]")
         self._factory = planner_factory or create_planner
         self.planner = self._factory(self.config)
+        self._pending_pdm_state = None
         self.reference_planner = None if self.is_pdm else self._factory(self.config)
         if self.reference_planner is self.planner:
             raise ContractError("execution and unconditioned reference planners must be independent")
@@ -509,7 +510,8 @@ class NumericPipeline:
         baseline = {key: first.diagnostics["pdm"][key] for key in
                     ("reference_m", "reference_source", "reference_valid")}
         if not first.valid or not _valid_score(first_quality):
-            self.writer.append("quality", dict(frame_id=scene.frame_id, first=first_quality, reference=baseline))
+            self.writer.append("quality", dict(frame_id=scene.frame_id, first=first_quality,
+                                               reference=baseline, pdm=first.diagnostics["pdm"]))
             raise ContractError("PDM has no comparable trajectory: " + str(first_quality.reasons))
         packet = self._packet_for(first, source, frozen)
         selected, quality = first, first_quality
@@ -576,8 +578,23 @@ class NumericPipeline:
             [error["message"]] if error else [])
         return first, first_quality, baseline, selected, quality, packet, predictions
 
+    def _accept_execution(self, scene):
+        """Only the selected packet acknowledged by the next physical frame can become history."""
+        if self._pending_pdm_state is None:
+            return
+        expected, state, raw = self._pending_pdm_state
+        evidence = scene.diagnostics.get("previous_control_evidence", {})
+        if (evidence.get("applied_control_match") is not True or
+                evidence.get("planner_source") != asdict(expected)):
+            raise ContractError("PDM history requires acknowledgement of the selected source packet")
+        self.planner.restore_reference_state(state)
+        self._active_answer, self._window_raw = self.planner.intent, raw
+        self._pending_pdm_state = None
+
     def process(self, scene, source, *, semantic_due=None):
         self._validate(scene, source)
+        if self.is_pdm:
+            self._accept_execution(scene)
         first = self._first if self._first is not None else source
         offset = source.world_frame-first.world_frame
         replan_due = offset % (self.grid.world_hz//self.grid.replan_hz) == 0
@@ -604,6 +621,9 @@ class NumericPipeline:
         started = time.perf_counter()
         times, captures = {}, {}
         overlay_stages = []
+        previous_pdm = self.planner.export_reference_state() if self.is_pdm else None
+        if self.is_pdm:
+            previous_answer, previous_raw = self._active_answer, self._window_raw
         reflection_event = {"triggered": False, "selected": False}
         try:
             if self.is_pdm:
@@ -723,10 +743,15 @@ class NumericPipeline:
                                    ("planner_backend", "candidate_id", "final_source", "final_score")}
                 self._selection.update(experiment_group=self.experiment_group,
                                        apf_enabled=self.pdm_runtime.apf_enabled)
+                self._pending_pdm_state = (packet.source, self.planner.export_reference_state(), self._window_raw)
             return PipelineResult(source, packet, True, str(self.writer.root), packet.execution_mode, self._selection)
         except Exception as exc:
             self.writer.append("failures", {"source": source, "error_type": type(exc).__name__, "error": str(exc)})
             raise
+        finally:
+            if previous_pdm is not None:
+                self.planner.restore_reference_state(previous_pdm)
+                self._active_answer, self._window_raw = previous_answer, previous_raw
 
     def close(self):
         if not self._closed:

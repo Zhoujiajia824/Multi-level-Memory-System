@@ -13,6 +13,7 @@ from .contracts import QualityReport
 from .geometry import (circle_rectangle_distance, clean_polyline, lane_speed_limits,
                        project_polyline, wrap_angle)
 from .pdm_refinement import _validate_prediction_input, body_vertices
+from .pdm_lanes import _stationary_blocker
 from .realtime_solver import bicycle_geometry
 
 
@@ -191,6 +192,73 @@ def _comfortable(x, chi, dt, cfg):
     return (values.max(axis=-1) <= bounds[:, None]).all(axis=0)
 
 
+class _RightPassRule:
+    """Evaluate an actual order reversal on the right, independent of proposal labels."""
+
+    def __init__(self, scene, predictions, config, times, route):
+        state = scene.diagnostics.get("maneuver_state", {})
+        lanes = {lane.id:lane for lane in scene.lanes}
+        active = state.get("phase") in ("initiate", "hold", "complete")
+        owner = scene.diagnostics.get("pdm_source_lane_id") or (
+            state.get("source_lane_id") if active else scene.ego.lane_id)
+        origin = lanes.get(owner)
+        right = lanes.get(origin.right) if origin else None
+        self.region = None
+        self.traffic = []
+        if right is None:
+            return
+        self.region = shapely.Polygon(right.polygon)
+        shapely.prepare(self.region)
+        if right.id == (state.get("return_lane_id") or scene.rules.get("return_lane_id")):
+            self.kind = "return_right"
+            return
+        if right.id == (scene.rules.get("required_lane_id") or scene.diagnostics.get("required_lane_id")):
+            self.kind = "navigation_right"
+            return
+        self.kind = "change_right"
+        source = shapely.Polygon(origin.polygon)
+        stopped = config["quality"]["stopped_speed_mps"]
+        tracks = []
+        for key, actor in predictions.actors.items():
+            if actor.kind not in ("vehicle", "bicycle", "static_obstacle"):
+                continue
+            if not shapely.intersects_xy(source, *actor.position):
+                continue
+            track = predictions.trajectories[key]
+            poses = np.column_stack([np.interp(times, predictions.times, col)
+                                     for col in (track[:,0], track[:,1], np.unwrap(track[:,2]))])
+            tracks.append((poses, _stationary_blocker(scene, actor, stopped)))
+        if not tracks:
+            return
+        arcs, tangents = route.stations(np.stack([row[0] for row in tracks]))
+        for (poses, stationary), arc, tangent in zip(tracks, arcs, tangents):
+            if arc[0] <= route.initial or (not stationary and np.cos(poses[0,2]-tangent[0]) < 0):
+                continue
+            still_in_source = shapely.intersects_xy(source, poses[:,0], poses[:,1])
+            if stationary:
+                allowed = scene.rules.get("allow_right_bypass", True) and scene.rules.get("stop_s") is None
+            else:
+                allowed = scene.rules.get("allow_right_overtake", config["local_reference"]["allow_right_overtake"])
+            self.traffic.append((arc, still_in_source, stationary, allowed))
+
+    def evaluate(self, x, stations):
+        violation = np.zeros(len(x), bool)
+        kind = np.full(len(x), None, dtype=object)
+        if self.region is None:
+            return kind, violation
+        right = shapely.intersects_xy(self.region, x[:,:,0], x[:,:,1])
+        kind[right.any(axis=1)] = self.kind
+        for arc, present, stationary, allowed in self.traffic:
+            # Only an order reversal while on the right counts. Changing lanes
+            # after passing a former leader in the original lane is unrelated.
+            ahead = stations > arc
+            passing = (right[:,1:] & present[1:] & ahead[:,1:] & ~ahead[:,:-1]).any(axis=1)
+            kind[passing] = "right_bypass" if stationary else "right_overtake"
+            if not allowed:
+                violation |= passing
+        return kind, violation
+
+
 class ScoreContext:
     """每帧仅允许建立一次进度分母，缓存环境，不缓存试算的动作和轨迹。"""
 
@@ -216,6 +284,7 @@ class ScoreContext:
             if scene.drivable is None or scene.drivable.is_empty:
                 raise ValueError("缺少可行驶区域")
             self.route = _Route(scene)
+            self.right_rule = _RightPassRule(scene, predictions, config, self.times, self.route)
             if scene.rules.get("speed_limit") is None:
                 fallback = scene.rules.get("desired_speed", self.m["maximum_speed_mps"])
                 scene = replace(scene, rules=dict(scene.rules, speed_limit=fallback))
@@ -369,6 +438,7 @@ class ScoreContext:
         x = dense[:, ::self.sub]
         stations, tangent = self.route.stations(x)
         progress = np.maximum(0., stations[:, -1]-stations[:, 0])
+        right_maneuver, prohibited_pass = self.right_rule.evaluate(x, stations)
         wrong_way = ((x[:, :, 3] >= self.rules["wrong_way_min_speed_mps"]) &
                      (abs(wrap_angle(x[:, :, 2]-tangent)) > self.rules["wrong_way_heading_limit_rad"]))
         limits = self.speed_limits(dense[:, :, :2].reshape(-1, 2)).reshape(batch, samples)
@@ -420,7 +490,7 @@ class ScoreContext:
             ttc_hit = threats[i].any(axis=1)
             speed_ok = excess_speed[i].max() <= self.m["speed_numerical_tolerance_mps"]
             stop_ok = excess_stop[i] <= self.m["body_constraint_tolerance_m"]
-            rule_ok = bool(stop_ok and speed_ok and not crossing[i].any())
+            rule_ok = bool(stop_ok and speed_ok and not crossing[i].any() and not prohibited_pass[i])
             gates = dict(collision_free=not contact.any(), on_road=not offroad[i].any(),
                          correct_direction=not wrong_way[i].any(), rules=rule_ok)
             severity = (offroad[i].mean() + crossing[i].mean() + wrong_way[i].mean()
@@ -430,6 +500,7 @@ class ScoreContext:
             wait_distance = (self.rules["stop_margin_m"] + self.m["follow_min_gap_m"]
                              + self.m["body_constraint_tolerance_m"])
             result.append(dict(
+                right_maneuver=right_maneuver[i], prohibited_right_pass=bool(prohibited_pass[i]),
                 gates=gates, progress_m=float(progress[i]), ttc=float(not ttc_hit.any()), comfort=float(comfort[i]),
                 evaluated_actor_ids=list(self.actors.ids),
                 collision_actor_ids=[self.actors.ids[j] for j in np.flatnonzero(collision[i].any(axis=0))],

@@ -839,16 +839,16 @@ def render_goal_overlay(scene,plan, *, stages=()):
         if np.isfinite(xy).all():
             draw.line([tuple(point) for point in _pixel(xy, scene.ego)], fill=color, width=width)
 
+    colors = {"KEEP_LANE": (145, 150, 157), "CHANGE_LEFT": (22, 82, 205),
+              "CHANGE_RIGHT": (246, 129, 28)}
     for index, stage in enumerate(stages):
         for candidate in stage.candidates:
             if candidate.diagnostics.get("source") == "base_pdm":
                 if index == 0:
-                    trajectory(candidate, (175, 181, 190), 1)
+                    trajectory(candidate, colors.get(candidate.diagnostics.get("lateral_behavior"),
+                                                     colors["KEEP_LANE"]), 1)
             else:
-                trajectory(candidate, (204, 165, 230) if index else (123, 195, 242), 1)
-    for index, stage in enumerate(stages):
-        trajectory(stage.winner, (110, 42, 175) if index else (22, 82, 205), 2)
-        trajectory(stage.optimized, (162, 65, 204) if index else (246, 129, 28), 2)
+                trajectory(candidate, (147, 59, 203), 1)
     trajectory(plan, (0, 154, 75) if stages else (0, 150, 220), 4 if stages else 2)
     state=plan.diagnostics.get('goal_state',{})
     goal=state.get('active_goal')

@@ -163,6 +163,21 @@ def lane_identity(waypoint):
     return "|".join(str(int(value)) for value in (waypoint.road_id, waypoint.section_id, waypoint.lane_id))
 
 
+def _marking_segment(first, last, flag, change_names):
+    """Keep native evidence only across a homogeneous physical marking."""
+    marks = (first, last)
+    changes = [getattr(mark, "lane_change", None) for mark in marks]
+    crossable = all(value is not None and int(value) & int(flag) for value in changes)
+    kinds = [str(mark.type) for mark in marks]
+    if kinds[0] != kinds[1]:
+        return crossable, "observed_marking_transition:" + "->".join(kinds), None, None
+    colors = [getattr(mark, "color", None) for mark in marks]
+    if (colors[0] is None or colors[0] != colors[1] or
+            changes[0] is None or changes[0] != changes[1]):
+        return crossable, kinds[0], None, None
+    return crossable, kinds[0], str(colors[0]).rsplit(".", 1)[-1], change_names.get(int(changes[0]))
+
+
 def waypoint_float32_tolerance(left,right):
     """Physical-coordinate precision, not a road or safety buffer.
 
@@ -423,6 +438,41 @@ class SdkSceneCollector:
                     raise ContractError("public lane station gap exceeds bounded native continuity proof")
         return ordered
 
+    def _continuous_width_seam(self, old, new):
+        """A junction width step may move the centre while one edge stays fixed."""
+        if not (old.is_junction or new.is_junction):
+            return False
+        tolerance = waypoint_float32_tolerance(old, new)
+        w0, w1 = float(old.lane_width), float(new.lane_width)
+        if not all(math.isfinite(w) and w > 0 for w in (w0, w1)) or abs(w1-w0) <= tolerance:
+            return False
+        a, b = old.transform, new.transform
+        if not abs((b.rotation.yaw-a.rotation.yaw+180) % 360 - 180) < 1e-5:
+            return False
+        yaw = math.radians(a.rotation.yaw)
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy, dz = (getattr(b.location, k)-getattr(a.location, k) for k in ("x", "y", "z"))
+        lateral = dy*c-dx*s
+        if not max(abs(dz), abs(dx*c+dy*s), abs(abs(lateral)-abs(w1-w0)/2)) <= tolerance:
+            return False
+
+        # Use the same 3D cross-sections as the lane polygons, including bank.
+        def section(transform, width, offset):
+            right = transform.get_right_vector()
+            half = (width/2 * getattr(right, k) for k in ("x", "y", "z"))
+            return tuple(zip(*((d-h, d+h) for d, h in zip(offset, half))))
+
+        before = section(a, w0, (0., 0., 0.))
+        after = section(b, w1, (dx, dy, dz))
+        if not min(math.dist(p, q) for p, q in zip(before, after)) <= tolerance:
+            return False
+        left0, right0 = (y*c-x*s for x, y, _ in before)
+        left1, right1 = (y*c-x*s for x, y, _ in after)
+        if not min(right0, right1)-max(left0, left1) >= min(w0, w1)-tolerance:
+            return False
+        return (any(self._driving(wp) and lane_identity(wp) == lane_identity(new) for wp in old.next(.02))
+                and any(self._driving(wp) and lane_identity(wp) == lane_identity(old) for wp in new.previous(.02)))
+
     def _transition_edges(self, waypoints):
         """Resolve road/section seams on the native station, respecting XYZ ULP.
 
@@ -457,8 +507,13 @@ class SdkSceneCollector:
                             low,last_old = middle,same[0]
                     if first_new is None:
                         raise ContractError("native lane transition endpoint could not be located")
-                    if last_old.transform.location.distance(first_new.transform.location)>.01:
-                        raise ContractError("native lane transition has a physical geometry discontinuity")
+                    gap = last_old.transform.location.distance(first_new.transform.location)
+                    if gap > .01:
+                        old, new = (last_old, first_new) if direction == "next" else (first_new, last_old)
+                        if not self._continuous_width_seam(old, new):
+                            raise ContractError("native lane transition has a physical geometry discontinuity: "
+                                                f"{lane_identity(old)} -> {lane_identity(new)}, gap_m={gap}, "
+                                                f"float32_coordinate_tolerance_m={waypoint_float32_tolerance(old, new)}")
                     result.extend((last_old,first_new))
         return result
 
@@ -591,22 +646,21 @@ class SdkSceneCollector:
                 successors.update(lane_identity(n) for n in wp.next(2.) if self._driving(n) and lane_identity(n)!=identity)
             anchor = values[len(values)//2][3]
             boundaries = []
-            for side, point_index in (("left", 1), ("right", 2)):
-                flag = getattr(self.sdk.LaneChange, "Left" if side == "left" else "Right")
+            left_flag, right_flag = int(self.sdk.LaneChange.Left), int(self.sdk.LaneChange.Right)
+            change_names = {0: "NONE", left_flag: "LEFT", right_flag: "RIGHT", left_flag | right_flag: "BOTH"}
+            for side, point_index, flag in (("left", 1, left_flag), ("right", 2, right_flag)):
                 segments = []
                 for before,after in zip(values[:-1],values[1:]):
                     marks = [getattr(value[3],side+"_lane_marking") for value in (before,after)]
-                    crossable = all(bool(int(mark.lane_change)&int(flag)) for mark in marks)
-                    kinds = [str(mark.type) for mark in marks]
-                    kind = kinds[0] if kinds[0]==kinds[1] else "observed_marking_transition:"+"->".join(kinds)
-                    key = crossable,kind
+                    key = _marking_segment(*marks, flag, change_names)
                     if segments and segments[-1][0]==key:
                         segments[-1][1].append(after[point_index])
                     else:
                         segments.append((key,[before[point_index],after[point_index]]))
-                for index,((crossable,kind),points) in enumerate(segments):
+                for index,((crossable,kind,color,change),points) in enumerate(segments):
                     boundaries.append({"id":identity+":"+side+":"+str(index),"points_world_m":points,
-                                       "crossable":crossable,"kind":kind})
+                                       "crossable":crossable,"kind":kind,
+                                       "native_color":color,"native_lane_change":change})
             left, right = anchor.get_left_lane(), anchor.get_right_lane()
             result.append({"id": identity, "center_world_m": [v[0] for v in values],
                            "polygon_world_m": [v[1] for v in values]+[v[2] for v in reversed(values)],

@@ -27,6 +27,7 @@ from .execution_feedback import (CenterMotionInterval, ExecutionFeedback,
 from .observation import OBSERVATION_VERSION
 from .actor_grounding import validate_actor_height
 from .route_tracking import RouteTracker
+from . import temporary_pass
 from .spatial import rigid_matrix, transform_point, vector3
 
 SCENE_VERSION = "fail2drive-scene-observation-2.0"
@@ -214,6 +215,9 @@ def _lane(raw):
         boundaries.append({"id": _key(edge["id"], "boundary.id"),
                            "points": _points(edge["points_world_m"], "boundary.points").tolist(),
                            "crossable": edge["crossable"], "kind": str(edge.get("kind", "unknown"))})
+        for name in ("native_color", "native_lane_change"):
+            if name in edge:
+                boundaries[-1][name] = edge[name]
     priority = raw.get("priority")
     if priority is not None and (type(priority) is not int):
         raise ContractError("observed lane priority must be an integer or unknown")
@@ -522,11 +526,58 @@ def _rules(raw, route, tracker, projection, ego, lane_ids, source, stop_sign_sta
     return result, next_stop_state
 
 
+def _overlapping_branch_neighbor(tracker, projection, ego, lane_map, source):
+    """Resolve a nearest-waypoint tie at the shared mouth of two exits.
+
+    A turn and a through lane can cover the same point. Only the through
+    lane next to the current route segment can supply a parallel chart.
+    This does not grant a lane change or extend the drivable polygons.
+    """
+    raw = lane_map.get(ego.lane_id)
+    point = Point(ego.position)
+    if raw is None or tracker.lane_ids is None or not Polygon(raw.polygon).covers(point):
+        return None
+    parents = [lane for lane in lane_map.values() if raw.id in lane.successors]
+    if not parents:
+        return None
+    i = projection.segment_index
+    anchors = set(tracker.lane_ids[i:i+2])
+    matches = {}
+    for key in anchors:
+        route_lane = lane_map.get(key)
+        if route_lane is None:
+            continue
+        for side, opposite in (("left", "right"), ("right", "left")):
+            branch = lane_map.get(getattr(route_lane, side))
+            if (branch is None or branch.id == raw.id or getattr(branch, opposite) != key
+                    or not Polygon(branch.polygon).covers(point)):
+                continue
+            common = [lane.id for lane in parents if branch.id in lane.successors]
+            if not common or np.linalg.norm(raw.center[0]-branch.center[0]) > .01:
+                continue
+            local = RouteTracker(branch.center).project(ego.position, ego.heading, update=False)
+            if not local.valid or math.cos(local.heading_rad-projection.heading_rad) <= 0:
+                continue
+            matches[branch.id] = (key, common)
+    if len(matches) != 1:
+        return None
+    branch_id, (anchor, common) = next(iter(matches.items()))
+    # Repeat all continuity, direction, residual and endpoint checks. Do not
+    # let an alternative identity select another segment at a crossing.
+    checked = tracker.project(ego.position, ego.heading, source=source,
+                              compatible_lane_ids={anchor, branch_id}, update=False)
+    if not checked.valid or checked.segment_index != i or not checked.lane_compatible:
+        return None
+    return checked, {"status": "overlap_resolved_by_parallel_navigation_branch",
+                     "resolved_lane_id": branch_id, "navigation_lane_id": anchor,
+                     "shared_predecessor_ids": sorted(common)}
+
+
 class SceneConverter:
     """One numerical converter per episode; failed frames leave history intact."""
 
     def __init__(self, *, route_tracker=None, projection_options=None, motion_method=METHOD,
-                 planar_stop_acquisition=False):
+                 planar_stop_acquisition=False, pass_config=None):
         if motion_method not in (METHOD, PROJECTED_METHOD):
             raise ContractError("unknown bound ego motion method")
         self.motion_method = motion_method
@@ -544,6 +595,8 @@ class SceneConverter:
         # One immutable public-geometry association, not an observation or
         # progress cache. Failed frames never publish a new cache entry.
         self._route_lane_cache = None
+        self._pass_config = pass_config
+        self._pass_window = None
 
     def convert(self, payload, *, expected_source=None):
         if not isinstance(payload, Mapping) or payload.get("schema_version") != SCENE_VERSION:
@@ -672,6 +725,13 @@ class SceneConverter:
                 raise ContractError("provided route tracker does not describe this frozen reference")
         compatible = {ego.lane_id} if ego.lane_id else set()
         borrow_navigation_association=None
+        continuing = temporary_pass.continuing_pass(self._pass_window, lane_map, ego,
+                                                    canonical_sequence, tracker)
+        if continuing and ego.lane_id == continuing["temporary"]:
+            compatible.add(continuing["source"])
+            borrow_navigation_association = dict(actual_native_lane_id=ego.lane_id,
+                source_navigation_lane_id=continuing["source"], permission=deepcopy(continuing),
+                native_identity_and_direction_unchanged=True)
         if ego.lane_id in lane_map:
             current = lane_map[ego.lane_id]
             compatible.update(current.successors)
@@ -703,6 +763,13 @@ class SceneConverter:
                     'native_identity_and_direction_unchanged':True}
         projection = tracker.project(ego.position, ego.heading, source=source,
                                      compatible_lane_ids=compatible, update=False)
+        if (projection.reason == "route_lane_association_mismatch"
+                and ego.lane_id == observed_ego_lane_id and ego.lane_id not in canonical_sequence):
+            overlap = _overlapping_branch_neighbor(tracker, projection, ego, lane_map, source)
+            if overlap is not None:
+                projection, evidence = overlap
+                ego.lane_id = evidence["resolved_lane_id"]
+                ego_lane_resolution.update(evidence)
         if not projection.valid:
             raise ContractError("navigation projection invalid: "+json.dumps(projection.diagnostic()))
         actors = []
@@ -864,6 +931,9 @@ class SceneConverter:
         unsupported = []
         if ego.lane_id in lane_map:
             own = lane_map[ego.lane_id]
+            if ego.lane_id != observed_ego_lane_id:
+                local_complete = local_complete and all(
+                    key is None or key in lane_map for key in (own.left, own.right))
             own_heading = own.center[-1]-own.center[0]
             for side in ("left", "right"):
                 other = lane_map.get(getattr(own, side))
@@ -909,6 +979,7 @@ class SceneConverter:
         scene = SceneSnapshot(source.frame_id, source.episode_time_s, ego, actors, lanes, route,
                               ordered_ids, drivable, str(payload.get("scenario", "fail2drive")),
                               rules=rules, assets=assets, diagnostics=diagnostics)
+        pass_window = temporary_pass.planning_view(scene, self._pass_config, continuing)
         # Apply the paper's exact lane40/rear20 + BEV dynamic candidate policy,
         # not a circular sensor radius and not all scene furniture.
         selected, selection = select_perception_objects(scene)
@@ -937,6 +1008,7 @@ class SceneConverter:
         tracker.accept(projection, ego.position, source)
         self.route_tracker, self._route_signature = tracker, signature
         self._route_lane_cache=(association_key,association_value)
+        self._pass_window = pass_window
         self._stop_sign_state, self._history = stop_state, history
         current_ids={actor.id for actor in scene.actors}
         self._animal_motion={key:rows for key,rows in animal_motion.items() if key in current_ids}

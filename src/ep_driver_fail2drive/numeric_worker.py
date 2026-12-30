@@ -40,7 +40,11 @@ def serve(config, *, input_stream=None, output_stream=None,
             descriptor = config.get("execution_controller")
             active = VelocityPIConfig.from_dict(descriptor) if descriptor is not None else None
             method = PROJECTED_METHOD if active is not None and active.forward_velocity_projection else METHOD
+            parameters = config["parameters"]
+            pass_config = (parameters.get("pdm") if parameters.get("planner", {}).get("backend")
+                           in ("pdm", "pdm_mpc") else None)
             converter = SceneConverter(motion_method=method,
+                pass_config=pass_config,
                 **({'planar_stop_acquisition':True} if active is not None and getattr(active,'planar_stop_acquisition',False) else {}))
         else:
             converter = converter_factory()

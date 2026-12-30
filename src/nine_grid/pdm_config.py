@@ -142,11 +142,10 @@ def configure_pdm(config):
             raise ValueError('pdm.'+key+' 维度错误')
         for value in values:
             _positive(value,'pdm.'+key)
-    offsets = pdm['base_offsets_m']
-    if (not isinstance(offsets, list) or not 1 <= len(offsets) <= 3 or 0 not in offsets
-            or any(type(v) not in (int,float) or v not in pdm['offsets_m'] for v in offsets)
-            or len(set(offsets)) != len(offsets)):
-        raise ValueError('基础偏移必须含中心线且最多三种合法偏移')
+    # Older snapshots may still include this key. Only the semantic grid uses offsets.
+    pdm.pop('base_offsets_m', None)
+    if pdm['speed_fractions'] != [.2, .4, .6, .8, 1.]:
+        raise ValueError('基础PDM使用五档速度比例0.2、0.4、0.6、0.8、1.0')
     r = pdm['refinement']
     if not isinstance(r,dict):
         raise ValueError('pdm.refinement 必须为对象')

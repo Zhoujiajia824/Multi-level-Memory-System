@@ -169,6 +169,11 @@ def _scene_context(scene, config, source):
             info["requested_strategy"]=info.pop("current_strategy")
             info["executed"]=scene.diagnostics["executed_maneuver"]
         end, s = scene.rules.get("goal_s"), scene.diagnostics.get("route_s")
+        window = scene.diagnostics.get("temporary_obstacle_pass")
+        if window and s is not None and reference["permissions"]["targets"].get("T4") == window["temporary"]:
+            data["规划参考"]["临时左绕"] = dict(
+                清障后距_m=round(window["clear_after_s"] - s, 2),
+                最迟归道距_m=round(window["limit_s"] - s, 2))
         if end is not None and s is not None and math.isfinite(end):
             data["规划参考"]["remaining_m"] = end - s
         data["规划参考"]["destination"] = scene.diagnostics.get("navigation", {}).get("destination")
@@ -188,6 +193,13 @@ def _bypass_note(data, config):
         return ""
     lanes = {lane["id"]:lane for lane in ref["lanes"]}
     options = []
+    if "临时左绕" in ref and "T4" in ref["targets"]:
+        lane = lanes.get(ref["targets"]["T4"])
+        if lane and lane["direction"] == "对向" and "LEFT" in data["PDM"]["centerline"].get("T4", []):
+            return ("\n仅可临时左绕静态路障，禁止永久逆行。对向车冲突时在本道留出起步绕行空间，"
+                    "间隙足够时提议T4 LEFT，停车后用L2+T4，"
+                    f'd_m={lane["center_d_m"]:.2f}，lateral_offset_m=0，越过整组障碍后T6归道。'
+                    "选择L5时local_goal整个填null。")
     for action in ("T4", "T5"):
         lane = lanes.get(ref["targets"].get(action))
         centers = data["PDM"]["centerline"].get(action)

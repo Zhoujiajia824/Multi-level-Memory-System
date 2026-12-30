@@ -49,8 +49,6 @@ def proposal(scene, config, source, target, lanes, *, blocker=None, goal=None, a
     length = max(p["transition_min_m"], p["transition_time_s"] * np.linalg.norm(ego.velocity))
     if active:
         begin, end = active["return_start_s"], active["return_end_s"]
-        if anchor >= begin:
-            return None
     else:
         begin = anchor + length
         if goal is not None:
@@ -62,6 +60,22 @@ def proposal(scene, config, source, target, lanes, *, blocker=None, goal=None, a
     available = min(evidence["native_forward_extent_m"])
     cap = min(float(polyline_lengths(route)[-1]), float(scene.rules["goal_s"]) if scene.rules.get("goal_s") is not None else np.inf,
               anchor + available - ego.length/2)
+    # Both semantic and base paths must clear the whole observed blockage.
+    # These stations are absolute in the frozen navigation chart. Never
+    # restart the transition from the new ego position on each control tick.
+    corridor = scene.diagnostics.get("temporary_obstacle_pass")
+    if corridor and (corridor["source"], corridor["temporary"]) == (source.id, target.id):
+        clear, limit = corridor["clear_after_s"], corridor["limit_s"]
+        if not np.isfinite([clear, limit]).all() or clear >= limit:
+            return None
+        if begin < clear:
+            end += clear - begin
+            begin = clear
+        cap = min(cap, limit)
+        if active:
+            cap = min(cap, active["official_limit_s"])
+    if active and anchor >= begin:
+        return None
     if end > cap or scene.rules.get("stop_s") is not None and end > scene.rules["stop_s"]:
         return None
     # Validate the actual return marking too, including changes along one road.
