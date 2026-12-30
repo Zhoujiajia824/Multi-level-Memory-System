@@ -164,9 +164,15 @@ class PDMPlanner(Planner):
         if lane==base.lane_state['target_lane_id']:
             return base.selection,base.lane_state
         # 试探换道时，若留在源车道的候选获选，不把尚未执行的换道带入下一帧。
-        state=deepcopy(base.before['local_reference'])
+        alternative=base.selection.diagnostics.get('source_alternative')
+        state=deepcopy(base.lane_state if alternative else base.before['local_reference'])
         state.update(phase='keep',source_lane_id=lane,target_lane_id=lane,action=None,
                      complete_since=None,selected_source='navigation',started_at=None)
+        if alternative:
+            # 只有原道胜出才结束本次横向动作。语义意图和冻结目标仍可在间隙打开后复用。
+            state.update(return_lane_id=None,last_cancelled_at=float(base.scene.time),
+                         revision=state['revision']+1)
+            state.pop('executed_offset_m',None)
         if state.pop('borrow', None):
             # The home-lane option can also win in the middle of an active pass.
             state.update(phase='initiate', action='T6', return_lane_id=lane,
@@ -176,7 +182,10 @@ class PDMPlanner(Planner):
         manager.import_state(state)
         lanes={x.id:x for x in base.scene.lanes}
         path=manager._continuation(base.scene,lanes[lane],lanes)
-        return manager._result(path,[],perf_counter(),'selected_keep'),state
+        choice=manager._result(path,[],perf_counter(),'selected_keep')
+        if alternative:
+            choice.diagnostics['source_alternative']=alternative
+        return choice,state
 
     def solve(self, scene, predictions, answer=None, *, reuse_base=False):
         start=perf_counter()
@@ -284,6 +293,10 @@ class PDMPlanner(Planner):
         pdm,qp=plans[i],reports[i]
         chosen,quality=pdm,qp
         selection,state=self._choice_for(pdm,semantic)
+        alternative=b.selection.diagnostics.get('source_alternative')
+        retained_source=bool(alternative and pdm.diagnostics['target_lane_id']==alternative['lane_id'])
+        if alternative:
+            diag.update(source_alternative=alternative,source_alternative_won_pdm=retained_source)
         diag.update(best_pdm_candidate_id=pdm.diagnostics['candidate_id'],best_pdm_score=qp.score,
                     selected_pdm_parameters=pdm.diagnostics['pdm_parameters'],
                     pdm_target_lane_id=pdm.diagnostics['target_lane_id'],
@@ -297,7 +310,8 @@ class PDMPlanner(Planner):
                 trial=super().solve(scene,predictions,answer,pdm_seed=pdm,
                                     pdm_quality=qp.score,progress_reference=b.context.reference_m,
                                     progress_route=b.context.route,correct_wait=bool(qp.metrics.get('correct_wait')),
-                                    reference_choice=semantic or (selection,state),
+                                    # 原道暂缓并线获胜时，MPC沿该车道细化，仍使用本帧的关注和目标。
+                                    reference_choice=(selection,state) if retained_source or semantic is None else semantic,
                                     prepared=(b.before,b.stop_s,b.wait_reason,intent,view))
                 timer['refinement_s']=perf_counter()-at
                 md=trial.diagnostics

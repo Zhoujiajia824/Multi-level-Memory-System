@@ -98,6 +98,11 @@ def configure_pdm(config):
     validate_strategy(result['strategy'])
     pdm = result['pdm']
     validate_pdm_parameters(result)
+    decoding = pdm["model_decoding"]
+    if not isinstance(decoding, dict) or type(decoding.get("structured_output")) is not bool:
+        raise ValueError("pdm.model_decoding.structured_output 必须为布尔值")
+    if type(decoding.get("temperature")) not in (int, float) or not 0 <= decoding["temperature"] <= 2:
+        raise ValueError("pdm.model_decoding.temperature 必须在[0,2]内")
     quality = result.get('quality', {})
     comfort = quality.get('comfort')
     if not isinstance(comfort,dict) or set(comfort) != set(native['quality']['comfort']):
@@ -149,7 +154,8 @@ def configure_pdm(config):
         if type(r[key]) is not int or r[key] < 1:
             raise ValueError('pdm.refinement.'+key+' 必须为正整数')
     for key in ('min_cost_improvement', 'speed_weight', 'lateral_weight',
-                'acceleration_weight', 'steering_weight', 'reference_min_scale',
+                'acceleration_weight', 'steering_weight', 'pass_crossed_steering_rate_weight',
+                'reference_min_scale',
                 'reference_max_scale', 'comfort_mean_weight', 'comfort_peak_weight'):
         _nonnegative(r[key], 'pdm.refinement.'+key)
     if r['reference_min_scale'] > r['reference_max_scale']:

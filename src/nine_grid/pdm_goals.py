@@ -154,12 +154,16 @@ def goal_reference_context(scene, reference):
     targets = {k:v for k,v in facts["targets"].items() if k in allowed_actions}
     lanes = []
     for lane, reason in _candidate_lanes(scene, reference):
-        along = project_polyline(scene.ego.position, lane.center, heading=scene.ego.heading)[0]
+        along, _, native_heading = project_polyline(scene.ego.position, lane.center, heading=scene.ego.heading)
         point = sample_polyline(lane.center, along)
-        _, lateral, _ = project_polyline(point, reference["points"], previous_s=reference["s_ego_m"])
+        _, lateral, route_heading = project_polyline(point, reference["points"], previous_s=reference["s_ego_m"])
+        alignment = np.cos(native_heading-route_heading)
+        direction = "同向" if alignment >= .5 else "对向" if alignment <= -.5 else "斜交"
+        # CARLA 车道限速为 0 表示观测缺失，避免在模型输入中与道路限速冲突。
         lanes.append(dict(id=lane.id, center_d_m=lateral, width_m=lane.width,
                           left=lane.left, right=lane.right, next=lane.successors,
-                          limit_mps=lane.speed_limit, priority=lane.priority, rejection=reason))
+                          limit_mps=lane.speed_limit or None, priority=lane.priority, rejection=reason,
+                          direction=direction))
     state = {key: facts.get(key) for key in ("phase", "source_lane_id", "target_lane_id",
              "return_lane_id", "action", "stationary_blocker", "stop_basis")}
     if "T5" in targets:

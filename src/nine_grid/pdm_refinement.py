@@ -360,6 +360,11 @@ class Planner:
         modules=self.config.get('semantic_modules',defaults()['semantic_modules'])
         applied_pair=pair if modules['strategy_modulation'] else ('L0','T0')
         strategy=profile(self.config,*applied_pair)
+        # 绕行开始前加强转向平顺性。车头已跨线时保留原有回正能力，避免晚回正越界。
+        if applied_pair[1] in ('T4','T5'):
+            target=next((lane for lane in scene.lanes if lane.id==answer.target_lane_id),None)
+            if target is not None and self.references.occupies_lane(scene.ego,target):
+                strategy['w_steering_rate']=self.config['pdm']['refinement']['pass_crossed_steering_rate_weight']
         if stop_s is not None or not profile(self.config,*pair)['lambda_s']:
             strategy['lambda_s']=0.
         switched=self.previous_pair is not None and self.previous_pair!=pair

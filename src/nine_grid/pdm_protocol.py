@@ -4,8 +4,28 @@ from __future__ import annotations
 import math
 
 from .contracts import MODEL_OUTPUT_PROTOCOL_VERSION, PDM_OUTPUT_PROTOCOL_VERSION
-from .pdm_parameters import validate_fields
+from .pdm_parameters import CONTINUOUS, DISCRETE, _TEXT_FIELDS, validate_fields
 from .strategy import LATERAL as LATERAL_ACTIONS, LONGITUDINAL as LONGITUDINAL_ACTIONS
+
+
+def decision_response_format(continuous):
+    """仅约束服务端输出结构。车道、目标和数值许可仍用原帧校验。"""
+    def obj(**fields):
+        return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
+
+    text = dict(type="string", minLength=1, maxLength=24)
+    number = dict(type="number")
+    goal = obj(delta_s_m=number, d_m=number, reason=text)
+    params = {key: dict(type="string") if key in _TEXT_FIELDS else number
+              for key in (CONTINUOUS if continuous else DISCRETE)}
+    schema = obj(
+        scene=obj(description=text, reason=text),
+        decision=obj(longitudinal=obj(action=dict(type="string", enum=list(LONGITUDINAL_ACTIONS)), reason=text),
+                     lateral=obj(action=dict(type="string", enum=list(LATERAL_ACTIONS)), reason=text)),
+        attention=dict(type="array", maxItems=3, items=obj(id=dict(type="string"), reason=text)),
+        local_goal={"anyOf": [goal, {"type": "null"}]},
+        pdm_parameters=obj(**params))
+    return {"type":"json_schema", "json_schema":{"name":"driving_decision_4", "strict":True, "schema":schema}}
 
 
 def _object(value, keys, label):

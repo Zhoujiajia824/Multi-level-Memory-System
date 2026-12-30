@@ -49,10 +49,11 @@ def path_choices(scene, config, selection, answer):
                  and not any(c.get("front") or c.get("rear") for c in info.get("candidates",())
                              if c.get("lane_id")==target_id))
     hold_source = (source is not None and source.id != target.id
-                   and (info["phase"] == "initiate" or info.get("borrow"))
+                   and (info["phase"] == "initiate" or info.get("borrow")
+                        or info.get("source_alternative"))
                    and not returning)
     if hold_source:
-        # 尚未开始执行换道，保留当前车道的替代候选，避免一条提案独占车道决策。
+        # 发起时或跨线前出现动态冲突时，沿原道生成同一组 IDM 跟车、减停候选。
         keep = LocalReferenceManager(config)._continuation(scene, source, lanes)
         yield source.id, "CURRENT", 0., keep
     offsets = [o for o in settings["base_offsets_m"]

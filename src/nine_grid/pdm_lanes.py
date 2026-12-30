@@ -336,6 +336,24 @@ class LocalReferenceManager:
                 and abs(lateral)<=self.p["complete_lateral_speed_mps"]
                 and abs(float(wrap_angle(scene.ego.heading-heading)))<=self.p["complete_heading_rad"])
 
+    @staticmethod
+    def occupies_lane(ego, lane):
+        """车身与车道内部存在面积交叠。只接触边界不算驶入。"""
+        return Polygon(lane.polygon).relate_pattern(actor_shape(ego), "T********")
+
+    def _keep_source_option(self, scene, source, target, lanes, traffic):
+        """换道刚开始时，目标道的动态冲突只增加候选，不强制取消绕行。"""
+        if (self.state["phase"] != "hold" or not traffic["rejection"]
+                or self.state["action"] not in ("T1", "T2", "T4", "T5")
+                or self.state["selected_source"] == "navigation_lane_change"
+                or target.id not in (source.left, source.right)
+                or pdm_borrow.opposing(scene, target)
+                or not self._navigation_compatible(scene, source, source, lanes)):
+            return False
+        # 车头可能先于质心跨线。车体已进入目标道时，不再为等待生成反向连接。
+        return (Polygon(source.polygon).covers(actor_shape(scene.ego))
+                and not self.occupies_lane(scene.ego, target))
+
     def permissions(self, scene, source_id, rule_stop=None):
         """静态语义许可，动态间隙的可行性由逐时碰撞与让行约束判定。"""
         lanes = {lane.id:lane for lane in scene.lanes}
@@ -504,7 +522,11 @@ class LocalReferenceManager:
                     returning = (answer is not None and answer.lateral_strategy == "T6"
                                  and answer.target_lane_id != target.id)
                     if not returning:
-                        return self._result(self._continuation(scene,target,lanes), candidates, started, event)
+                        result = self._result(self._continuation(scene,target,lanes), candidates, started, event)
+                        if self._keep_source_option(scene, source, target, lanes, traffic):
+                            result.diagnostics["source_alternative"] = dict(
+                                lane_id=source.id, conflict_lane_id=target.id, **traffic)
+                        return result
             else:
                 self.state["phase"] = "cancel"
                 self.state["last_cancelled_at"] = float(scene.time)

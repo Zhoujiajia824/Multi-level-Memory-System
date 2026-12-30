@@ -142,7 +142,7 @@ def _pdm_actor(actor, scene, scope):
     return row
 
 
-def scene_text(scene, representations, config=None, source="fast"):
+def _scene_context(scene, config, source):
     """感知范围和关注ID与解析端一致，只展示必要的本帧观测及短时变化。"""
     scene, scope = perception_scene(scene, config)
     from .pdm_goals import goal_reference_context
@@ -157,6 +157,13 @@ def scene_text(scene, representations, config=None, source="fast"):
             "图序": [item["view"] for item in cameras] + ["BEV"]}
     if pdm:
         data["PDM"] = pdm_options(scene, reference, config, continuous_mode(config, source))
+        # 仅标注车道归属明确的对象，避免把后视相机的左右或隔道来车当成邻道。
+        home = next((l for l in scene.lanes if l.id == reference["source_lane_id"]), None)
+        if home is not None:
+            sides = {home.id:"本道", home.left:"左邻道", home.right:"右邻道"}
+            for row in data["候选对象"]:
+                if row["lane"] is not None and row["lane"] in sides:
+                    row["方位"] = sides[row["lane"]] + ("前" if row["xy"][0] >= 0 else "后")
         if scene.diagnostics.get("executed_maneuver"):
             info=data["规划参考"]
             info["requested_strategy"]=info.pop("current_strategy")
@@ -167,7 +174,37 @@ def scene_text(scene, representations, config=None, source="fast"):
         data["规划参考"]["destination"] = scene.diagnostics.get("navigation", {}).get("destination")
     if str(scene.diagnostics.get("observation_policy")).startswith("range_limited_ground_truth_no_occlusion-"):
         data["观测"] = "范围真值，未判遮挡"
-    return _compact_json(data)
+    return data
+
+
+def scene_text(scene, representations, config=None, source="fast"):
+    return _compact_json(_scene_context(scene, config, source))
+
+
+def _bypass_note(data, config):
+    ref = data["规划参考"]
+    if (ref["maneuver"].get("stop_basis") != "blocker" or ref["rules"].get("must_wait")
+            or "PDM" not in data):
+        return ""
+    lanes = {lane["id"]:lane for lane in ref["lanes"]}
+    options = []
+    for action in ("T4", "T5"):
+        lane = lanes.get(ref["targets"].get(action))
+        centers = data["PDM"]["centerline"].get(action)
+        if lane and centers and lane["direction"] == "同向":
+            options.append(f'{action} {centers[0]} d_m={lane["center_d_m"]:.2f} lateral_offset_m=0')
+    if not options:
+        return ""
+    policy = config["pdm"]
+    following = policy["following_profiles"]["F1"]
+    dynamics = policy["dynamics_profiles"]["D1"]
+    start = (f"headway_s={following[0]} min_gap_m={following[1]} "
+             f"acceleration_mps2={dynamics[0]} deceleration_mps2={dynamics[1]}"
+             if "ranges" in data["PDM"] else "F1、D1")
+    return ("\n当前道路许可的同向绕行候选有 " + " 或 ".join(options)
+            + "。请判断静止车是否占道。若为持续占道且可安全过渡，优先补充绕行候选给PDM与已有T0比较。"
+            + f"绕行参数以 {start} 为起点，按目标道车流调整，兼顾前后车，避免过度减速引发追尾。"
+              "禁止抢行。L5时local_goal整个填null，速度比例和加减速能力仍须为正。")
 
 
 def _memory_example(record):
@@ -270,14 +307,19 @@ def _revision_summary(task):
 
 
 def build_prompt(scene, reps, retrieval=None, reflection=None, config=None):
-    prompt = "当前帧\n" + scene_text(scene, reps, config, "fast" if reflection is None else "reflection")
+    data = _scene_context(scene, config, "fast" if reflection is None else "reflection")
+    prompt = "当前帧\n" + _compact_json(data)
+    note = _bypass_note(data, config)
     if reflection is None:
-        return prompt
-    # 保留首轮原文，尤其是无效回答。诊断不重复控制序列或求解器参数。
-    prompt += "\n原始快答案\n" + reflection.raw_answer
+        return prompt + note
+    # 无效原文保留在 model_outputs 日志中，避免反思照抄错误方位和损坏的 JSON。
+    if getattr(reflection, "answer", reflection.raw_answer) is None:
+        prompt += "\n首轮无有效模型决策，请依据当前帧重新判断。"
+    else:
+        prompt += "\n原始快答案\n" + reflection.raw_answer
     prompt += "\n原帧诊断\n" + _compact_json(_revision_summary(reflection), digits=4)
     if retrieval is not None and retrieval.records:
         origins = {s["id"]:s.get("matched_channels", []) for s in retrieval.scores}
         examples = [dict(通道=origins.get(r.get("id")), **_memory_example(r)) for r in retrieval.records]
         prompt += "\n历史经验（仅供反思）\n" + _compact_json(examples)
-    return prompt
+    return prompt + note

@@ -123,6 +123,14 @@ class VisionClient:
             raise ValueError('模型 backend 必须为 off、api 或 server')
         if self.backend=='off':
             return
+        self.decoding = {}
+        if 'temperature' in settings:
+            temperature = settings['temperature']
+            if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+                raise ValueError('模型temperature必须在[0,2]内')
+            self.decoding['temperature'] = temperature
+        if 'response_format' in settings:
+            self.decoding['response_format'] = settings['response_format']
         self.max_attempts=settings.get('max_attempts',6)
         if type(self.max_attempts) is not int or not 1<=self.max_attempts<=6:
             raise ValueError('模型max_attempts必须是1至6的整数')
@@ -196,7 +204,7 @@ class VisionClient:
             try:
                 kwargs=dict(model=self.settings['model'],
                     messages=[{'role':'system','content':system},{'role':'user','content':content}],
-                    max_tokens=self.settings.get('max_tokens',4096))
+                    max_tokens=self.settings.get('max_tokens',4096), **self.decoding)
                 if deadline is not None:
                     kwargs['timeout']=diagnostic['timeout_s']
                 result=self.client.chat.completions.create(**kwargs)

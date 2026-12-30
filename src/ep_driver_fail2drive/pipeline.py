@@ -191,6 +191,8 @@ class NumericPipeline:
             from nine_grid.pdm_config import configure_pdm
             from nine_grid.pdm_runtime import PDMRuntime
             from nine_grid.pdm_models import system_prompts
+            from nine_grid.pdm_parameters import continuous_mode
+            from nine_grid.pdm_protocol import decision_response_format
             self.config = configure_pdm(self.config)
             execution = self.config["execution"]
             self.pdm_runtime = PDMRuntime(self.config)
@@ -198,7 +200,13 @@ class NumericPipeline:
             self._pdm_timings = {}
             model_settings = deepcopy(model_settings or {})
             for role, prompt in system_prompts(self.config).items():
-                model_settings.setdefault(role, {})["system_prompt"] = prompt
+                settings = model_settings.setdefault(role, {})
+                settings["system_prompt"] = prompt
+                if settings.get("backend") == "server":
+                    decoding = self.config["pdm"]["model_decoding"]
+                    settings.setdefault("temperature", decoding["temperature"])
+                    if decoding["structured_output"]:
+                        settings["response_format"] = decision_response_format(continuous_mode(self.config, role))
         execution.update(
             control_source="selected_trajectory" if self.is_pdm else "mpc_iterate",
             reflection_control_effect=("one_same_planner_branch_quality_comparison"

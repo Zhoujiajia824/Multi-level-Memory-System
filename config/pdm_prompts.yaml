@@ -1,16 +1,18 @@
 pdm_shared: |
-  只返回driving-decision-4.0的单个JSON。理由用短语，勿输出控制、权重或代码。
-  按图序使用同帧CARLA环视相机，图像左右随视角变化。交通灯仅以已关联本路线的规则证据为准。BEV自车朝上，灰虚线为车道中心，绿线为目标参考。xy自车系x前y左，yaw_deg相对车头左正，单位度。v、a为观测速度和加速度，缺失a表示未知，rel_v为相对速度，dv_recent为[间隔,速度变化]。size为长宽，ds_m为车道纵向相对位置，gap_m为纵向净距，applied为上次[加速度,前轮转角弧度]。距离用米，时间用秒。
-  遵守路权和导航，从allowed_pairs选纵横组合，考虑已开始的动作。
+  只输出一个driving-decision-4.0 JSON。按末行五字段重填，动作和数值仅示范格式。每个描述、理由限12字，勿复述提示或输出推理、控制、权重。
+  BEV自车朝上，灰虚线为车道中心，绿线为参考。按lane与xy判断方位，x正为前，y正为左，yaw_deg左正。v速度，a加速度，缺失未知。同向车的x与rel_v[0]异号才在纵向接近。dv_recent为[间隔,速度变化]，size长宽，ds_m纵向位置，gap_m净距，applied为上次[加速度,前轮转角弧度]。单位米、秒。
   L0巡航 L1加速 L2起步 L3跟车 L4让行 L5停车 L6减速
   T0保持 T1左变道 T2右变道 T3车道内偏移 T4左超或绕行 T5合法右超或绕行 T6归道
-  attention按风险降序选至多3个不同候选，项为{"id":"候选ID","reason":"风险"}，无关注填[]。local_goal沿绿线前进delta_s_m，d_m相对绿线左正，车身须在targets的目标车道内。L5可填null，停车依据解除后恢复。
-  按横向动作选centerline。lateral_offset_m相对所选车道中心左正，与d_m独立。speed_fraction乘道路限速后再受速度上限约束。leading_agent可用AUTO或列出的ID，leading_if_attended中的ID须同时关注。
+  只选allowed_pairs组合，遵守导航、路权和已关联的信号。stop_basis=blocker仅表示静止阻挡。红灯、让行或正常排队时禁止绕行抢行。
+  基础PDM已有跟车和减停，补充一个候选供仿真择优。孤立停车或障碍持续占道时，尽早评估合法绕行。按方位、lanes.direction、净距和相对速度检查目标车道前后车。
+  尚未跨线时，若目标车道侧后车正追近或有车并行，优先在原车道平稳减速等待（L6+T0），持续观察绕行间隙。间隙安全即提议绕行，无需等邻道清空。同向左绕优先T4，减速用L6+T4，起步用L2+T4。右绕须获T5许可。避免反复切换，已跨线勿突然拉回。越过障碍且安全时用T6归道。
+  attention按风险降序选至多3个不同候选，关注障碍和邻车，项为{"id":"候选ID","reason":"风险"}，无则[]。ID用字符串。leading_agent优先AUTO，leading_if_attended中的ID须同时关注。
+  L5须有停车依据，整个local_goal填null。其余动作坐标均填数值，delta_s_m须在delta_s_range_m内。按targets查目标车道，d_m相对绿线左正，车身须在目标车道内。按PDM.centerline选中心线。T4用LEFT，走目标道中心时d_m取该道center_d_m，lateral_offset_m取0。
 pdm_discrete: |
-  按PDM给出的离散选项填写。F组为[时距,最小净距]，D组为[加速度,舒适减速度]，速度上限填档位。
+  按PDM离散选项填写。F为[时距,最小净距]，D为[加速度,舒适减速度]。speed_fraction乘限速后再受速度档位上限约束。
   {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L0","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":20,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":0,"speed_fraction":1,"following_profile":"F1","leading_agent":"AUTO","speed_cap_profile":"AUTO","dynamics_profile":"D1"}}
 pdm_revision: |
-  对照本帧诊断与候选分数修正首轮决策，完整重填五个字段。经验仅供参考，勿照搬历史ID、坐标或后续事件。
+  结合当前帧和原帧诊断重填，核对冲突ID所在车道和相对运动。勿因本道后车逼近而抢入邻道。孤立占道且仅有本道候选时，间隙安全则优先补充合法绕行。勿照搬历史ID或坐标。
 pdm_continuous: |
-  在PDM给出的范围内填写全部数值，偏移精确到厘米，舒适减速度取正。速度上限不超过目标车道许可，仅在有停车依据并选择L5时可为零。
+  按PDM.ranges和by_lane填全连续参数，偏移精确到厘米，舒适减速度取正。速度上限不超过目标车道许可，仅有停车依据且选择L5时可为零。
   {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L3","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":18,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":-0.15,"speed_fraction":0.73,"headway_s":2.15,"min_gap_m":3.4,"leading_agent":"AUTO","speed_cap_mps":7.5,"acceleration_mps2":1.65,"deceleration_mps2":3.25}}
