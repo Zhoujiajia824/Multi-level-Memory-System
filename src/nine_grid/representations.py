@@ -19,6 +19,7 @@ from shapely.ops import unary_union
 
 from .contracts import Actor, SceneSnapshot, Representations
 from .grid_storage import save_grid
+from .geometry import iter_polygons as _iter_polygons
 from .configuration import (grid_distance_config, grid_metric_signature,
                             grid_observation_config, grid_observation_signature,
                             occupancy_distance_config, bev_label_config)
@@ -510,12 +511,6 @@ class NineGridBuilder:
         self.anchor = _project(scene.ego.position,data,self.anchor)[0,0]
         self.advanced_frame,self.last_time = scene.frame_id,scene.time
         self.cached_frame,self.cached_grid = None,None
-
-
-def _iter_polygons(geometry):
-    if geometry.is_empty:
-        return []
-    return [geometry] if geometry.geom_type == "Polygon" else [g for g in geometry.geoms if g.geom_type == "Polygon"]
 
 
 def _crosswalks(scene):

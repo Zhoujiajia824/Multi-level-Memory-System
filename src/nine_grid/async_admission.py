@@ -40,7 +40,7 @@ class AsyncAdmissionWorker:
         self.lock = threading.Lock()
         self.closed, self.seen = False, set()
         self.counts = dict(accepted=0, queue_full=0, completed=0, failed=0,
-                           quality_valid=0, quality_total=0, safety_alarms=0,
+                           quality_valid=0, quality_total=0, quality_predicted_conflicts=0,
                            reflection_submitted=0, reflection_not_accepted=0,
                            written_fast=0, rejected=0)
         self.timings = dict(mpc=[], reference=[], quality=[], goal_overlay=[], total=[])
@@ -129,7 +129,7 @@ class AsyncAdmissionWorker:
                 self.timings['quality'].append(event['quality_s'])
                 self.counts['quality_total'] += 1
                 self.counts['quality_valid'] += int(quality.valid)
-                self.counts['safety_alarms'] += int(quality.precollision or quality.collision)
+                self.counts['quality_predicted_conflicts'] += int(quality.precollision or quality.collision)
                 event.update(plan=plan, baseline=baseline, quality=quality,
                              selected_answer=answer, raw_fast_answer=result.raw)
                 # 沿用同步原帧证据字段，独立标记后台验收；不能把前台当前

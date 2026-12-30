@@ -160,7 +160,7 @@ def _attention_signature(answer):
 
 def select_planning_objects(scene, config=None, answer=None):
     """八向范围内全部对象 + 感知候选中最多三个关注对象，按ID去重。"""
-    from .object_scope import scope_settings, ROLES
+    from .object_scope import scope_settings
     from .perception_scope import perception_scene
     started = time.perf_counter()
     options = (config or {}).get('planning_objects')
@@ -183,8 +183,13 @@ def select_planning_objects(scene, config=None, answer=None):
         # 验明身份后保留原选择；子集不能冒充完整感知候选。
         return list(scene.actors), deepcopy(existing)
     perceived, perception = perception_scene(scene, config)
+    return _select_perceived(perceived,perception,settings,answer,started)
+
+
+def _select_perceived(scene,perception,settings,answer,started):
+    from .object_scope import ROLES
     scope = perception['lane_scope']
-    available = {actor.id: actor for actor in perceived.actors}
+    available = {actor.id: actor for actor in scene.actors}
     within = {key: available[key] for key in perception['lane_scope_ids']}
     excluded = {row['id']: row['reason'] for row in perception['excluded']}
     candidates = {role: [] for role in ROLES}
@@ -288,7 +293,9 @@ def planning_scene(scene, config=None, answer=None):
         return replace(scene, actors=selected), diagnostic
     scene, perception = perception_scene(scene, config)
     rule_observations=road_rule_observations(scene)
-    selected,diagnostic=select_planning_objects(scene,config,answer)
+    options = (config or {}).get('planning_objects',perception['settings']['lane'])
+    selected,diagnostic=_select_perceived(scene,perception,validate_planning_object_config(options),
+                                          answer,time.perf_counter())
     diagnostics={**scene.diagnostics,'planning_scope':deepcopy(diagnostic)}
     if rule_observations is not None:diagnostics['road_rule_observations']=rule_observations
     scoped=replace(scene,actors=selected,diagnostics=diagnostics)

@@ -505,6 +505,8 @@ class HighwayAdapter:
                          "known_geometry":"public_drivable_map_not_camera_visibility",
                          "object_admission":"object_scope_permitted_lane_chains"},
                      "historical_only_objects":{key:value for key,value in self._history.items() if key not in {a.id for a in [ego]+actors}},
+                     "restricted_lane_ids":[key for key,index in self._lane_indexes.items()
+                         if getattr(self.env.road.network.get_lane(index),"forbidden",False)],
                      "navigation":self.route_diagnostics,"acceleration_source":"kinematic_dynamics_current_hold", "physics_hz":self.physics_hz}
         self._cached_snapshot=SceneSnapshot(f"{self.episode_id}:{self._step:06d}",timestamp,ego,actors,self.lanes,
                                            self.route,self.route_lane_ids,self.drivable,self.scenario,rules=rules,
@@ -537,14 +539,16 @@ class HighwayAdapter:
                 "timeout":timeout,"time":self._step*self.dt,"progress":progress+self._route_progress_offset,"reason":"collision" if collision else "arrival" if arrival else "timeout" if timeout else "running"}
 
     def step_plan(self,plan):
-        """顺序执行1/2/10Hz对应的10/5/1条已验算控制；终态立即停止。"""
+        """顺序执行1/2/10Hz对应的10/5/1条选中控制，到终态即停止。"""
         from .control_clock import execution_prefix_count
         count=execution_prefix_count(self.config)
         controls=np.asarray(plan.controls,float)
         if not plan.valid or controls.ndim!=2 or controls.shape[1]!=2 or len(controls)<count:
             raise ValueError('没有足够的有效规划控制前缀')
+        offroad=False
         for index,control in enumerate(controls[:count]):
             result=self.step(control)
+            offroad=offroad or result['offroad']
             if index==0:
                 first=dict(control=result['applied_control'],time=result['time'],state=result['responded_state'])
             if self._step*self.dt+1e-8>=self._next_history:
@@ -552,9 +556,26 @@ class HighwayAdapter:
             if result['terminated']:
                 break
         result['first_response']=first
+        result['offroad']=offroad
         result['last_applied_control']={'control':self._previous_control.tolist(),
             'source':'highway连续控制段','executed_control_count':index+1}
         return result
+
+    def set_plan_layers(self,stages,plan,scene,answer):
+        """只向原生录像和直播传递显示数据。模型图像使用另一块画布。"""
+        layers=[]
+        if self.config['pdm']['debug_trajectories']:
+            for i,stage in enumerate(stages):
+                for candidate in stage.candidates:
+                    base=candidate.diagnostics['source']=='base_pdm'
+                    if not i or not base:
+                        color={'CHANGE_LEFT':(36,98,221), 'CHANGE_RIGHT':(255,141,25)}.get(
+                            candidate.diagnostics.get('lateral_behavior'), (185,185,185))
+                        layers.append((candidate.states[:,:2],color if base else (146,59,204),1))
+        focused={entry['id'] for entry in answer.attention} if answer else set()
+        self.env._plan_layers=layers
+        self.env._plan_goal=(plan.diagnostics.get('goal_state',{}).get('active_goal') or {}).get('world_goal')
+        self.env._plan_attention=[a.position for a in scene.actors if a.id in focused]
 
     def set_planned_trajectory(self,states):
         """保存世界坐标规划状态的副本；空或非法输入清除旧计划，不改变物理状态。"""

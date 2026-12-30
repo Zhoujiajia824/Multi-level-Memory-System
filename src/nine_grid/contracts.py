@@ -8,7 +8,15 @@ import numpy as np
 VERSION = "nine-grid-v1.0"
 ANSWER_PROTOCOL_VERSION = "local-goal-frenet-1.0"
 MODEL_OUTPUT_PROTOCOL_VERSION = "driving-decision-3.0"
+PDM_OUTPUT_PROTOCOL_VERSION = "driving-decision-4.0"
 LEGACY_MODEL_OUTPUT_PROTOCOL_VERSION = "attention-goal-explanation-1.0"
+
+
+def output_protocol(config=None):
+    """历史MPC仍使用四字段回答，两个PDM后端使用五字段回答。"""
+    if (config or {}).get("planner", {}).get("backend") in ("pdm", "pdm_mpc"):
+        return PDM_OUTPUT_PROTOCOL_VERSION
+    return MODEL_OUTPUT_PROTOCOL_VERSION
 
 
 @dataclass
@@ -112,6 +120,8 @@ class ModelAnswer:
     model_output: dict = field(default_factory=dict)
     longitudinal_strategy: str = 'L0'
     lateral_strategy: str = 'T0'
+    # 模型发出的档位保留在 model_output。这里仅保留解析出的九项实际参数。
+    pdm_parameters: dict | None = None
 
 
 @dataclass
@@ -164,7 +174,7 @@ class ReflectionTask:
     raw_answer: str
     errors: list[str]
     plan: PlanResult
-    baseline: PlanResult
+    baseline: PlanResult | dict  # 旧MPC轨迹或同帧基础PDM进度参照及其候选ID
     quality: QualityReport
     retrieval: RetrievalResult
     frame_id: str = field(init=False)

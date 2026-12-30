@@ -14,7 +14,7 @@ import numpy as np
 from shapely.geometry import Point, Polygon
 
 from .geometry import actor_shape, ego_to_world, world_to_ego
-from .object_scope import select_scope_objects
+from .object_scope import scope_settings, select_scope_objects
 
 
 VERSION = 'lane-plus-bev-dynamic-perception-1.0'
@@ -102,8 +102,8 @@ def select_perception_objects(scene, config=None):
                 raise ValueError('已筛选感知场景的当前对象或车道几何发生变化，须从完整冻结帧重新构建')
             # 配置显式改变时不能从子集扩大范围。
             if config is not None:
-                _, requested = select_scope_objects(scene, config)
-                if requested['settings'] != previous['settings']['lane']:
+                # 几何与对象已按原帧签名核验。配置比对只需要量程，不能每个消费者重建车道链。
+                if scope_settings(scene, config) != previous['settings']['lane']:
                     raise ValueError('已筛选感知场景不能用新配置重解释车道范围，须从完整冻结帧重新构建')
                 if attention_policy != previous.get('attention_policy',attention_policy):
                     raise ValueError('已筛选感知场景不能用新配置重解释关注扩展，须从完整冻结帧重新构建')

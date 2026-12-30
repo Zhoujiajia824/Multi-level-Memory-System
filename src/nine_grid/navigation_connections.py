@@ -9,7 +9,7 @@ import numpy as np
 import shapely
 from shapely.geometry import LineString
 
-from .geometry import rectangle_corners
+from .geometry import polygonal_part, rectangle_corners
 
 
 VERSION = 'confirmed-navigation-connection-1.0'
@@ -109,7 +109,7 @@ def _validate(scene, row, lanes, pairs):
                                            for p, h in zip(points, headings)]))
         if not np.all(shapely.covers(scene.drivable.buffer(ROAD_NUMERICAL_TOLERANCE_M), bodies)):
             return None, 'independent_full_body_road_check_failed'
-        shape = LineString(points).buffer(width/2, cap_style=2).intersection(scene.drivable)
+        shape = polygonal_part(LineString(points).buffer(width/2, cap_style=2).intersection(scene.drivable))
         if shape.is_empty or not shape.is_valid:
             return None, 'empty_or_invalid_connection_corridor'
         points, headings = points.copy(), headings.copy()

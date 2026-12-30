@@ -1,4 +1,4 @@
-"""PDM 结构的项目适配评分；未来由预测提供，绝不使用真实未来。"""
+"""同帧轨迹质量评分。只使用预测计算指标，不干预控制执行。"""
 from __future__ import annotations
 import numpy as np
 from shapely import prepare
@@ -51,18 +51,23 @@ def evaluate(scene, plan, baseline, predictions, config=None):
     metrics, reasons = {}, []
     wheelbase,rear=bicycle_geometry(scene.ego.length,scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
     axle_ratio=rear/wheelbase
-    if not plan.valid or len(plan.states) < 3:
-        return QualityReport(scene.frame_id, False, None, metrics, False, False, ['当前规划无有效解'],time=scene.time)
     def invalid(reason):
         return QualityReport(scene.frame_id,False,None,{},False,False,[reason],time=scene.time)
+    if not plan.valid:
+        return invalid('当前规划无有效解')
+    if not baseline.valid:
+        return invalid('缺少有效的基础规划进度参照')
     for item in (plan,baseline,predictions):
         if item.frame_id!=scene.frame_id or item.version!=scene.version or not np.isclose(item.time,scene.time,rtol=0,atol=1e-8):
             return invalid('评分输入的原帧、时间或版本不一致')
     for item in (plan,baseline):
-        if item.valid:
-            states_check=np.asarray(item.states);controls_check=np.asarray(item.controls)
-            if states_check.ndim!=2 or states_check.shape[1]!=4 or controls_check.shape!=(len(states_check)-1,2) or not np.isfinite(states_check).all() or not np.isfinite(controls_check).all():
-                return invalid('规划状态或控制维度错误、数值非有限')
+        states_check=np.asarray(item.states);controls_check=np.asarray(item.controls)
+        if (states_check.ndim!=2 or states_check.shape[1]!=4 or len(states_check)<3
+                or controls_check.shape!=(len(states_check)-1,2)
+                or not np.isfinite(states_check).all() or not np.isfinite(controls_check).all()):
+            return invalid('规划状态或控制维度错误、数值非有限')
+    if len(plan.states)!=len(baseline.states):
+        return invalid('候选与参照的评分时域不一致')
     expected={actor.id for actor in scene.actors if actor.visible}
     if set(predictions.trajectories)!=expected or set(predictions.actors)!=expected:
         return invalid('本次明确规划范围与预测集合不一致')
@@ -146,43 +151,28 @@ def evaluate(scene, plan, baseline, predictions, config=None):
         and np.max(abs(yaw_rate))<=c.get('yaw_rate_abs_max_radps',.95)
         and np.max(abs(yaw_acc))<=c.get('yaw_accel_abs_max_radps2',1.93))
     progress=float(max(0.,route_s[-1]-route_s[0]))
-    reference=None
+    # 参照仅提供同一时域的进度基准。与感知对象的重叠单独留证，不否决候选评分。
+    reference=_progress(scene,baseline.states)
     reference_collisions=set()
-    if baseline.valid and predictions.trajectories:
-        baseline_times=np.arange(len(baseline.states))*dt
-        if baseline_times[-1]>predictions.times[-1]+1e-7:
-            reasons.append('参照轨迹所需预测尾段缺失')
-        else:
-            baseline_headings=np.unwrap(baseline.states[:,2])
-            for t in np.arange(0,baseline_times[-1]+.001,.02):
-                xy=np.array([np.interp(t,baseline_times,baseline.states[:,j]) for j in (0,1)])
-                yaw=float(np.interp(t,baseline_times,baseline_headings))
-                body=actor_shape(scene.ego,xy,yaw)
-                for identity in predictions.trajectories:
-                    if intersects(xy,yaw,body,identity,t):
-                        reference_collisions.add(identity)
-    progress_score=None
-    if (not baseline.valid or baseline.diagnostics.get('safety_feasible') is False
-            or baseline.diagnostics.get('emergency', False) or reference_collisions):
-        reasons.append('无语义物理参照没有安全解，紧急制动不能作满分参照')
-        if reference_collisions:
-            reasons.append('参照轨迹与感知预测对象碰撞，不能作安全进度参照')
+    if predictions.trajectories:
+        baseline_headings=np.unwrap(baseline.states[:,2])
+        for t in np.arange(0,times[-1]+.001,.02):
+            xy=np.array([np.interp(t,times,baseline.states[:,j]) for j in (0,1)])
+            yaw=float(np.interp(t,times,baseline_headings))
+            body=actor_shape(scene.ego,xy,yaw)
+            for identity in predictions.trajectories:
+                if intersects(xy,yaw,body,identity,t):
+                    reference_collisions.add(identity)
+    if rules.get('must_wait',False) and rules.get('wait_reason') and rule_ok:
+        progress_score=1.
     else:
-        reference=_progress(scene,baseline.states)
-        if rules.get('must_wait',False) and rules.get('wait_reason') and rule_ok:
-            progress_score=1.
-        else:
-            progress_score=float(np.clip(progress/max(reference,cfg.get('progress_floor_m',.1)),0,1))
-    # 可执行不再等于安全；软化后的实线/名义间隙等违规仍必须阻止危险经验入库。
-    planner_safety=(plan.diagnostics.get('safety_feasible',True) is not False
-                    and not plan.diagnostics.get('emergency', False))
-    gates={'collision_free':not collision,'on_road':onroad,'correct_direction':direction_ok,'rules':rule_ok,
-           'planner_safety':planner_safety}
+        progress_score=float(np.clip(progress/max(reference,cfg.get('progress_floor_m',.1)),0,1))
+    gates={'collision_free':not collision,'on_road':onroad,'correct_direction':direction_ok,'rules':rule_ok}
     metrics.update(gates=gates,progress_m=progress,reference_progress_m=reference,progress=progress_score,ttc=float(ttc_ok),comfort=float(comfort),
         planning_scope=plan.diagnostics.get('planning_object_selection',scene.diagnostics.get('planning_scope')),
         perception_scope=scene.diagnostics.get('perception_scope'), evaluated_actor_ids=sorted(expected),
         reference_perception_collision_ids=sorted(reference_collisions),
-        evaluation_scope='全部当前感知预测候选的独立几何审计；与MPC势场/约束目标集合分开记录')
+        evaluation_scope='按全部当前感知预测对象计算质量指标，独立记录MPC优化对象')
     valid=not reasons
     weights=cfg.get('weights',dict(progress=5,ttc=5,comfort=2))
     score=(float(all(gates.values()))*sum(weights[k]*metrics[k] for k in weights)/sum(weights.values())) if valid else None
@@ -190,11 +180,11 @@ def evaluate(scene, plan, baseline, predictions, config=None):
 
 
 def admissible(answer,plan,quality,threshold=.7):
+    """仅用于筛选可入库的经验，不改变本帧控制或反思结果。"""
     return bool(answer is not None and answer.frame_id==plan.frame_id==quality.frame_id
         and answer.version==plan.version==quality.version and quality.time is not None
         and np.isclose(answer.time,plan.time,rtol=0,atol=1e-8) and np.isclose(answer.time,quality.time,rtol=0,atol=1e-8)
-        and plan.valid and plan.diagnostics.get('safety_feasible',True) is not False
-        and not plan.diagnostics.get('emergency',False)
+        and plan.valid
         and quality.valid and quality.score is not None and np.isfinite(quality.score)
         and quality.score>=threshold and not quality.collision and not quality.precollision)
 
@@ -211,61 +201,13 @@ def reflection_reasons(quality,invalid_answer=False,threshold=.7):
 
 
 def eligible_for_reflection(plan, quality, threshold):
-    return bool(plan.frame_id==quality.frame_id and plan.valid and plan.diagnostics.get("safety_feasible") and
-                not plan.diagnostics.get("emergency") and
+    return bool(plan.frame_id==quality.frame_id and plan.valid and
                 reflection_reasons(quality,threshold=threshold))
 
 
 def accept_revision(plan, quality, original):
     """同帧非退化判据，独立于经验入库的分数门槛。"""
-    return bool(plan.frame_id==quality.frame_id==original.frame_id and plan.valid and plan.diagnostics.get('safety_feasible') and
-                not plan.diagnostics.get('emergency') and not quality.collision and
-                all(quality.metrics.get('gates',{}).values()) and
+    return bool(plan.frame_id==quality.frame_id==original.frame_id and plan.valid and
                 quality.valid and quality.score is not None and np.isfinite(quality.score) and
                 original.valid and original.score is not None and np.isfinite(original.score) and
                 quality.score>=original.score)
-
-
-def execution_audit(scene,plan,predictions,config=None):
-    """审计重规划前全部控制前缀；正常解报警须重新计算制动。
-
-    重规划 10Hz 时仍只检查首个 0.1s；重规划 1Hz、MPC 网格
-    0.1s 时检查前十段，不重置对象预测时间，也不将首控制保持一秒。
-    """
-    from .planner import propagate
-    from .control_clock import execution_prefix_count
-    if not plan.valid:
-        return {'available':False,'alarm':False,'reason':'无可执行候选'}
-    cfg=(config or {}).get('mpc',{})
-    dt=cfg.get('step_s',.1)
-    substeps=cfg.get('physics_substeps',5)
-    prefix_count=execution_prefix_count(config)
-    controls=np.asarray(plan.controls,float)
-    if (controls.ndim!=2 or controls.shape[1]!=2 or len(controls)<prefix_count
-            or not np.isfinite(controls[:prefix_count]).all()):
-        raise ValueError('规划控制前缀缺失、维度无效或包含非有限数值')
-    duration=prefix_count*dt
-    if predictions.trajectories and predictions.times[-1]+1e-7<duration:
-        raise ValueError('预测时域不足以覆盖实际执行窗口')
-    state=np.array([*scene.ego.position,scene.ego.heading,np.linalg.norm(scene.ego.velocity)])
-    collisions=[];offroad=False
-    accepted_road=scene.drivable.buffer(cfg.get('body_constraint_tolerance_m',.001))
-    prepare(accepted_road)
-    intersects=_collision_checker(scene.ego,predictions)
-    for control_index,control in enumerate(controls[:prefix_count]):
-        for i in range(1,substeps+1):
-            # 相对于同一原帧的累计时间，不能在每段重新从零查询周车预测。
-            t=dt*(control_index+i/substeps)
-            state=propagate(state,control,scene.ego.length,dt/substeps,1,
-                            scene.ego.wheelbase_m,scene.ego.rear_axle_to_center_m)
-            ego_shape=actor_shape(scene.ego,state[:2],state[2])
-            offroad|=not accepted_road.covers(ego_shape)
-            for identity in predictions.trajectories:
-                if intersects(state[:2],state[2],ego_shape,identity,t):
-                    collisions.append(identity)
-    return {'available':True,'alarm':bool(collisions or offroad),'collision_ids':sorted(set(collisions)),
-            'evaluated_actor_ids':sorted(predictions.trajectories),
-            'optimization_actor_ids':plan.diagnostics.get('planning_object_selection',{}).get('selected_ids',[]),
-            'offroad':offroad,'executed_policy':'正常解报警转制动；无安全解仅执行单列紧急制动','sample_step_s':dt/substeps,
-            'execution_duration_s':duration,'executed_control_count':prefix_count,
-            'audit_samples':prefix_count*substeps}

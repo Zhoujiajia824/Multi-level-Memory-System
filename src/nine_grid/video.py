@@ -24,10 +24,21 @@ class PlannedTrajectoryViewer(EnvViewer):
         if points is None:
             return False
         # 每次使用原生相机的当前原点、缩放；世界Y与native屏幕Y相反。
+        for line,color,width in getattr(self.env,'_plan_layers',()):
+            projected=[self.sim_surface.pos2pix(float(x),float(-y)) for x,y in line]
+            pygame.draw.lines(self.sim_surface,color,False,projected,width)
+        if hasattr(self.env,'_plan_layers'):
+            self.PLAN_COLOR=(50,244,103)
         pixels = [self.sim_surface.pos2pix(float(x), float(-y)) for x, y in points]
         pygame.draw.lines(self.sim_surface, (15, 45, 55), False, pixels, 6)
         pygame.draw.lines(self.sim_surface, self.PLAN_COLOR, False, pixels, 3)
         pygame.draw.circle(self.sim_surface, self.PLAN_COLOR, pixels[-1], 5, 2)
+        goal=getattr(self.env,'_plan_goal',None)
+        if goal is not None:
+            pygame.draw.circle(self.sim_surface,(255,225,20),self.sim_surface.pos2pix(float(goal[0]),-float(goal[1])),7,3)
+        for x,y in getattr(self.env,'_plan_attention',()):
+            pygame.draw.circle(self.sim_surface,(255,98,82),self.sim_surface.pos2pix(float(x),-float(y)),
+                               max(12,int(self.sim_surface.scaling*3)),2)
         return True
 
     def _draw_plan_label(self):
@@ -35,7 +46,7 @@ class PlannedTrajectoryViewer(EnvViewer):
             font_path = pygame.font.match_font(['microsoftyahei', 'simhei', 'notosanscjksc', 'wenquanyizenhei'])
             font = pygame.font.Font(font_path, 18)
             # 无中文系统字体时保留明确的计划标识，不显示缺字方框。
-            self._plan_label = font.render('规划轨迹' if font_path else 'MPC PLAN', True, self.PLAN_COLOR)
+            self._plan_label = font.render('规划轨迹' if font_path else 'PLAN', True, self.PLAN_COLOR)
         label = self._plan_label
         pygame.draw.rect(self.sim_surface, (15, 25, 35), (8, 8, label.get_width()+12, label.get_height()+8))
         self.sim_surface.blit(label, (14, 12))

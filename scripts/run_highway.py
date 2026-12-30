@@ -22,7 +22,7 @@ def main():
     for stream in (sys.stdout,sys.stderr):
         if hasattr(stream,'reconfigure'):
             stream.reconfigure(encoding='utf-8')
-    parser=argparse.ArgumentParser(description='九宫格检索增强 MPC highway-env 实验')
+    parser=argparse.ArgumentParser(description='EP-Plan highway-env 实验，支持 MPC、PDM 和 PDM＋APF-MPC')
     parser.add_argument('--scenario',choices=['highway','merge','roundabout','intersection'],default='highway')
     parser.add_argument('--config',default='config/parameters.json')
     parser.add_argument('--scenarios-config',default='config/scenarios.yaml')
@@ -30,6 +30,15 @@ def main():
     parser.add_argument('--prompts-config',default='config/prompts.yaml',help='快模型和反思模型系统提示词YAML')
     parser.add_argument('--fast',choices=['off','api','server'])
     parser.add_argument('--reflection',choices=['off','api','server'])
+    parser.add_argument('--planner-backend',choices=['mpc','pdm','pdm_mpc'])
+    parser.add_argument('--planner-hz',type=int,choices=[1,2,10])
+    parser.add_argument('--mpc-trigger',choices=['non_perfect','threshold','always','off'],
+                        help='仅用于 pdm_mpc，每阶段按最优PDM评分决定是否优化，threshold 需同时指定 --mpc-threshold')
+    parser.add_argument('--mpc-threshold',type=float,
+                        help='与 --mpc-trigger threshold 配套，范围 (0, 1]，最优PDM评分严格低于此值时优化')
+    parser.add_argument('--reflection-threshold',type=float)
+    parser.add_argument('--reflection-parameter-mode',choices=['discrete','continuous'])
+    parser.add_argument('--debug-trajectories',action='store_true',help='在录像和实时画面显示PDM及优化轨迹')
     parser.add_argument('--episodes',type=int,default=1)
     parser.add_argument('--seed',type=int,default=1)
     parser.add_argument('--seed-mode',choices=['fixed','increment'],default='increment')
@@ -58,6 +67,30 @@ def main():
     for name,settings in scenarios.items():
         config.setdefault('scenarios',{}).setdefault(name,{}).update(settings)
     config['scenario']=args.scenario
+    if args.planner_backend:
+        config.setdefault('planner',{})['backend']=args.planner_backend
+    if args.planner_hz:
+        config['clock']['planner_hz']=args.planner_hz
+    if args.mpc_trigger is not None or args.mpc_threshold is not None:
+        if config.get('planner',{}).get('backend','mpc')!='pdm_mpc':
+            parser.error('--mpc-trigger 和 --mpc-threshold 仅用于 pdm_mpc 后端')
+        if (args.mpc_trigger=='threshold')!=(args.mpc_threshold is not None):
+            parser.error('--mpc-trigger threshold 与 --mpc-threshold 必须同时指定')
+        if args.mpc_threshold is not None and not 0<args.mpc_threshold<=1:
+            parser.error('--mpc-trigger threshold 要求 --mpc-threshold 位于 (0, 1]')
+        settings=config.setdefault('pdm',{})
+        if not isinstance(settings,dict) or not isinstance(settings.get('mpc_trigger',{}),dict):
+            parser.error('pdm 和 pdm.mpc_trigger 必须为配置对象')
+        trigger=settings.setdefault('mpc_trigger',{})
+        trigger['mode']=args.mpc_trigger
+        if args.mpc_threshold is not None:
+            trigger['threshold']=args.mpc_threshold
+    for key in ('reflection_threshold','reflection_parameter_mode','debug_trajectories'):
+        value=getattr(args,key)
+        if value is not None and value is not False:
+            if config.get('planner',{}).get('backend','mpc')=='mpc':
+                parser.error('--'+key.replace('_','-')+' 仅用于 pdm 或 pdm_mpc 后端')
+            config.setdefault('pdm',{})[key]=value
     for key in ('duration','vehicles'):
         if getattr(args,key) is not None:
             config[key]=getattr(args,key)
@@ -70,15 +103,7 @@ def main():
     elif path(config['dino']['model']).is_dir():
         config['dino']['model']=str(path(config['dino']['model']))
     model_settings=yaml.safe_load(path(args.models_config).read_text(encoding='utf-8'))
-    from nine_grid.models import load_system_prompts
-    try:
-        prompts=load_system_prompts(path(args.prompts_config))
-    except ValueError as exc:
-        parser.error(str(exc))
     for role in ('fast','reflection'):
-        model_settings[role].update(model=config['models']['model_id'],system_prompt=prompts[role],
-            system_prompt_sha256=hashlib.sha256(prompts[role].encode('utf-8')).hexdigest(),
-            prompts_config=str(path(args.prompts_config)))
         if getattr(args,role) is not None:
             model_settings[role]['backend']=getattr(args,role)
         model_settings[role].setdefault('timeout_s',config['models'][f'{role}_timeout_s'])
@@ -89,17 +114,23 @@ def main():
         parser.error('正式评测记忆库只读')
     config['memory'].update(read_enabled=args.retrieve,write_enabled=args.write_memory,mode=args.memory_mode)
     from nine_grid.configuration import validate_config
+    from nine_grid.models import VisionClient, load_system_prompts
     try:
         config=validate_config(config)
+        # 先合并旧配置中缺失的 PDM 默认值，再决定反思使用的协议与参数范围。
+        prompts=load_system_prompts(path(args.prompts_config),config=config)
     except ValueError as exc:
         parser.error(str(exc))
+    for role in ('fast','reflection'):
+        model_settings[role].update(model=config['models']['model_id'],system_prompt=prompts[role],
+            system_prompt_sha256=hashlib.sha256(prompts[role].encode('utf-8')).hexdigest(),
+            prompts_config=str(path(args.prompts_config)))
     logging.basicConfig(level=logging.INFO,format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
-    from nine_grid.models import VisionClient
     from nine_grid.representations import DINOExtractor
     from nine_grid.runner import run_episode
     try:
-        fast=VisionClient('fast',model_settings['fast'])
-        reflection=VisionClient('reflection',model_settings['reflection'])
+        fast=VisionClient('fast',model_settings['fast'],config=config)
+        reflection=VisionClient('reflection',model_settings['reflection'],config=config)
         diagnostics=config.get('diagnostics',{})
         extractor=(DINOExtractor(config['dino']['model'],device=config['dino'].get('device'),
                    local_files_only=config['dino'].get('local_files_only',True))

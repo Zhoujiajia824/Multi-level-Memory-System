@@ -57,7 +57,43 @@ python scripts/check_environment.py
 
 `config/verified_dependencies.txt` 固定本机验证使用的核心依赖版本；本机实测 Python 3.12.13、CPU 推理。CUDA 服务器的驱动与 PyTorch 安装需单独验证。
 
-## 2. 四场景：纯 MPC
+## 2. 四场景规划
+
+### 后端与消融组合
+
+| 组别 | `--planner-backend` | `--fast` | `--reflection` | 检索 |
+|---|---|---|---|---|
+| A0 | pdm | off | off | `--no-retrieve` |
+| A1 | pdm_mpc | off | off | `--no-retrieve` |
+| B0 | pdm | server | off | `--no-retrieve` |
+| B1 | pdm_mpc | server | off | `--no-retrieve` |
+| C0 | pdm_mpc | server | server | `--no-retrieve` |
+| C1 | pdm_mpc | server | server | `--retrieve --memory-read-dir <冻结库路径>` |
+
+本地开发可先运行A1。把场景名换成 `highway`、`merge` 或 `intersection` 即可验证其他场景。视频写在自动创建的轮次目录中。另加 `--live` 可在有显示环境的终端查看。
+
+```bash
+python scripts/run_highway.py --models-config config/models.example.yaml --scenario roundabout --planner-backend pdm_mpc --planner-hz 10 --fast off --reflection off --no-retrieve --no-write-memory --memory-mode formal --duration 30 --seed 1001 --video --episodes-dir test/ep_pdm_mpc/dev
+```
+
+两个PDM后端共用highway-env的3秒时域和50Hz车辆积分。这里按本项目的车辆几何、车道网络与交通规则实现PDM-Closed思路。先对最多15条独立基础候选及9条语义候选做IDM纵向生成、LQR跟踪与动力学展开。相同控制序列合并，保留参数别名。
+
+联合后端在常规和反思阶段分别检查本阶段最优PDM候选的有效评分。默认仅在 `Qp < 1 - pdm.score_tolerance` 时调用一次APF-MPC，容差为0.000001。有效零分仍尝试优化。达到满分时直接提交本阶段的PDM轨迹，缺失有效评分时记录失败。每次求解使用本阶段最优PDM控制初始化，正式模式最多2次SQP迭代，采集模式最多4次。优化后沿用同帧质量评分和同分规则，超时或求解失败则保留原PDM轨迹。
+
+混合规划的优化项配置在 `pdm.refinement`，最终质量分的定义保持不变。
+
+* 进度项为 `w_progress × (1-P)²`。沿评分器的导航路线计算进度，使用同帧冻结分母。达到参照进度时梯度为零。若最优PDM候选已经被评分器认定为合规等待，本阶段关闭进度推动，优化结果仍独立检查停车与规则。
+* 舒适项复用 `quality.comfort` 的七个有向或绝对值上界。每项按阈值归一化超限量，分别计算31个状态节点的超限平方均值和最大值，默认权重为1和0.25。两个权重设为零可关闭此项。原有平滑代价与物理边界保持有效。
+* PDM软参照项约束横向位置、速度、加速度和前轮转角相对最优PDM的偏差。四项按原MPC尺度归一化后求平方均值，权重为0.5、0.5、0.1和0.2。整项默认乘以 `0.5 + 1.5 × Qp²`。可设置 `reference_min_scale`、`reference_max_scale` 和 `reference_exponent`，或用 `reference_cost: false` 关闭四项并保留PDM初始化。
+
+内部质量分为 `Q = G × (5P + 5T + 2C) / 12`。同帧进度分母来自满足规则的基础候选最大进度，下限0.1米。所有基础候选均预测违规时，记录 `base_all_zero` 并沿用其可测最大进度。无有效参照时分数为空。所有可评价轨迹均为零分时，按风险择优并记录 `minimum_risk_zero_score`。预测评分与真实执行结果分别统计。
+
+常规决策按 `driving-decision-4.0` 选择车道、偏移、速度比例、跟随对象和F/D/V档位。仅有效低分可触发同帧反思。默认阈值0.85，同一决策窗口的同类低分事件抑制重复调用，可通过 `pdm.suppress_repeat_reflection` 关闭。反思默认重新输出完整九项参数。复用同一份观测、预测、基础候选和进度参照，只有反思严格提分才替换常规结果。控制量与评分权重不由模型填写。
+
+`plans.jsonl` 包含胜出阶段的分项、候选摘要、执行轨迹和控制序列。`pdm_stages.jsonl` 以同一帧ID关联两阶段的原始分差、参数、检索ID和其余代表轨迹。`frames.jsonl` 记录实际执行反馈。`timing.jsonl` 记录分模块耗时。`summary.json` 中 `pdm` 统计候选来源、失败和采纳率。增量保留负值，均值只使用有可比分数的尝试。
+
+通过 `mpc_triggered`、`mpc_trigger_reason` 和 `mpc_status` 区分跳过、禁用和失败。跳过时优化分数及分差为空，优化耗时为零。反思阶段的字段带 `reflection_` 前缀。`planning_s` 记录常规规划总耗时，`mpc_s` 记录其中的实际MPC调用耗时。冷暖启动统计只纳入对应调用。触发率以规划阶段为分母，可按常规和反思分别查看。
+
 ### EP-Plan车道风险场与策略调制MPC
 
 参数版本为`development-2.1.0-frenet-idm`。基础规划按L0/T0中性参数求解，保留导航、合法换道、跟车、归道和让行。高层语义只能选择当帧允许的组合、最多三个有序关注对象和一个局部目标。普通右换道、归道及右侧超越分别判断。

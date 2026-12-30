@@ -19,7 +19,6 @@ from .paths import filesystem_path
 from .planner_factory import create_planner
 from .planning_context import prepare_planning_context
 from .prediction import Predictor
-from .quality import execution_audit
 
 PROTOCOL = "ep-driver-highway-capture-1.0"
 logger = logging.getLogger(__name__)
@@ -117,8 +116,8 @@ def capture_episode(config, seed, output_dir, *, provenance=None, live=False):
         "feature_extraction_enabled": False, "reference_mpc_enabled": False,
         "quality_scoring_enabled": False, "complete": False,
         "frame_count": 0, "planning_steps": 0, "simulated_seconds": 0.,
-        "collision": False, "offroad": False, "emergency_steps": 0,
-        "note": "与正式场景共用初始化、规划、执行审计和控制；动作是实际结果，不是最优示范。未来仅供离线回顾。",
+        "collision": False, "offroad": False,
+        "note": "与正式场景共用初始化、基础规划和控制。记录实际执行结果，未来状态仅供离线回顾。",
     }
     _json(folder / "run.json", run)
     adapter = None
@@ -151,14 +150,8 @@ def capture_episode(config, seed, output_dir, *, provenance=None, live=False):
                     break
                 scoped, predictions = prepare_planning_context(scene, config, predictor=predictor)
                 plan = planner.solve(scoped, predictions, None)
-                audit = execution_audit(scoped, plan, predictions, config)
-                if audit.get("alarm") and not plan.diagnostics.get("emergency", False):
-                    plan = planner.emergency_brake(scoped, predictions,
-                                                   reason="正常候选执行前几何审计报警")
-                    execution_audit(scoped, plan, predictions, config)
                 if not plan.valid:
                     raise RuntimeError("基础规划未产生有效控制；保留已采集记录，不伪造后续")
-                run["emergency_steps"] += int(plan.diagnostics.get("emergency", False))
                 result = adapter.step_plan(plan)
                 run["planning_steps"] += 1
                 run["collision"] |= bool(result["collision"])
