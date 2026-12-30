@@ -53,6 +53,12 @@ class EPPlan(AbstractPlanner):
         observed, _ = current_input.history.current_state
         try:
             scene = self.adapter.snapshot(current_input)
+            if self.last_target is None:
+                nav = scene.diagnostics['route_association']
+                self.writer.save('route_initialization.json', {
+                    key: nav[key] for key in ('supplied_roadblock_ids', 'public_roadblock_ids',
+                        'goal_world', 'global_route_connected', 'initial_route_join',
+                        'public_route_gap', 'local_prefix', 'source')})
             if self.last_target is not None:
                 actual = np.r_[scene.ego.position, scene.ego.heading, np.linalg.norm(scene.ego.velocity)]
                 self.writer.append('responses', dict(frame_id=scene.frame_id, time=scene.time, observed=actual,

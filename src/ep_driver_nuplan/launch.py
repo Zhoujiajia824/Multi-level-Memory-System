@@ -108,6 +108,7 @@ def planner_config(args):
     c['pdm']['mpc_trigger']['mode'] = 'off' if group.mpc == 'off' else args.mpc_trigger
     c['pdm']['refinement']['apf_enabled'] = group.mpc == 'apf'
     c['pdm']['reflection_parameter_mode'] = args.reflection_parameter_mode
+    c['pdm']['debug_trajectories'] = getattr(args, 'debug_trajectories', False)
     c['models'].update(fast_backend='server' if group.model else 'off',
                        reflection_backend='server' if group.reflection else 'off')
     c['memory'].update(mode='formal',read_enabled=group.memory,write_enabled=False)
@@ -223,6 +224,8 @@ def parser():
     p.add_argument('--dino-dir',type=Path,default=ROOT/'models/dinov2-base')
     p.add_argument('--mpc-trigger',choices=['non_perfect','always','off'],default='non_perfect')
     p.add_argument('--reflection-parameter-mode',choices=['continuous','discrete'],default='continuous')
+    p.add_argument('--debug-trajectories',action='store_true',
+                   help='Save per-frame PDM candidate overlays after arbitration')
     p.add_argument('--token',help='One member of this split for a separately labelled smoke run')
     p.add_argument('--run',action='store_true',help='Start SDK simulations after all checks')
     return p

@@ -1,4 +1,4 @@
-"""highway-env 的 PDM-Closed 候选生成。仅产生候选，不裁决或改写规划器状态。"""
+"""PDM-Closed候选生成。仅产生候选，不裁决或改写规划器状态。"""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -7,9 +7,10 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from .contracts import PlanResult
-from .geometry import lane_speed_limits, project_polyline, sample_polyline
+from .geometry import lane_speed_limits, polyline_lengths, project_polyline, sample_polyline
 from .pdm_parameters import default_parameters
-from .pdm_paths import build_path, path_choices, samples
+from .pdm_paths import build_path, path_choices, samples, transition_error
+from .pdm_topology import KEEP, LEFT, RIGHT
 from .pdm_primitives import gain_table, idm_acceleration, limited_controls, lqr_control, propagate_batch
 from .realtime_solver import bicycle_geometry
 
@@ -144,7 +145,28 @@ def _rollout(scene, config, paths, rows, fractions, params, actor_data, stop, wh
     return states, controls, targets, gaps, lead_ids
 
 
-def generate(scene, predictions, config, selection, stop_s, answer=None):
+def trajectory_key(plan):
+    """只合并实际控制和状态序列都完全相同的样本。"""
+    return plan.controls.tobytes(), plan.states.tobytes()
+
+
+def _branch_stop(scene, config, lane_id, road):
+    """仅该纵向链在分叉前必须换道时，于真实链尾预留停车余量。"""
+    nav = scene.diagnostics.get("nuplan_navigation", {})
+    chain = nav.get("lane_continuations", {}).get(lane_id)
+    if not chain:
+        return None
+    if "branch_chain_ends" in nav:
+        if nav["branch_chain_ends"].get(lane_id) != chain[-1]:
+            return None
+    elif not (lane_id == nav.get("source_lane_id") and nav.get("pre_branch_remaining_lane_changes", 0)):
+        return None
+    anchor = scene.diagnostics.get("route_s") if np.array_equal(road, scene.route) else None
+    start = project_polyline(scene.ego.position, road, anchor, scene.ego.heading)[0]
+    return float(polyline_lengths(road)[-1] - start - config["rules"]["stop_margin_m"])
+
+
+def generate(scene, predictions, config, selection, stop_s, answer=None, *, prefix=None):
     """返回独立基础候选或仅语义新增候选，所有状态均为限幅后实际控制的仿真值。"""
     p, m = config["pdm"], config["mpc"]
     ego = scene.ego
@@ -160,16 +182,39 @@ def generate(scene, predictions, config, selection, stop_s, answer=None):
     limits_at = lane_speed_limits(scene,m["maximum_speed_mps"])
     fractions = _fractions(p,answer)
     paths, rows, proposed, samples_by_lane = [], [], [], {}
-    for lane, label, offset, road in path_choices(scene,config,selection,answer):
+    path_stops = []
+    lanes = {lane.id: lane for lane in scene.lanes}
+    for lane, label, offset, choice in list(path_choices(scene,config,selection,answer)):
+        road, info = choice.road_center, choice.diagnostics
+        source = lanes.get(info["source_lane_id"])
+        target = lanes[lane]
+        behavior = info.get("lateral_behavior", KEEP)
+        if source is not None and source.id != lane:
+            behavior = LEFT if lane == source.left else RIGHT
         if lane not in samples_by_lane:
-            samples_by_lane[lane] = samples(scene,config,road)
-        paths.append(build_path(scene,config,samples_by_lane[lane],offset,wheelbase,rear,
-                                limits_at,params["deceleration_mps2"]))
+            samples_by_lane[lane] = samples(scene,config,road,target)
+        path = build_path(scene,config,samples_by_lane[lane],offset,wheelbase,rear,
+                          limits_at,params["deceleration_mps2"],target.width)
+        if behavior != KEEP and info["maneuver_active"]:
+            reason = transition_error(scene,config,source,target,road,path,offset,lanes)
+            if reason:
+                if answer is None:
+                    selection.reject(behavior, reason)
+                continue
+        paths.append(path)
+        branch_stop = _branch_stop(scene, config, lane, road)
+        path_stops.append(branch_stop)
+        if answer is None:
+            selection.directions[behavior]["branch_stop_distance_m"] = branch_stop
         for fraction in fractions:
             rows.append(len(paths)-1)
-            proposed.append((lane,dict(params,centerline=label,lateral_offset_m=float(offset),
-                                       speed_fraction=float(fraction))))
+            proposed.append((info["source_lane_id"],lane,behavior,
+                             dict(params,centerline=label,lateral_offset_m=float(offset),
+                                  speed_fraction=float(fraction))))
     if not proposed:
+        if answer is None and selection.recovery is not None:
+            selection.recover()
+            return generate(scene, predictions, config, selection, stop_s)
         return []
     ids, predicted = _prediction_data(predictions,m["horizon_steps"],m["step_s"])
     actors = np.stack([_actor_stations(path,predicted,step) for path in paths]) if ids else None
@@ -178,26 +223,40 @@ def generate(scene, predictions, config, selection, stop_s, answer=None):
         line = sample_polyline(scene.route,stop_s)
         origin = project_polyline(ego.position,scene.route,scene.diagnostics.get("route_s"),ego.heading)[0]
         stop = np.array([project_polyline(line,path[:,:2],stop_s-origin)[0] for path in paths])
-    target_fractions = np.array([theta["speed_fraction"] for _,theta in proposed])
+    if any(value is not None for value in path_stops):
+        limits = np.array([v if v is not None else np.inf for v in path_stops])
+        stop = limits if stop is None else np.minimum(stop, limits)
+    target_fractions = np.array([item[-1]["speed_fraction"] for item in proposed])
     states, controls, targets, gaps, leads = _rollout(
         scene,config,np.stack(paths),np.asarray(rows),target_fractions,params,(ids,actors),stop,wheelbase,rear)
-    prefix = "base" if answer is None else ("reflection" if answer.source=="reflection" else "semantic")
+    prefix = prefix or ("base" if answer is None else
+                        ("reflection" if answer.source=="reflection" else "semantic"))
+    source_kind = "base_pdm" if answer is None else "semantic_pdm"
     output, seen = [], {}
-    for i,(lane,theta) in enumerate(proposed):
-        # 从同一状态出发，完全相同的控制必然得到同一轨迹。保留参数别名便于追溯。
-        identity = controls[i].round(10).tobytes()
+    for i,(source,lane,behavior,theta) in enumerate(proposed):
+        metadata = dict(candidate_id=f"{prefix}_{i:02d}",
+                        candidate_source="reflection_pdm" if prefix=="reflection" else source_kind,
+                        lateral_behavior=behavior, source_lane_id=source, target_lane_id=lane,
+                        reference_centerline=theta["centerline"], speed_fraction=theta["speed_fraction"],
+                        desired_speed=float(targets[i,0]),
+                        following_parameters={k:theta[k] for k in ("leading_agent","headway_s","min_gap_m")},
+                        dynamics_parameters={k:theta[k] for k in
+                                             ("acceleration_mps2","deceleration_mps2","speed_cap_mps")})
+        result = PlanResult(scene.frame_id,scene.time,True,states[i].copy(),controls[i].copy())
+        identity = trajectory_key(result)
         if identity in seen:
-            seen[identity].diagnostics.setdefault("equivalent_parameters",[]).append(theta)
+            original = seen[identity].diagnostics
+            original.setdefault("equivalent_parameters",[]).append(theta)
+            original.setdefault("equivalent_candidates",[]).append(dict(
+                metadata, parameters=theta, duplicate_of=original["candidate_id"]))
             continue
         lead = [ids[j] if j>=0 else ("stop_line" if j==-2 else None) for j in leads[i]]
-        diagnostics = dict(candidate_id=f"{prefix}_{i:02d}",
-                           source="base_pdm" if answer is None else "semantic_pdm",
-                           pdm_parameters=theta, target_lane_id=lane, lateral_offset_m=theta["lateral_offset_m"],
+        result.diagnostics = dict(metadata, source=source_kind,
+                           branch_stop_distance_m=path_stops[rows[i]],
+                           pdm_parameters=theta, lateral_offset_m=theta["lateral_offset_m"],
                            speed_target={"values_mps":targets[i].tolist()},
                            following=dict(lead_ids=lead,initial_net_gap_m=float(gaps[i,0]) if np.isfinite(gaps[i,0]) else None,
                                           net_gap_m=[float(g) if np.isfinite(g) else None for g in gaps[i]]))
-        result = PlanResult(scene.frame_id,scene.time,True,states[i].copy(),controls[i].copy(),
-                            diagnostics=diagnostics)
         seen[identity] = result
         output.append(result)
     return output

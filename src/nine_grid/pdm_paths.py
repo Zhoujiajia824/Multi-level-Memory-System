@@ -2,64 +2,35 @@
 from __future__ import annotations
 
 import numpy as np
+import shapely
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import lfilter
 
 from .geometry import clean_polyline, polyline_lengths, project_polyline, sample_polyline, wrap_angle
-from .local_reference import LocalReferenceManager
+from .pdm_topology import KEEP, LEFT, RIGHT
 from .pdm_parameters import offset_limit
+from .planner import body_vertices
 
 
 def path_choices(scene, config, selection, answer):
     """一条几何路径供同组速度提案共用。基础候选不读取模型答案。"""
+    if answer is None:
+        for behavior, (choice, _) in selection.choices.items():
+            label = {KEEP: "CURRENT", LEFT: "LEFT", RIGHT: "RIGHT"}[behavior]
+            yield choice.diagnostics["target_lane_id"], label, 0., choice
+        return
     lanes = {lane.id:lane for lane in scene.lanes}
     info = selection.diagnostics
     target = lanes.get(info["target_lane_id"])
-    source = lanes.get(info["source_lane_id"])
     settings = config["pdm"]
-    if answer is not None:
-        if target is None or answer.target_lane_id != target.id:
-            return
-        params = answer.pdm_parameters
-        center = params["lateral_offset_m"]
-        spacing = settings["sampling"]["reflection" if answer.source=="reflection" else "regular"][0]
-        for offset in (center, round(center-spacing, 8), round(center+spacing, 8)):
-            if abs(offset) <= offset_limit(scene, target)+1.e-8:
-                yield target.id, params["centerline"], offset, selection.road_center
+    if target is None or answer.target_lane_id != target.id:
         return
-
-    centerline = "CURRENT"
-    if source is not None and target is not None and source.id != target.id:
-        if info.get("action") == "T6":
-            centerline = "RETURN"
-        elif target.id in (source.left, source.right):
-            centerline = "LEFT" if target.id == source.left else "RIGHT"
-        else:
-            centerline = "ROUTE"
-    elif len(scene.route_lane_ids)>1:
-        centerline = "ROUTE"
-    target_id = target.id if target is not None else None
-    yield target_id, centerline, 0., selection.road_center
-    if target is None:
-        return
-    # 超车结束后，基础选道已确认原车道重新可用。归道是该动作的后半段，
-    # 沿用已开始换道的采样方式，否则直行总会多出少量纵向进度而无限推迟归道。
-    returning = (info.get("action")=="T6" and info.get("selected_source")=="base_keep_right"
-                 and not scene.rules.get("hazard_changed")
-                 and not any(c.get("front") or c.get("rear") for c in info.get("candidates",())
-                             if c.get("lane_id")==target_id))
-    hold_source = (source is not None and source.id != target.id and info["phase"] == "initiate"
-                   and not returning)
-    if hold_source:
-        # 尚未开始执行换道，保留当前车道的替代候选，避免一条提案独占车道决策。
-        keep = LocalReferenceManager(config)._continuation(scene, source, lanes)
-        yield source.id, "CURRENT", 0., keep
-    offsets = [o for o in settings["base_offsets_m"]
-               if o and abs(o) <= offset_limit(scene, target)+1.e-8]
-    if hold_source:
-        offsets.sort(key=lambda o: abs(o+project_polyline(scene.ego.position, selection.road_center)[1]))
-    for offset in offsets[:1 if hold_source else 2]:
-        yield target_id, centerline, offset, selection.road_center
+    params = answer.pdm_parameters
+    center = params["lateral_offset_m"]
+    spacing = settings["sampling"]["reflection" if answer.source=="reflection" else "regular"][0]
+    for offset in (center, round(center-spacing, 8), round(center+spacing, 8)):
+        if abs(offset) <= offset_limit(scene, target)+1.e-8:
+            yield target.id, params["centerline"], offset, selection
 
 
 def _tangents(path):
@@ -67,11 +38,14 @@ def _tangents(path):
     return np.unwrap(np.arctan2(dy,dx))
 
 
-def _center_sample(scene, road, spacing, count):
+def _center_sample(scene, road, spacing, count, lane=None):
     road = clean_polyline(road)
     arc = polyline_lengths(road)
     anchor = scene.diagnostics.get("route_s") if np.array_equal(road, scene.route) else None
-    start = project_polyline(scene.ego.position, road, anchor, scene.ego.heading)[0]
+    # 邻道从本轮原生车道开始投影，避免在环道后续重复路段上取最近点。
+    chart = lane.center if (anchor is None and lane is not None
+                            and np.array_equal(road[0],lane.center[0])) else road
+    start = project_polyline(scene.ego.position, chart, anchor, scene.ego.heading)[0]
     stations = start+np.arange(count)*spacing
     xy = sample_polyline(road, stations)
     # 状态仿真需要有限前瞻，终点外仅延拓末切向，防止端点重复导致虚假掉头。
@@ -82,22 +56,109 @@ def _center_sample(scene, road, spacing, count):
     return xy, chi
 
 
-def build_path(scene, config, center_sample, offset, wheelbase, rear, limits_at, braking):
+def transition_length(scene, config, distance, lane_width):
+    cfg = config["pdm"]
+    scale = min(1., np.sqrt(abs(distance) / lane_width))
+    return max(cfg["transition_min_m"], cfg["transition_time_s"]*np.linalg.norm(scene.ego.velocity)*scale)
+
+
+def _transition_lanes(scene, lanes, lane, reach):
+    """仅取本次车身扫掠范围内的有向纵向后继，禁止任意延长到其他可行驶分支。"""
+    nav = scene.diagnostics.get("nuplan_navigation", {})
+    chain = nav.get("lane_continuations", {}).get(lane.id, [lane.id])
+    distance = -project_polyline(scene.ego.position, lane.center, heading=scene.ego.heading)[0]
+    result = []
+    for key in chain:
+        current = lanes.get(key)
+        if current is None or (result and (key not in result[-1].successors or
+                np.linalg.norm(result[-1].center[-1]-current.center[0]) > 2.)):
+            break
+        result.append(current)
+        distance += polyline_lengths(current.center)[-1]
+        if distance >= reach:
+            break
+    return result
+
+
+def transition_error(scene, config, source, target, road, path, offset, lanes):
+    """发起、保持均重验实测姿态至落点间的道路与标线，不使用交通收益。"""
+    ego = scene.ego
+    anchor = scene.diagnostics.get("route_s") if np.array_equal(road, scene.route) else None
+    start, d, _ = project_polyline(ego.position, road, anchor, ego.heading)
+    length = transition_length(scene, config, d-offset, target.width)
+    if polyline_lengths(road)[-1]-start < length:
+        return "insufficient_native_centerline"
+    count = int(np.ceil(length/config["local_reference"]["sample_m"]))+1
+    if count > len(path) or not np.isfinite(path[:count]).all():
+        return "invalid_transition_geometry"
+    # 切向用于积分，车身角用后轴关系得到的psi，两者在转向时不同。
+    bodies = shapely.polygons(body_vertices(path[:count, [0, 1, 3]], ego.length, ego.width))
+    if not shapely.covers(scene.drivable, bodies).all():
+        return "transition_outside_drivable_area"
+    reach = length+ego.length
+    src = _transition_lanes(scene, lanes, source, reach)
+    dst = _transition_lanes(scene, lanes, target, reach)
+    if not src or not dst:
+        return "missing_transition_corridor"
+    shapes = {lane.id: shapely.Polygon(lane.polygon) for lane in src+dst}
+    corridor = shapely.union_all(list(shapes.values())).buffer(config["mpc"]["body_constraint_tolerance_m"])
+    if not shapely.covers(corridor, bodies).all():
+        return "transition_outside_confirmed_lane_pair"
+    # 以实际落点横断面验收车宽，不能用整段车道宽度中位数代替局部可用宽度。
+    section = sample_polyline(road, start+length)
+    tangent = project_polyline(section, road, start+length)[2]
+    normal = np.array([-np.sin(tangent),np.cos(tangent)])
+    edges = section + (offset+np.array([-.5,.5])*ego.width)[:,None]*normal
+    if not any(shapes[lane.id].covers(shapely.LineString(edges)) for lane in dst):
+        return "insufficient_target_cross_section"
+    # 边界可在分段处变化。路口连接段和后继实线不能继承起点的虚线许可。
+    blocked = [edge["points"] for lane in src+dst for edge in lane.boundaries
+               if (not edge.get("crossable") or "solid" in str(edge.get("marking","")).lower())
+               and len(edge.get("points", ())) >= 2]
+    if blocked and shapely.relate_pattern(bodies, shapely.MultiLineString(blocked), "T********").any():
+        return "transition_crosses_solid_boundary"
+    side = "left" if source.left == target.id else "right"
+    connectors = scene.diagnostics.get("nuplan_connector_lane_ids", ())
+    spans = np.zeros(len(bodies), bool)
+    allowed = np.zeros_like(spans)
+    dst_ids = {lane.id for lane in dst}
+    occupied = {key: shapely.relate_pattern(bodies, shape, "T********") for key, shape in shapes.items()}
+    for a in src:
+        if a.id in dst_ids:
+            continue  # 两条纵向链在完成横移后汇合
+        for b in dst:
+            overlap = occupied[a.id] & occupied[b.id]
+            spans |= overlap
+            if (not overlap.any() or a.id in connectors or b.id in connectors
+                    or getattr(a, side) != b.id):
+                continue
+            for lane in (a,b):
+                lines = [edge["points"] for edge in lane.boundaries
+                         if edge.get("crossable") and len(edge.get("points", ())) >= 2]
+                if not lines:
+                    break
+                overlap &= shapely.intersects(shapely.MultiLineString(lines), bodies)
+            else:
+                allowed |= overlap
+    if (spans & ~allowed).any():
+        return "missing_transition_boundary_permission"
+    return None
+
+
+def build_path(scene, config, center_sample, offset, wheelbase, rear, limits_at, braking, lane_width):
     """从当前几何中心、车体朝向和已执行转角平滑过渡到目标车道。
 
     车道横偏相对所选中心线。模型冻结引导点的d坐标不叠加到横偏。
     五次Hermite权函数只生成此PDM提案，不是MPC跟踪走廊。
     """
     ego = scene.ego
-    cfg = config["pdm"]
     spacing = config["local_reference"]["sample_m"]
     xy, chi = center_sample
     s = np.arange(len(xy))*spacing
     normal = np.column_stack((-np.sin(chi), np.cos(chi)))
     shift = ego.position-xy[0]
     d = float(shift@normal[0])
-    v = np.linalg.norm(ego.velocity)
-    length = max(cfg["transition_min_m"], cfg["transition_time_s"]*v*min(1., np.sqrt(abs(d-offset)/3.5)))
+    length = transition_length(scene, config, d-offset, lane_width)
     t = np.minimum(s / length, 1.)
     w = (1.-t)**3*(1.+3.*t+6.*t*t)
     derivative = t*(1.-t)**3*(1.+3.*t)
@@ -137,6 +198,6 @@ def build_path(scene, config, center_sample, offset, wheelbase, rear, limits_at,
     return np.column_stack((path, chi, psi, feedforward, limits, ahead))
 
 
-def samples(scene, config, road):
+def samples(scene, config, road, lane=None):
     p = config["local_reference"]
-    return _center_sample(scene, road, p["sample_m"], int(np.ceil(p["lookahead_m"]/p["sample_m"])) + 2)
+    return _center_sample(scene, road, p["sample_m"], int(np.ceil(p["lookahead_m"]/p["sample_m"])) + 2, lane)

@@ -17,6 +17,11 @@ from shapely.ops import unary_union, substring
 
 from nine_grid.contracts import Actor, Lane, SceneSnapshot
 
+
+class RouteConnectivityError(ValueError):
+    """A public route cannot be traversed on the directed native map."""
+
+
 def covers_at_coordinate_precision(area, shape):
     """Native-face predicate with only a float64 coordinate-roundoff bound.
 
@@ -119,6 +124,9 @@ class NuPlanInputAdapter:
                 self.public_order.append(key)
         if not self.public_order:
             raise ValueError("nuPlan planner requires the public roadblock route")
+        self._supplied_order = tuple(self.public_order)
+        self._local_prefix = None
+        self._route_gap = None
         self.goal = initialization.mission_goal
         self.config = config
         self.desired_speed = float(config.get("environment", {}).get(
@@ -140,11 +148,13 @@ class NuPlanInputAdapter:
         self._route_blocks = {}
         self._connector_blocks = set()
         self._route_bridge = None
+        self._initial_join = None
         self._failure_context = {}
         self._navigation_observation = None
         self._history = {}
         self._bounds = {}
         self._map_anchor = self._map_patch = None
+        self._intersections = ()
 
     def _block(self, key):
         from nuplan.common.maps.maps_datatypes import SemanticMapLayer as Layer
@@ -182,9 +192,103 @@ class NuPlanInputAdapter:
                 if found:
                     break
             if found is None:
-                raise ValueError("Public roadblock order has no directed connection: %s -> %s" % (source, target))
+                raise RouteConnectivityError("Public roadblock order has no directed connection: %s -> %s" % (source, target))
             result.extend(found[1:])
         return result
+
+    def _join_initial_route(self, ego, lanes):
+        """Connect an off-route log start to the supplied mission using native edges.
+
+        Only initial observations may establish a prefix. Once driving, the
+        observed-motion and ordered-transition checks remain authoritative.
+        A roadblock path must also pass the lane-level graph in _navigation.
+        """
+        if self.previous_time_us is not None or self.previous_lane_id is not None:
+            return False
+        groups = {key: str(self.objects[key].get_roadblock_id()) for key in lanes}
+        source = groups[ego.lane_id]
+        if source in self.public_order:
+            return False
+        goal = self._bind_mission_goal(lanes, groups)
+        ordered = self.public_order[:goal['route_index'] + 1]
+        queue = deque([(source, [source])])
+        visited = {source}
+        while queue:
+            block, path = queue.popleft()
+            if len(path) > 30:
+                continue
+            edges = sorted(self._block(block).outgoing_edges, key=lambda e: str(e.id))
+            for edge in edges:
+                key = str(edge.id)
+                if key in visited:
+                    continue
+                if key in ordered:
+                    join = ordered.index(key)
+                    self._initial_join = dict(original_roadblocks=list(self.public_order),
+                        approach=path, join_index=join, join_block=key,
+                        policy="initial_observed_block_directed_successors_to_public_route")
+                    self.public_order = path + self.public_order[join:]
+                    self._goal_binding = None
+                    self._map_anchor = self._map_patch = None
+                    return True
+                if key not in self.public_order:
+                    visited.add(key)
+                    queue.append((key, path + [key]))
+        return False
+
+    def _reachable_prefix(self, ego, lanes, reason):
+        """Keep driving on connected map geometry when the log's mission is disconnected.
+
+        This is a local guidance endpoint, never a replacement mission goal.
+        It is selected once, before the first control. No mid-drive wrong
+        turn, missing pose, bad projection or invalid map is recovered here.
+        """
+        groups = {key: str(self.objects[key].get_roadblock_id()) for key in lanes}
+        goal_xy = np.array([self.goal.x, self.goal.y], float)
+        if not np.isfinite([*goal_xy, self.goal.heading]).all():
+            raise ValueError("Non-finite official mission goal")
+        # Prefer the longest available ordered prefix. If the actual start
+        # lies outside the log route, use only mapped longitudinal successors.
+        order = self.public_order
+        first = groups[ego.lane_id]
+        start = order.index(first) if first in order else None
+        paths = deque([([ego.lane_id], start)])
+        visited = set()
+        options = []
+        while paths:
+            path, index = paths.popleft()
+            key = path[-1]
+            if (key, index) in visited:
+                continue
+            visited.add((key, index))
+            lane = lanes[key]
+            successors = []
+            for nxt in sorted(lane.successors):
+                if nxt in path or not self._continuous_successor(lanes, key, nxt):
+                    continue
+                step = index
+                if index is not None and groups[nxt] != groups[key]:
+                    step += 1
+                    if step >= len(order) or groups[nxt] != order[step]:
+                        continue
+                successors.append((path + [nxt], step))
+            # A branch may merge into another explored branch. Keep all
+            # reachable ends as candidates, preferring a real continuation.
+            endpoint = lane.center[-1]
+            options.append((bool(successors), -(index or 0),
+                            float(np.linalg.norm(goal_xy - endpoint)), path))
+            paths.extend(successors)
+        chosen = min(options)[-1]
+        prefix = []
+        for key in chosen:
+            if not prefix or prefix[-1] != groups[key]:
+                prefix.append(groups[key])
+        self._local_prefix = dict(reason=str(reason), native_lane_ids=chosen,
+            policy='initial_native_successors_only_global_goal_unresolved')
+        self.public_order = prefix
+        self.route_cursor = 0
+        self._goal_binding = None
+        self._route_bridge = None
 
     def _lane(self, obj, fallback_speed):
         key = str(obj.id)
@@ -207,10 +311,19 @@ class NuPlanInputAdapter:
             raise ValueError("Invalid public lane width: " + key)
         boundaries = []
         for side, neighbor in (("left", left), ("right", right)):
-            boundaries.append(dict(id=key + ":" + side, kind="virtual_lane_boundary",
-                points=np.asarray(getattr(obj, side + "_boundary").linestring.coords, float).tolist(),
-                crossable=neighbor is not None, marking="unknown",
-                permission_source="nuplan_directed_lane_adjacency_assumption_no_paint_labels",
+            boundary = getattr(obj, side + "_boundary")
+            label = getattr(boundary, "marking", None)
+            marking = str(getattr(label, "name", label) or "unknown").lower()
+            permitted = getattr(boundary, "crossable", None)
+            forbidden = ("solid" in marking or marking in ("curb", "barrier", "continuous")
+                         or (permitted is not None and not bool(permitted)))
+            provenance = ("nuplan_explicit_boundary" if forbidden or permitted is not None
+                          or marking in ("dashed", "broken") else
+                          "nuplan_directed_lane_adjacency_assumption_no_paint_labels")
+            boundaries.append(dict(id=key + ":" + side, kind="line" if forbidden else "virtual_lane_boundary",
+                points=np.asarray(boundary.linestring.coords, float).tolist(),
+                crossable=neighbor is not None and not forbidden, marking=marking,
+                permission_source=provenance,
                 geometry_source="nuplan_vector_lane_boundary_not_painted_line"))
         lane = Lane(key, center, np.asarray(polygon.exterior.coords, float), width, speed,
                     successors=[str(edge.id) for edge in obj.outgoing_edges],
@@ -235,7 +348,12 @@ class NuPlanInputAdapter:
         lane_objects = {str(obj.id): obj for layer in (Layer.LANE, Layer.LANE_CONNECTOR)
                         for obj in nearby[layer]}
         if not self._route_blocks:
-            self.public_order = self._link_blocks()
+            try:
+                self.public_order = self._link_blocks()
+            except RouteConnectivityError as error:
+                # The break may precede the observed start. The lane graph
+                # must still prove a path from the actual start to the goal.
+                self._route_gap = str(error)
         # Public route geometry is known beforehand; keep it instead of losing
         # the goal or required turn at the edge of a moving spatial query.
         for block_id in self.public_order:
@@ -243,6 +361,8 @@ class NuPlanInputAdapter:
                 lane_objects[str(obj.id)] = obj
         lanes = {key: self._lane(obj, fallback) for key, obj in lane_objects.items()}
         self._connector_blocks.update(str(obj.get_roadblock_id()) for obj in nearby[Layer.LANE_CONNECTOR])
+        self._intersections = tuple(obj.polygon for obj in nearby[Layer.INTERSECTION]
+                                    if not obj.polygon.is_empty and obj.polygon.is_valid)
         if not lanes:
             raise ValueError("No usable current map lanes")
         road_parts = [obj.polygon for layer in (Layer.ROADBLOCK, Layer.INTERSECTION, Layer.CARPARK_AREA)
@@ -256,6 +376,38 @@ class NuPlanInputAdapter:
         self._map_anchor = ego.position.copy()
         self._map_patch = lanes, road, crosswalks
         return self._map_patch
+
+    def _intersection_reference(self, ego, lanes, previous):
+        """Use a unique public turn direction in an unlabelled part of a junction.
+
+        A connector baseline is a navigation chart, not a physical road edge.
+        Require the full lateral projection inside one real intersection face.
+        Never move the observed pose, expand the road, or use oncoming lanes.
+        """
+        point = Point(ego.position)
+        faces = [area for area in self._intersections if area.covers(point)]
+        if not faces:
+            return None
+        matches = []
+        for key, lane in lanes.items():
+            block = str(self.objects[key].get_roadblock_id())
+            if block not in self._connector_blocks or block not in self.public_order[self.route_cursor:]:
+                continue
+            if previous is not None and previous.id != key and not self._continuous_successor(lanes, previous.id, key):
+                continue
+            arc, distance, tangent = project(lane.center, ego.position)
+            line = LineString(lane.center)
+            if not 0. < arc < line.length or abs(_wrap(tangent - ego.heading)) > .35:
+                continue
+            span = LineString([point, line.interpolate(arc)])
+            if any(face.covers(span) for face in faces):
+                matches.append((key, block, arc, distance))
+        if not matches or len({row[1] for row in matches}) != 1:
+            return None
+        key, block, arc, distance = min(matches, key=lambda row: (row[3], row[0]))
+        self._failure_context.update(selected_lane_id=key, selected_roadblock_id=block)
+        return key, dict(projection_residual_m=distance, lane_s_m=arc, valid=True,
+                         source='public_turn_inside_native_intersection', roadblock_id=block)
 
     def _associate(self, actor, lanes, *, strict=False):
         candidates = []
@@ -307,6 +459,9 @@ class NuPlanInputAdapter:
                                  row["heading_error_rad"], row["lane_id"]))[:32]
         if not candidates:
             if strict:
+                turn = self._intersection_reference(actor, lanes, previous)
+                if turn is not None:
+                    return turn
                 raise ValueError("Current ego cannot be associated with nearby directed map geometry")
             return None, None
         if strict:
@@ -320,6 +475,30 @@ class NuPlanInputAdapter:
                 if item[0][0] == best_rank[0] and item[0][3] <= best_rank[3] + .25
                 and item[2] <= best_residual + .25 and angles[item[1]] <= angles[best_key] + .15]
             _, key, residual, arc = min(plausible or [geometric])
+            # nuPlan intersection polygons can overlap or continue long
+            # after their baseline ended. Only use a covering public lane
+            # or an actual connected baseline under the observed position.
+            selected = lanes[key]
+            length = LineString(selected.center).length
+            overhang = residual > selected.width / 2 + .3 and (
+                arc <= 1e-6 or arc >= length - 1e-6)
+            off_route_start = previous is None and str(self.objects[key].get_roadblock_id()) not in self.public_order
+            if overhang or off_route_start:
+                matches = []
+                for rank, candidate, distance, along in candidates:
+                    if (candidate == key or angles[candidate] > .35 or
+                            distance > lanes[candidate].width / 2 + .3 or
+                            str(self.objects[candidate].get_roadblock_id()) not in self.public_order):
+                        continue
+                    direct = overhang and (
+                        (arc >= length - 1e-6 and self._continuous_successor(lanes, key, candidate)) or
+                        (arc <= 1e-6 and self._continuous_successor(lanes, candidate, key)))
+                    if direct or (off_route_start and rank[0] == 0):
+                        matches.append((distance + angles[candidate], candidate, distance, along))
+                if matches:
+                    _, key, residual, arc = min(matches)
+                    self._failure_context['native_reassociation'] = dict(
+                        from_lane=selected.id, to_lane=key, overhang=bool(overhang))
             self._failure_context["association_policy"] = dict(
                 geometry_first=True, topology_tie_score_tolerance=.25,
                 topology_tie_heading_tolerance_rad=.15,
@@ -354,7 +533,7 @@ class NuPlanInputAdapter:
         goal_lane = min(goal_lanes, key=goal_rank)
         rank = goal_rank(goal_lane)
         if rank[0] or rank[1] > 3.:
-            raise ValueError("Mission goal cannot be associated with its directed public roadblock")
+            raise RouteConnectivityError("Mission goal cannot be associated with its directed public roadblock")
         goal_block = groups[goal_lane.id]
         occurrences = [i for i, key in enumerate(self.public_order) if key == goal_block]
         # Keep explicitly ordered loops. A repeated goal block is not a reason
@@ -689,7 +868,11 @@ class NuPlanInputAdapter:
         current = lanes[ego.lane_id]
         block = str(self.objects[current.id].get_roadblock_id())
         groups = {key: str(self.objects[key].get_roadblock_id()) for key in lanes}
-        binding = self._bind_mission_goal(lanes, groups)
+        if self._local_prefix is None:
+            binding = self._bind_mission_goal(lanes, groups)
+        else:
+            binding = dict(lane_id=self._local_prefix['native_lane_ids'][-1],
+                           roadblock_id=self.public_order[-1], route_index=len(self.public_order)-1)
         self._failure_context["navigation"] = dict(current_lane_id=current.id,
             current_roadblock_id=block, current_lane_successors=list(current.successors),
             current_block_successors=[str(item.id) for item in self._block(block).outgoing_edges],
@@ -716,7 +899,7 @@ class NuPlanInputAdapter:
                     and self.public_order[0] in {str(item.id) for item in self._block(block).outgoing_edges}):
                 order = [block] + self.public_order[:end]
             else:
-                raise ValueError("Ego left the ordered public route; no arbitrary global route projection")
+                raise RouteConnectivityError("Ego left the ordered public route; no arbitrary global route projection")
         else:
             target_index = min(indices)
             if target_index > self.route_cursor and not self._ordered_advance(ego, current, target_index, lanes, groups):
@@ -761,7 +944,7 @@ class NuPlanInputAdapter:
                 heapq.heappush(queue, (changes + increment, length + distance, predecessor))
         source_node = (0, current.id)
         if source_node not in remaining:
-            raise ValueError("Public route has no connected native lane path, including legal adjacent steps, to mission goal")
+            raise RouteConnectivityError("Public route has no connected native lane path, including legal adjacent steps, to mission goal")
         source_changes = remaining[source_node][0]
         candidate_changes, preferred = {}, []
         for side in ("left", "right"):
@@ -774,12 +957,21 @@ class NuPlanInputAdapter:
             if count is not None and count == source_changes - 1:
                 preferred.append((remaining[node], side, identity))
         next_step = min(preferred) if preferred else None
+        branch_chain_ends = {}
         def longitudinal_ids(start):
             ids, node, visited = [start[1]], start, {start}
             while len(ids) < 128:
                 options = [(remaining[target], distance, target) for target, changes, distance in forward.get(node, [])
                            if changes == 0 and target in remaining and target not in visited]
                 if not options:
+                    # The graph proves this native lane needs a lateral step before
+                    # reaching the next ordered roadblock. A clipped map or a
+                    # traversal length limit alone is never a stopping reason.
+                    if (node[0] < len(order)-1 and any(
+                            changes == 1 and target in remaining
+                            and remaining[target][0] < remaining[node][0]
+                            for target, changes, _ in forward.get(node, []))):
+                        branch_chain_ends[start[1]] = node[1]
                     break
                 _, _, node = min(options)
                 visited.add(node)
@@ -809,6 +1001,7 @@ class NuPlanInputAdapter:
             next_lane_id=next_step[2] if next_step else None,
             next_direction=next_step[1] if next_step else None,
             lane_continuations=continuation_ids,
+            branch_chain_ends=branch_chain_ends,
             pre_branch_lane_ids=pre_branch_ids,
             pre_branch_remaining_lane_changes=len(pre_branch_ids) - 1,
             current_roadblock_remaining_lane_changes={key: value[0] for (index, key), value in remaining.items()
@@ -831,6 +1024,7 @@ class NuPlanInputAdapter:
             raise ValueError("Navigation projection invalid: Euclidean residual %.3fm" % residual)
         return route, ids, groups, dict(route_s=arc, projection_residual_m=residual,
             valid=True, route_cursor=self.route_cursor, public_roadblock_ids=self.public_order,
+            initial_route_join=self._initial_join,
             selected_navigation_lane_ids=ids, source="directed_public_route_and_mission_goal",
             goal_world=[float(self.goal.x), float(self.goal.y), float(self.goal.heading)],
             connector_bridge=deepcopy(self._route_bridge),
@@ -985,7 +1179,22 @@ class NuPlanInputAdapter:
         ego.history = self._seed_observed_history(current_input.history, timestamp_us) or ego.history
         lanes, road, crosswalks = self._map(ego)
         ego.lane_id, association = self._associate(ego, lanes, strict=True)
-        route, ids, groups, nav = self._navigation(ego, lanes)
+        try:
+            if self._join_initial_route(ego, lanes):
+                lanes, road, crosswalks = self._map(ego)
+            route, ids, groups, nav = self._navigation(ego, lanes)
+        except RouteConnectivityError as error:
+            if self.previous_time_us is not None or self._local_prefix is not None:
+                raise
+            self._reachable_prefix(ego, lanes, self._route_gap or error)
+            route, ids, groups, nav = self._navigation(ego, lanes)
+        nav.update(supplied_roadblock_ids=list(self._supplied_order),
+                   global_route_connected=self._local_prefix is None,
+                   public_route_gap=self._route_gap, local_prefix=self._local_prefix)
+        if self._local_prefix is not None:
+            nav.update(source='reachable_native_prefix', goal_lane_id=None,
+                       goal_route_index=None, goal_roadblock_id=None, goal_association=None)
+            nav['adjacent_navigation_intent'].update(source='reachable_native_prefix', goal_lane_id=None)
         actors, ignored = self._actors(observation, time_s, lanes)
         rules = self._rules(current_input.traffic_light_data, lanes, route, ids, ego, crosswalks,
                             timestamp_us, nav["route_s"])
@@ -995,6 +1204,7 @@ class NuPlanInputAdapter:
                                             velocity=ego.velocity.tolist())
         observed_acc = float(state.dynamic_car_state.rear_axle_acceleration_2d.x)
         diagnostics = dict(route_s=nav["route_s"], reference_anchor_s=nav["route_s"],
+            nuplan_connector_lane_ids=[key for key, group in groups.items() if group in self._connector_blocks],
             route_association=nav, current_lane_association=association,
             navigation_lane_groups=groups, nuplan_navigation=nav["adjacent_navigation_intent"],
             lane_map_complete=True, reference_revision=0, has_occlusion=False,

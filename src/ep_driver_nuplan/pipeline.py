@@ -159,6 +159,9 @@ class Episode:
             source_frame=source_due, timing=timing, total_s=perf_counter()-start))
         if not plan.valid or not quality.valid:
             raise RuntimeError(f'No executable scored trajectory: {quality.reasons}')
+        if cfg['pdm']['debug_trajectories']:
+            from .pdm_debug import draw_candidates
+            draw_candidates(scene, stages, plan, self.writer.path/'debug_trajectories'/f'{self.steps:05d}.png')
         self.samples.setdefault('cycle', []).append(perf_counter()-start)
         self.steps += 1
         return plan

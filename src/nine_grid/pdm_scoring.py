@@ -189,10 +189,75 @@ def _comfortable(x, chi, dt, cfg):
     return (values.max(axis=-1) <= bounds[:, None]).all(axis=0)
 
 
+class _RightPass:
+    """同一批次只查一次原车道前车。按真实轨迹从右侧超越的时刻执行规则。"""
+
+    def __init__(self, scene, predictions, times, config, state, required):
+        self.front = {}
+        self.right_area = None
+        self.kind = None
+        self.source = None
+        lanes = {lane.id:lane for lane in scene.lanes}
+        ongoing = state.get("right_pass")
+        source = lanes.get(ongoing["source"] if ongoing else scene.ego.lane_id)
+        right = lanes.get(source.right) if source else None
+        connectors = scene.diagnostics.get("nuplan_connector_lane_ids", ())
+        if (right is None or not predictions.actors
+                or source.id in connectors or right.id in connectors):
+            return
+        self.source = source.id
+        if ongoing:
+            self.kind = ongoing["kind"]
+        elif required == right.id:
+            self.kind = "navigation"
+        elif (state.get("return_lane_id") or scene.rules.get("return_lane_id")) == right.id:
+            self.kind = "return"
+        self.allow_pass = scene.rules.get("allow_right_overtake",
+                                          config["local_reference"]["allow_right_overtake"])
+        self.allow_bypass = scene.rules.get("allow_right_bypass", True) and scene.rules.get("stop_s") is None
+        area = shapely.Polygon(source.polygon)
+        self.right_area = shapely.Polygon(right.polygon)
+        origin = project_polyline(scene.ego.position, source.center, heading=scene.ego.heading)[0]
+        for key, actor in predictions.actors.items():
+            if ongoing and key not in ongoing["actors"]:
+                continue
+            if actor.kind not in ("vehicle","bicycle","static_obstacle"):
+                continue
+            if not shapely.intersects_xy(area, *actor.position):
+                continue
+            s, _, heading = project_polyline(actor.position, source.center, previous_s=origin)
+            static = (actor.kind == "static_obstacle" or
+                      np.linalg.norm(actor.velocity) <= config["quality"]["stopped_speed_mps"])
+            if s <= origin or (not static and np.cos(actor.heading-heading) <= 0.):
+                continue
+            track = predictions.trajectories[key]
+            xy = np.column_stack([np.interp(times, predictions.times, col) for col in track[:, :2].T])
+            h = project_polyline(xy, source.center, previous_s=s)[2]
+            unit = np.column_stack((np.cos(h), np.sin(h)))
+            self.front[key] = (xy, unit, shapely.intersects_xy(area, *xy.T), static)
+
+    def evaluate(self, dense):
+        actors = [[] for _ in dense]
+        types = [None]*len(dense)
+        valid = np.ones(len(dense), bool)
+        if self.front:
+            right = shapely.intersects_xy(self.right_area, dense[:,:,0], dense[:,:,1])
+            for key, (xy, unit, on_source, static) in self.front.items():
+                distance = np.einsum("bti,ti->bt", dense[:,:,:2]-xy, unit)
+                passes = (distance[:,:-1]<0.) & (distance[:,1:]>=0.) & right[:,1:] & on_source[1:]
+                for i in np.flatnonzero(passes.any(axis=1)):
+                    actors[i].append(key)
+                    types[i] = self.kind or ("bypass" if static else "overtake")
+                    if self.kind is None:
+                        valid[i] &= bool(self.allow_bypass if static else self.allow_pass)
+        return valid, actors, types
+
+
 class ScoreContext:
     """每帧仅允许建立一次进度分母，缓存环境，不缓存试算的动作和轨迹。"""
 
-    def __init__(self, scene, predictions, config, stop_s, previous_controls=None, previous_time=None):
+    def __init__(self, scene, predictions, config, stop_s, previous_controls=None, previous_time=None,
+                 *, defer_navigation=False):
         self.time, self.frame, self.version = scene.time, scene.frame_id, scene.version
         self.reference_m = self.reference_index = self.reference_source = None
         self._established = False
@@ -250,13 +315,21 @@ class ScoreContext:
             if line is not None and not np.isfinite(line):
                 raise ValueError("停车依据位置无效")
             self.stop_line = line
-            state = scene.diagnostics.get("maneuver_state", {})
-            target = scene.rules.get("required_lane_id") or scene.diagnostics.get("required_lane_id")
-            if not target and state.get("phase") in ("hold", "initiate"):
-                target = state.get("target_lane_id")
-            self.target = next((shapely.LineString(lane.center) for lane in scene.lanes if lane.id == target), None)
+            if not defer_navigation:
+                self.bind_navigation(scene, predictions, config)
         except (ValueError, TypeError, IndexError, KeyError, shapely.errors.GEOSException) as exc:
             self.error = str(exc)
+
+    def bind_navigation(self, scene, predictions, config):
+        """几何提案校验后再冻结导航同分依据及通行许可，反思阶段不可重绑定。"""
+        if self._established or hasattr(self, "right_pass"):
+            raise RuntimeError("本帧导航评分依据已冻结")
+        state = scene.diagnostics.get("maneuver_state", {})
+        target = scene.rules.get("required_lane_id") or scene.diagnostics.get("required_lane_id")
+        self.right_pass = _RightPass(scene, predictions, self.sample_times, config, state, target)
+        if not target and state.get("phase") in ("hold", "initiate"):
+            target = state.get("target_lane_id")
+        self.target = next((shapely.LineString(lane.center) for lane in scene.lanes if lane.id == target), None)
 
     def _invalid(self, message):
         return QualityReport(self.frame, False, None, {}, False, False, [message], time=self.time)
@@ -378,6 +451,7 @@ class ScoreContext:
                 crossing[near] = shapely.relate_pattern(bodies[near], self.lines, "T********")
         excess_stop, stop_gap = self._stop_margins(corners, dense, stations)
         collision, gap = self.actors.contacts(dense, bodies, self.length, self.width, clearance=True)
+        right_ok, passed, pass_type = self.right_pass.evaluate(dense)
 
         steer = np.concatenate((controls[:, :, 1], controls[:, -1:, 1]), axis=1)
         chi = x[:, :, 2] + np.arctan(self.ratio*np.tan(steer))
@@ -411,7 +485,7 @@ class ScoreContext:
             ttc_hit = threats[i].any(axis=1)
             speed_ok = excess_speed[i].max() <= self.m["speed_numerical_tolerance_mps"]
             stop_ok = excess_stop[i] <= self.m["body_constraint_tolerance_m"]
-            rule_ok = bool(stop_ok and speed_ok and not crossing[i].any())
+            rule_ok = bool(stop_ok and speed_ok and not crossing[i].any() and right_ok[i])
             gates = dict(collision_free=not contact.any(), on_road=not offroad[i].any(),
                          correct_direction=not wrong_way[i].any(), rules=rule_ok)
             severity = (offroad[i].mean() + crossing[i].mean() + wrong_way[i].mean()
@@ -422,6 +496,7 @@ class ScoreContext:
                              + self.m["body_constraint_tolerance_m"])
             result.append(dict(
                 gates=gates, progress_m=float(progress[i]), ttc=float(not ttc_hit.any()), comfort=float(comfort[i]),
+                right_pass_actor_ids=passed[i], right_pass_type=pass_type[i],
                 evaluated_actor_ids=list(self.actors.ids),
                 collision_actor_ids=[self.actors.ids[j] for j in np.flatnonzero(collision[i].any(axis=0))],
                 collision_samples=int(contact.sum()),

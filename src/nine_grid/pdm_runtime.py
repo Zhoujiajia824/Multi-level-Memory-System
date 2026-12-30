@@ -4,7 +4,7 @@ from collections import Counter
 
 def _mpc_fields(stats, prefix=''):
     fields=('mpc_mode','mpc_trigger_mode','mpc_trigger_threshold','mpc_triggered','mpc_trigger_reason',
-            'mpc_status','mpc_score','mpc_score_delta')
+            'mpc_status','mpc_score','mpc_score_delta','mpc_adopted','mpc_score_gain')
     return {**{prefix+k:stats.get(k) for k in fields},
             **{prefix+k:stats.get('score_timing',{}).get(k) for k in ('refinement_s','rescore_s')}}
 
@@ -103,6 +103,8 @@ class PDMRuntime:
         if redo:
             other=dict(first if decision['adopted'] else redo)
             other['candidates']=[r for r in other['candidates'] if r['source']!='base_pdm']
+            other.pop('base_duplicates',None)
+        selected=final.diagnostics['pdm']
         writer.append('pdm_stages',dict(frame_id=scene.frame_id,sim_time=scene.time,
             planner_backend=primary['planner_backend'],regular_decision=answer.model_output if answer else None,
             strategy_profile=primary.get('strategy'),regular_best_score=decision['q0'],
@@ -114,6 +116,10 @@ class PDMRuntime:
             **_mpc_fields(first),**_mpc_fields(redo,'reflection_'),
             reflection_score_delta=gain,other_stage=other,alternative_trajectories=alternatives,
             final_source=final.diagnostics.get('final_source'),final_score=final.diagnostics.get('final_score'),
+            **{k:selected.get(k) for k in ('selected_lateral_behavior','selected_target_lane_id',
+                'selected_speed_fraction','selected_desired_speed','base_directions',
+                'base_candidate_count_before_dedup','base_candidate_count_after_dedup',
+                'pdm_candidate_count_before_dedup','pdm_candidate_count_after_dedup')},
             final_id=final_id,**{k:first[k] for k in ('base_candidate_count','semantic_candidate_count',
                 'resolved_pdm_parameters','best_pdm_candidate_id','best_pdm_score')}))
 

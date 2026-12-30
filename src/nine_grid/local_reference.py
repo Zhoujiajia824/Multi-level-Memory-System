@@ -222,15 +222,25 @@ class LocalReferenceManager:
             nearby = [edge for edge in lane.boundaries
                       if len(edge.get("points", [])) >= 2
                       and LineString(edge["points"]).distance(middle) <= .3]
-            if not nearby or not all(edge.get("crossable", False) for edge in nearby):
+            if not nearby or not all(edge.get("crossable", False)
+                                     and "solid" not in str(edge.get("marking", "")).lower()
+                                     for edge in nearby):
                 return False
         return True
 
     def _legal(self, scene, source, target, lanes):
-        if target.width < scene.ego.width:
+        if not np.isfinite(target.width) or target.width < scene.ego.width:
             return "目标车道无法容纳车身"
         if target.id not in (source.left, source.right):
             return "不是同向相邻车道"
+        if scene.scenario == "nuplan":
+            connectors = scene.diagnostics.get("nuplan_connector_lane_ids", ())
+            if source.id in connectors or target.id in connectors:
+                return "导航连接段不可作为普通换道"
+            s, _, heading = project_polyline(scene.ego.position, source.center, heading=scene.ego.heading)
+            _, d, other_heading = project_polyline(sample_polyline(source.center, s), target.center)
+            if np.cos(heading-other_heading) <= 0. or (d if target.id == source.left else -d) >= 0.:
+                return "相邻车道方向或几何侧别不匹配"
         if not self._shared_crossable(source, target, scene.ego.position):
             return "共享边界不可跨越或权限缺失"
         if not self._navigation_compatible(scene, source, target, lanes):
@@ -398,6 +408,36 @@ class LocalReferenceManager:
                      stop_s=stop)
         return facts
 
+    def _observe_completion(self, scene, target):
+        """仅用本帧实测车身状态更新到达计时，可在候选状态副本上调用。"""
+        _, d, tangent = project_polyline(scene.ego.position, target.center)
+        lateral_speed = abs(float(scene.ego.velocity @ np.array([-np.sin(tangent), np.cos(tangent)])))
+        heading_error = abs(float(wrap_angle(scene.ego.heading-tangent)))
+        # PDM可能选中目标车道内的偏移路径。仅对已执行候选使用它的横向落点，
+        # 且必须确认整个车体已越过分界线。旧MPC仍按车道中心判断。
+        lateral_error = abs(d)
+        offset = self.state.get("executed_offset_m")
+        if offset is not None:
+            half_width = .5*(scene.ego.width*abs(np.cos(heading_error))
+                             + scene.ego.length*abs(np.sin(heading_error)))
+            if abs(d)+half_width <= target.width*.5+1.e-8:
+                lateral_error = min(lateral_error,abs(d-offset))
+            else:
+                lateral_error = np.inf
+        complete = (lateral_error<=self.p["complete_lateral_m"]
+                    and heading_error<=self.p["complete_heading_rad"]
+                    and lateral_speed<=self.p["complete_lateral_speed_mps"])
+        if complete:
+            if self.state["complete_since"] is None:
+                self.state["complete_since"] = float(scene.time)
+            if scene.time-self.state["complete_since"]>=self.p["complete_hold_s"]-1e-8:
+                self.state["phase"] = "complete"
+                self.state["last_completed_at"] = float(scene.time)
+                self.state["completed_direction"] = self.state["action"]
+        else:
+            self.state["complete_since"] = None
+        return complete
+
     def select(self, scene, predictions, answer=None, *, hazard=False):
         started = perf_counter()
         lanes = {lane.id: lane for lane in scene.lanes}
@@ -428,33 +468,9 @@ class LocalReferenceManager:
             target = lanes.get(self.state["target_lane_id"])
             source = lanes.get(self.state["source_lane_id"])
             if target is not None and source is not None:
-                _, d, tangent = project_polyline(scene.ego.position, target.center)
-                lateral_speed = abs(float(scene.ego.velocity @ np.array([-np.sin(tangent), np.cos(tangent)])))
-                heading_error = abs(float(wrap_angle(scene.ego.heading-tangent)))
-                # PDM可能选中目标车道内的偏移路径。仅对已执行候选使用它的横向落点，
-                # 且必须确认整个车体已越过分界线。旧MPC仍按车道中心判断。
-                lateral_error = abs(d)
-                offset = self.state.get("executed_offset_m")
-                if offset is not None:
-                    half_width = .5*(scene.ego.width*abs(np.cos(heading_error))
-                                     + scene.ego.length*abs(np.sin(heading_error)))
-                    if abs(d)+half_width <= target.width*.5+1.e-8:
-                        lateral_error = min(lateral_error,abs(d-offset))
-                    else:
-                        lateral_error = np.inf
-                complete = (lateral_error<=self.p["complete_lateral_m"]
-                            and heading_error<=self.p["complete_heading_rad"]
-                            and lateral_speed<=self.p["complete_lateral_speed_mps"])
-                if complete:
-                    if self.state["complete_since"] is None:
-                        self.state["complete_since"] = float(scene.time)
-                    if scene.time-self.state["complete_since"]>=self.p["complete_hold_s"]-1e-8:
-                        self.state["phase"] = "complete"
-                        self.state["last_completed_at"] = float(scene.time)
-                        self.state["completed_direction"] = self.state["action"]
-                        event = "complete"
-                else:
-                    self.state["complete_since"] = None
+                complete = self._observe_completion(scene, target)
+                if self.state["phase"] == "complete":
+                    event = "complete"
                 _, source_d, _ = project_polyline(scene.ego.position, source.center)
                 traffic = self._traffic(scene, predictions, target)
                 # 仅在尚未离开原车道中心附近时取消；已跨出的车体不能突然被拉回。

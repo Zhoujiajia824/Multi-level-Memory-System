@@ -308,11 +308,10 @@ def _configure_pdm(result, fixed):
             raise ValueError('pdm.'+key+' 维度错误')
         for value in values:
             _positive(value,'pdm.'+key)
-    offsets = pdm['base_offsets_m']
-    if (not isinstance(offsets, list) or not 1 <= len(offsets) <= 3 or 0 not in offsets
-            or any(type(v) not in (int,float) or v not in pdm['offsets_m'] for v in offsets)
-            or len(set(offsets)) != len(offsets)):
-        raise ValueError('基础偏移必须含中心线且最多三种合法偏移')
+    # 旧配置仍可加载，基础提案始终按车道拓扑枚举。offsets_m 仅用于语义采样。
+    pdm.pop('base_offsets_m', None)
+    if pdm['speed_fractions'] != [.2, .4, .6, .8, 1.]:
+        raise ValueError('PDM基础候选须使用0.2至1.0的五档速度比例')
     r = pdm['refinement']
     if not isinstance(r,dict):
         raise ValueError('pdm.refinement 必须为对象')
