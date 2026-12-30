@@ -33,7 +33,7 @@ class CoreProcess:
                        "evaluation_logs", "evaluation_tokens", "output_dir")
         worker_settings = {key: settings[key] for key in worker_keys}
         worker_settings["benchmark_profile"] = get_profile(settings)["id"]
-        for key in ("navsim_version", "traffic_policy", "traffic_agents", "official_commit",
+        for key in ("method", "split", "navsim_version", "traffic_policy", "traffic_agents", "official_commit",
                     "official_source_sha256", "official_metric", "score_name"):
             if key in settings:
                 worker_settings[key] = settings[key]

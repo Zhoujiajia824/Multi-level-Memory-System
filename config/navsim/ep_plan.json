@@ -1,0 +1,767 @@
+{
+  "theory_version": "nine-grid-rag-mpc-1.0",
+  "parameter_version": "development-2.4.0-navsim-ep-plan",
+  "status": "initial_validation_values_not_optimal",
+  "clock": {
+    "physics_hz": 50,
+    "planner_hz": 10,
+    "fast_hz": 1,
+    "history_hz": 2,
+    "history_seconds": 3,
+    "episode_seconds": 30
+  },
+  "perception": {
+    "radius_m": 120,
+    "partial_visibility_included": true,
+    "fully_occluded_in_current_planning": true,
+    "visibility_angular_step_deg": 0.25
+  },
+  "coordinates": {
+    "x_axis": "forward",
+    "y_axis": "left",
+    "yaw_positive": "counterclockwise",
+    "projection_min_abs_one_minus_kappa_d": 0.1,
+    "reference_back_m": 60,
+    "reference_front_m": 150,
+    "lane_switch_hold_s": 0.3,
+    "lane_switch_overlap_fraction": 0.5
+  },
+  "map_geometry": {
+    "circular_angle_step_rad": 0.02,
+    "coordinate_precision_m": 1e-09
+  },
+  "bev": {
+    "front_m": 70,
+    "rear_m": 30,
+    "left_m": 25,
+    "right_m": 25,
+    "width_px": 500,
+    "height_px": 1000,
+    "meters_per_pixel": 0.1,
+    "ego_pixel": [
+      250,
+      700
+    ],
+    "speed_color_max_kmh": 120,
+    "history_seconds": 3,
+    "arrow_length_body_width_ratio": 1,
+    "labels": {
+      "max_dynamic_labels": 8,
+      "max_vehicle_labels": 5,
+      "max_vulnerable_labels": 3
+    }
+  },
+  "occupancy": {
+    "raw_resolution_m": 0.5,
+    "retrieval_resolution_m": 2,
+    "channels": [
+      "crosswalk",
+      "ego",
+      "vehicle",
+      "bicycle",
+      "pedestrian",
+      "static_obstacle"
+    ],
+    "score_channels": [
+      "crosswalk",
+      "vehicle",
+      "bicycle",
+      "pedestrian",
+      "static_obstacle"
+    ]
+  },
+  "dino": {
+    "model": "models/dinov2-base",
+    "embedding": "CLS",
+    "dimension": 768,
+    "input_width_px": 252,
+    "input_height_px": 504,
+    "l2_normalize": true,
+    "labels_in_embedding_image": false,
+    "local_files_only": true
+  },
+  "retrieval": {
+    "per_channel_k": 1,
+    "selection": "per_channel_top1",
+    "merge_same_record": true,
+    "require_all_channels": false,
+    "near_duplicate_removal": false,
+    "cross_platform": true,
+    "cross_road_type": true,
+    "minimum_grid_score": 0.2
+  },
+  "grid_distance": {
+    "scales": {
+      "s_m": 20.0,
+      "d_m": 3.5,
+      "vs_mps": 10.0,
+      "vd_mps": 2.0,
+      "as_mps2": 3.0,
+      "ad_mps2": 2.0,
+      "heading_rad": 0.7853981633974483
+    },
+    "weights": {
+      "position": 0.35,
+      "velocity": 0.35,
+      "acceleration": 0.15,
+      "heading": 0.15
+    },
+    "cutoff_c": 0.5,
+    "lambda_T": 1.0,
+    "lambda_E": 0.5,
+    "min_joint_known_fraction": 0.75,
+    "same_type_only": true,
+    "require_intersecting_slots": true,
+    "empty_non_ego_both_is_valid": true,
+    "metric": "gospa_inspired_region_partial_assignment"
+  },
+  "prediction": {
+    "horizon_s": 4.0,
+    "step_s": 0.1,
+    "integration_step_s": 0.02,
+    "low_speed_mps": 0.3,
+    "vehicle_motion": {
+      "acceleration_decay_s": 1.0,
+      "turn_decay_s": 0.5,
+      "lateral_response_s": 0.8,
+      "idm_acceleration_mps2": 3.0,
+      "idm_comfort_braking_mps2": 5.0,
+      "idm_max_braking_mps2": 6.0,
+      "idm_min_gap_m": 5.0,
+      "idm_headway_s": 1.5,
+      "idm_exponent": 4.0,
+      "same_direction_rad": 0.7853981633974483
+    },
+    "ctra_jerk_psd": 1.0,
+    "ctra_yaw_accel_psd": 0.04,
+    "measurement_std": {
+      "position_m": 0.05,
+      "speed_mps": 0.1,
+      "acceleration_mps2": 0.2,
+      "motion_heading_rad": 0.02,
+      "yaw_rate_radps": 0.03
+    },
+    "singer_tau_s": 1.0,
+    "singer_accel_std_mps2": 1.5,
+    "map_successor_prefix_s": 0.8,
+    "lane_change_min_lateral_speed_mps": 0.3,
+    "lane_change_detect_hold_s": 0.3,
+    "lane_change_finish_offset_m": 0.35,
+    "lane_change_finish_lateral_speed_mps": 0.2,
+    "lane_change_finish_hold_s": 0.5,
+    "lane_change_duration_min_s": 1,
+    "lane_change_duration_max_s": 5,
+    "lane_change_duration_step_s": 0.2,
+    "diagnostic_horizon_s": 4.9,
+    "lateral_speed_limit_mps": 3,
+    "lateral_acceleration_limit_mps2": 4,
+    "lateral_jerk_limit_mps3": 10,
+    "initial_turn_rate_variance": 0.1,
+    "pedestrian_initial_variances": [
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.1
+    ],
+    "map_successor_heading_scale_rad": 0.5235987755982988
+  },
+  "risk": {
+    "coordinates": "lane_frenet",
+    "kernel": "compact_quintic",
+    "outside_domain": "undefined",
+    "body_clearance_margin_m": 0.05,
+    "attention_increment": 1.0,
+    "rank_weight": "1/rank",
+    "classes": {
+      "vehicle": {
+        "longitudinal_m": 20.0,
+        "lateral_m": 6.0,
+        "peak": 8.0
+      },
+      "bicycle": {
+        "longitudinal_m": 10.0,
+        "lateral_m": 3.0,
+        "peak": 12.0
+      },
+      "pedestrian": {
+        "longitudinal_m": 10.0,
+        "lateral_m": 10.0,
+        "peak": 16.0
+      },
+      "static_obstacle": {
+        "longitudinal_m": 12.0,
+        "lateral_m": 4.0,
+        "peak": 8.0
+      }
+    }
+  },
+  "mpc": {
+    "state": [
+      "x",
+      "y",
+      "psi",
+      "v"
+    ],
+    "control": [
+      "a",
+      "delta"
+    ],
+    "horizon_steps": 40,
+    "step_s": 0.1,
+    "physics_substeps": 5,
+    "minimum_speed_mps": 0,
+    "maximum_speed_mps": 33.3333,
+    "acceleration_min_mps2": -6,
+    "acceleration_max_mps2": 3,
+    "steering_abs_max_rad": 0.6,
+    "jerk_abs_max_mps3": 8,
+    "steering_rate_abs_max_radps": 0.8,
+    "lateral_acceleration_abs_max_mps2": 4.89,
+    "body_constraint_tolerance_m": 0.001,
+    "speed_numerical_tolerance_mps": 0.0001,
+    "weights": {
+      "risk": 2
+    },
+    "normalization": {
+      "position_m": 3.5,
+      "heading_rad": 0.5,
+      "speed_mps": 10,
+      "acceleration_mps2": 3,
+      "steering_rad": 0.6,
+      "jerk_mps3": 8,
+      "steering_rate_radps": 0.8,
+      "progress_m": 30
+    },
+    "solver_wall_budget_s": 1.0,
+    "cold_start_budget_s": 2.0,
+    "qp_max_iterations": 600,
+    "qp_tolerance": 0.0001,
+    "constraint_policy": "physical_lane_v3",
+    "safety_penalties": {
+      "actor_clearance": 2000,
+      "road_clearance": 500,
+      "noncrossable_line_clearance": 100,
+      "yield_stop_line": 100,
+      "speed_limit": 10,
+      "lateral_acceleration": 5,
+      "following_headway": 20,
+      "potential_domain": 500,
+      "terminal_stopping": 100
+    },
+    "geometry_difference_steps": {
+      "position_m": 1e-05,
+      "heading_rad": 1e-05
+    },
+    "sqp_trust_acceleration_mps2": 1.5,
+    "sqp_trust_steering_rad": 0.15,
+    "sqp_regularization": 0.0001,
+    "follow_min_gap_m": 2.0,
+    "terminal_braking_mps2": 4.0,
+    "formal_sqp_max_iterations": 4,
+    "development_sqp_max_iterations": 10,
+    "line_search": [
+      1,
+      0.5,
+      0.25
+    ],
+    "switch_blend": 0.5
+  },
+  "rules": {
+    "comfort_braking_mps2": 3,
+    "stop_margin_m": 1,
+    "wrong_way_min_speed_mps": 0.5,
+    "wrong_way_heading_limit_rad": 1.5707963267948966,
+    "curve_reference_lateral_acceleration_mps2": 3.8
+  },
+  "quality": {
+    "weights": {
+      "progress": 5,
+      "ttc": 5,
+      "comfort": 2
+    },
+    "minimum_score": 0.85,
+    "ttc_offsets_s": [
+      0,
+      0.3,
+      0.6,
+      0.9
+    ],
+    "progress_floor_m": 0.1,
+    "stopped_speed_mps": 0.005,
+    "comfort": {
+      "long_accel_min_mps2": -4.05,
+      "long_accel_max_mps2": 2.4,
+      "lateral_accel_abs_max_mps2": 4.89,
+      "jerk_magnitude_derivative_abs_max_mps3": 8.37,
+      "long_jerk_abs_max_mps3": 4.13,
+      "yaw_rate_abs_max_radps": 0.95,
+      "yaw_accel_abs_max_radps2": 1.93
+    }
+  },
+  "models": {
+    "fast_backend": "server",
+    "reflection_backend": "server",
+    "max_total_attempts": 6,
+    "sdk_max_retries": 0,
+    "fast_timeout_s": 120,
+    "reflection_timeout_s": 300,
+    "retry_backoff_s": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "attention_max_count": 3,
+    "answer_max_characters": 6000,
+    "experience_max_characters": 10000,
+    "answer_protocol_version": "local-goal-frenet-1.0",
+    "model_id": "qwen3-vl-32b",
+    "output_protocol": "driving-decision-4.0"
+  },
+  "memory": {
+    "read_enabled": true,
+    "write_enabled": false,
+    "mode": "formal",
+    "snapshot_scope": "episode",
+    "drain_before_next_episode": true,
+    "auto_seed": false,
+    "post_accident_association_s": 3,
+    "admit_requires_all_checks": true
+  },
+  "execution": {
+    "control_source": "selected_trajectory",
+    "invalid_fast_answer": "clear_entire_semantics_base_pdm",
+    "network_failure_without_answer": "base_pdm",
+    "reflection_control_effect": "same_frame_strict_improvement",
+    "reflection_failed_admission": "reject_no_second_reflection"
+  },
+  "local_reference": {
+    "lookahead_m": 140.0,
+    "sample_m": 0.5,
+    "minimum_gain_mps": 2.0,
+    "front_gap_m": 8.0,
+    "front_headway_s": 1.2,
+    "rear_gap_m": 8.0,
+    "rear_closing_time_s": 1.5,
+    "prediction_check_s": 3.0,
+    "prediction_min_gap_m": 4.0,
+    "complete_lateral_m": 0.35,
+    "complete_heading_rad": 0.1,
+    "complete_lateral_speed_mps": 0.25,
+    "complete_hold_s": 0.3,
+    "dwell_s": 3.0,
+    "abort_lateral_m": 0.25,
+    "candidate_period_s": 0.5,
+    "allow_right_overtake": false,
+    "hold_s": 0.6
+  },
+  "local_goal": {
+    "minimum_delta_s_m": 2.0,
+    "maximum_delta_s_m": 70.0,
+    "passed_tolerance_m": 0.001,
+    "projection_window_m": 120.0,
+    "attraction_weight": 3.0,
+    "longitudinal_scale_m": 20.0,
+    "lateral_scale_m": 3.5,
+    "potential_shift": 6.0
+  },
+  "grid_observation": {
+    "empty_min_coverage": 0.95,
+    "empty_unknown_area_tolerance_m2": 0.25,
+    "boundary_local_tolerance_m": 0.3,
+    "body_lane_area_tolerance_m2": 1e-05,
+    "geometry_area_epsilon_m2": 0.01
+  },
+  "occupancy_distance": {
+    "min_common_known_fraction": 0.5,
+    "min_foreground_comparable_fraction": 0.95,
+    "empty_min_known_fraction": 0.95,
+    "min_union_area_m2": 0.01,
+    "area_tolerance_m2": 0.01,
+    "metric": "observed_soft_iou_with_confirmed_empty"
+  },
+  "planning_objects": {
+    "version": "lane-all-attention-planning-4.0",
+    "front_m": 40.0,
+    "rear_m": 20.0,
+    "lateral_m": 25.0,
+    "include_attention": true,
+    "max_attention_objects": 3,
+    "adaptive_front": false,
+    "reaction_s": 1.0,
+    "braking_mps2": 4.0,
+    "stopping_margin_m": 5.0,
+    "conflict_horizon_s": 4.0,
+    "conflict_margin_m": 0.5
+  },
+  "planner": {
+    "backend": "pdm_mpc"
+  },
+  "pdm": {
+    "offsets_m": [
+      -1,
+      -0.5,
+      0,
+      0.5,
+      1
+    ],
+    "base_lateral_behaviors": [
+      "KEEP_LANE",
+      "CHANGE_LEFT",
+      "CHANGE_RIGHT"
+    ],
+    "speed_fractions": [
+      0.2,
+      0.4,
+      0.6,
+      0.8,
+      1.0
+    ],
+    "following_profiles": {
+      "F0": [
+        1.2,
+        1.5
+      ],
+      "F1": [
+        1.5,
+        2
+      ],
+      "F2": [
+        1.8,
+        3
+      ],
+      "F3": [
+        2.2,
+        4
+      ],
+      "F4": [
+        2.5,
+        5
+      ]
+    },
+    "dynamics_profiles": {
+      "D0": [
+        1,
+        2
+      ],
+      "D1": [
+        1.5,
+        3
+      ],
+      "D2": [
+        2,
+        3
+      ],
+      "D3": [
+        2.5,
+        3.5
+      ],
+      "D4": [
+        3,
+        4
+      ]
+    },
+    "speed_cap_profiles": {
+      "V0": 0.4,
+      "V1": 0.6,
+      "V2": 0.8,
+      "V3": 1.0
+    },
+    "continuous_bounds": {
+      "speed_fraction": [
+        0.05,
+        1.0
+      ],
+      "headway_s": [
+        1,
+        3
+      ],
+      "min_gap_m": [
+        1,
+        6
+      ],
+      "acceleration_mps2": [
+        0.5,
+        3
+      ],
+      "deceleration_mps2": [
+        1,
+        4.5
+      ]
+    },
+    "sampling": {
+      "regular": [
+        0.5,
+        0.2
+      ],
+      "reflection": [
+        0.25,
+        0.1
+      ]
+    },
+    "idm_exponent": 4,
+    "lqr_horizon_steps": 15,
+    "lqr_first_preview_ratio": 0.75,
+    "q_lateral": [
+      1,
+      10,
+      0.1
+    ],
+    "r_lateral": 1,
+    "q_longitudinal": 10,
+    "r_longitudinal": 1,
+    "lqr_min_speed_mps": 0.5,
+    "transition_time_s": 2.6,
+    "transition_min_m": 12,
+    "score_tolerance": 1e-06,
+    "mpc_trigger": {
+      "mode": "non_perfect",
+      "threshold": 0.95
+    },
+    "reflection_parameter_mode": "continuous",
+    "reflection_threshold": 0.85,
+    "suppress_repeat_reflection": true,
+    "debug_trajectories": false,
+    "refinement": {
+      "formal_sqp_max_iterations": 2,
+      "development_sqp_max_iterations": 4,
+      "min_cost_improvement": 1e-06,
+      "reference_cost": true,
+      "lateral_weight": 0.5,
+      "speed_weight": 0.5,
+      "acceleration_weight": 0.1,
+      "steering_weight": 0.2,
+      "reference_min_scale": 0.5,
+      "reference_max_scale": 2.0,
+      "reference_exponent": 2.0,
+      "comfort_mean_weight": 1.0,
+      "comfort_peak_weight": 0.25
+    }
+  },
+  "diagnostics": {
+    "enabled": true,
+    "dino": true,
+    "frequency_semantics": "每个官方样本独立决策一次，低分最多反思一次。10Hz和50Hz仅描述4秒轨迹内部控制离散化和积分。"
+  },
+  "semantic_modules": {
+    "attention": true,
+    "goal_attraction": true,
+    "strategy_modulation": true
+  },
+  "strategy": {
+    "longitudinal": {
+      "L0": [
+        1,
+        2,
+        3,
+        1.2,
+        4,
+        0.1,
+        0.18,
+        1,
+        0.25
+      ],
+      "L1": [
+        1,
+        3,
+        3.5,
+        1.2,
+        6,
+        0.04,
+        0.08,
+        1.4,
+        0.4
+      ],
+      "L2": [
+        1,
+        2.8,
+        3,
+        1.2,
+        6,
+        0.05,
+        0.1,
+        1.2,
+        0.35
+      ],
+      "L3": [
+        1,
+        1.8,
+        3,
+        1.3,
+        6,
+        0.1,
+        0.2,
+        0,
+        0
+      ],
+      "L4": [
+        1,
+        1,
+        3.5,
+        1.4,
+        7,
+        0.08,
+        0.18,
+        0,
+        0
+      ],
+      "L5": [
+        1,
+        0,
+        4,
+        1.3,
+        8,
+        0.06,
+        0.14,
+        0,
+        0
+      ],
+      "L6": [
+        0.8,
+        0,
+        3,
+        1.3,
+        6,
+        0.08,
+        0.16,
+        0,
+        0
+      ]
+    },
+    "lateral": {
+      "T0": [
+        1,
+        0.2,
+        0.2,
+        0.3,
+        0.5,
+        1,
+        2
+      ],
+      "T1": [
+        0.65,
+        0.12,
+        0.12,
+        0.3,
+        0.35,
+        1.2,
+        2.4
+      ],
+      "T2": [
+        0.65,
+        0.12,
+        0.12,
+        0.3,
+        0.35,
+        1.2,
+        2.4
+      ],
+      "T3": [
+        0.75,
+        0.14,
+        0.14,
+        0.25,
+        0.1,
+        1.15,
+        1.8
+      ],
+      "T4": [
+        0.5,
+        0.08,
+        0.08,
+        0.25,
+        0.25,
+        1.35,
+        2.2
+      ],
+      "T5": [
+        0.5,
+        0.08,
+        0.08,
+        0.25,
+        0.25,
+        1.35,
+        2.2
+      ],
+      "T6": [
+        0.75,
+        0.12,
+        0.14,
+        0.4,
+        0.45,
+        1.25,
+        2.2
+      ]
+    },
+    "compatibility_matrix": [
+      [
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        1
+      ],
+      [
+        1,
+        2,
+        2,
+        1,
+        2,
+        2,
+        2
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1
+      ],
+      [
+        1,
+        2,
+        2,
+        1,
+        0,
+        0,
+        2
+      ],
+      [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        1
+      ]
+    ]
+  },
+  "platform": "navsim",
+  "scenario": "navsim"
+}

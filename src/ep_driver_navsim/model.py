@@ -286,4 +286,4 @@ class StructuredServerVisionClient(BoundedStructuredVisionClient):
         super().__init__(role, settings, **kwargs)
         self.settings["structured_decoding"] = copy.deepcopy(STRUCTURED_DECODING)
         logger.info("NAVSIM structured output protocol=%s decoding=%s",
-                    STRUCTURED_OUTPUT_PROTOCOL, STRUCTURED_DECODING)
+                    settings.get("output_protocol", STRUCTURED_OUTPUT_PROTOCOL), STRUCTURED_DECODING)

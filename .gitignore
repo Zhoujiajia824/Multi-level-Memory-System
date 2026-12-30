@@ -22,6 +22,8 @@
 !/config/navsim.example.json
 !/config/navsim/
 /config/navsim/*
+!/config/navsim/ep_plan.json
+!/config/navsim/ep_plan_prompts.yaml
 !/config/navsim/official_v2_2.json
 !/config/navsim/official_v1_1.json
 !/config/navsim/shared_qwen3_32b.json
@@ -50,6 +52,9 @@
 !/src/ep_driver_navsim/*.py
 /src/nine_grid/*
 !/src/nine_grid/*.py
+!/src/nine_grid/ep_plan/
+/src/nine_grid/ep_plan/*
+!/src/nine_grid/ep_plan/*.py
 
 # Standalone, read-only viewer shipped with the evaluation branch.
 !/tools/

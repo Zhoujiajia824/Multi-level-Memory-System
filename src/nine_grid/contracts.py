@@ -8,6 +8,15 @@ import numpy as np
 VERSION = "nine-grid-v1.0"
 ANSWER_PROTOCOL_VERSION = "local-goal-frenet-1.0"
 MODEL_OUTPUT_PROTOCOL_VERSION = "driving-decision-2.0"
+PDM_OUTPUT_PROTOCOL_VERSION = "driving-decision-4.0"
+
+
+def output_protocol(config=None):
+    if (config or {}).get("planner", {}).get("backend") == "pdm_mpc":
+        return PDM_OUTPUT_PROTOCOL_VERSION
+    return MODEL_OUTPUT_PROTOCOL_VERSION
+
+
 LEGACY_MODEL_OUTPUT_PROTOCOL_VERSION = "attention-goal-explanation-1.0"
 
 
@@ -96,9 +105,9 @@ class ModelAnswer:
     frame_id: str
     time: float
     attention: list[dict]
-    local_goal: dict
+    local_goal: dict | None
     explanation: dict
-    world_goal: np.ndarray
+    world_goal: np.ndarray | None
     goal_reference: dict
     goal_id: str
     raw: str = ""
@@ -110,6 +119,9 @@ class ModelAnswer:
     # 输出文本协议与Frenet几何协议分开版本化；旧记忆不需要迁移。
     output_protocol_version: str = LEGACY_MODEL_OUTPUT_PROTOCOL_VERSION
     model_output: dict = field(default_factory=dict)
+    longitudinal_strategy: str | None = None
+    lateral_strategy: str | None = None
+    pdm_parameters: dict | None = None
 
 
 @dataclass

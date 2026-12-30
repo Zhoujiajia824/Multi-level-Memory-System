@@ -1,6 +1,57 @@
 # EP-Driver-NAVSIM：特权输入基线与官方评测
 
-本分支从 `EP-Driver@f91af2d` 创建，共享算法与模型提示同步至 `EP-Driver@6b4853d`，包含 `development-1.3.0-bev-perception-lane-all-planning` 对象范围与统一候选对象输入更新，复用五次参考、Frenet APF、MPC、BEV/OCC、八向张量、DINO、参照规划与质量诊断。下面的 Highway 指令保留用于原算法回归；NAVSIM 使用 `scripts/run_navsim.py`。
+## NAVSIM v2 完整 EP-Plan 测评
+
+本轮只选 `--groups C1`。它使用 `config/navsim/ep_plan.json` 和 `config/navsim/ep_plan_prompts.yaml`，不混跑历史组。C1 使用当前及历史标注、地图、导航、当前信号灯、八张相机图和一张 BEV，须按特权输入报告。两个划分均使用仓库锁定的 v2.2 SDK，评分入口、交通策略和官方聚合不变。
+
+每个样本独立初始化。常规模型按 4.0 协议离散选参，不检索。基础和语义 PDM 候选按同一个冻结参照评分。最优 PDM 的有效内部质量分低于 `1 - 1e-6` 时，才用该轨迹的控制序列初始化 APF-MPC。优化失败或退化时保留原轨迹。择优后有效分数低于 0.85 时，检索冻结的只读经验库，每通道 Top-1，按 ID 去重，再允许一次连续调参反思。仅严格提高分数时采纳反思。零分可触发，缺少可评分轨迹会记录异常。没有合法目标参考时不发送无解的模型请求。
+
+规划器每 0.1 秒生成一段控制，每段积分 5 次。规划时域为 4 秒，对象预测覆盖至 4.9 秒。每个样本只向 SDK 提交一次 8 个间隔 0.5 秒的后轴位姿。模型按样本调用。Navhard 的合成锚点按官方映射独立处理，不沿用上一个样本的规划状态。
+
+C1基础PDM沿当前导航通道和合法同向邻道各生成5档速度候选，比例为0.2、0.4、0.6、0.8和1.0。转弯及导航连接段属于保持通道。候选在地图车道中心线之间平滑过渡。NAVSIM适配器使用nuPlan有向邻接和矢量边界作为通行依据，地图接口未提供实际喷涂标线类型。规则评分按预测时域内的实际轨迹区分普通右变道、归道、右侧超车和静止障碍绕行。
+
+样本的`ep_plan.json.gz`在每阶段的`pdm.base_directions`中记录各方向的许可、拒绝原因和去重前后数量。`pdm.base_candidates`保留每组参数、重复来源和评分分项。开发时可将`pdm.debug_trajectories`设为`true`，在`trajectory_bev.png`中查看灰色保持、蓝色左变道、橙色右变道、紫色语义候选和绿色粗线执行轨迹。默认关闭，模型输入图和检索图保持原样。
+
+### 服务器准备和执行
+
+在已同步本次代码的 NAVSIM 仓库根目录打开 Bash。先确认本账号的 `qwen3-vl-32b` 服务已运行在 127.0.0.1:8003，服务参数匹配 `config/navsim/shared_qwen3_32b.json`。默认只读经验库为 `/data/zjj/code/EP-Driver/driving_experience`，DINOv2 来自 `/data/zjj/code/EP-Driver/EP-Driver/models/dinov2-base`。按实际部署设置 `MODEL_REVISION` 为可追溯的权重版本或指纹。每次新实验使用新标签，续跑保留首次生成的配置。
+
+```bash
+source /home/zjj/miniconda3/etc/profile.d/conda.sh
+conda activate ep-driver-navsim
+git branch --show-current
+python scripts/prepare_navsim_runtime.py --help | grep C1
+read -rp '当前 Qwen3-VL-32B 权重版本或指纹 > ' MODEL_REVISION
+RUN="ep_c1_$(date +%Y%m%d_%H%M%S)"
+ARGS=(--profile server --groups C1 --service-profile shared_qwen3_32b --model-revision "$MODEL_REVISION" --run-name "$RUN")
+python scripts/prepare_navsim_runtime.py "${ARGS[@]}" --benchmark v2_navtest --split navtest
+python scripts/prepare_navsim_runtime.py "${ARGS[@]}" --benchmark v2_two_stage --split navhard_two_stage
+NAVTEST="config/navsim.server.v2_navtest.shared_qwen3_32b.$RUN.C1.local.json"
+NAVHARD="config/navsim.server.shared_qwen3_32b.$RUN.C1.local.json"
+printf '%s\n' "$NAVTEST" "$NAVHARD"
+python scripts/run_navsim.py check --config "$NAVTEST" &&
+python scripts/run_navsim.py check --config "$NAVHARD"
+```
+
+两项检查通过后，按下列顺序运行。已有完整官方缓存可直接评测。仅当对应划分缺少缓存或同源缓存未生成完整时，才对该配置执行 `python scripts/run_navsim.py cache --config "$NAVTEST"` 或 `python scripts/run_navsim.py cache --config "$NAVHARD"`。缓存来源不匹配时保留原目录，在首次检查前为新运行配置指定独立的 `metric_cache_path`。
+
+```bash
+python scripts/run_navsim.py evaluate --config "$NAVTEST" &&
+python scripts/run_navsim.py evaluate --config "$NAVHARD"
+```
+
+中断后用原配置文件单独重跑未完成的 `evaluate`。每个样本会检查输入、模型版本、配置、经验库快照、源码和证据哈希。已完成且可复用的轨迹无需再次推理。配置或代码有变化时使用新标签。
+
+| 划分 | 官方协议 | 服务器输出目录 |
+| --- | --- | --- |
+| navtest | 非反应式、单阶段 EPDMS | `/data/zjj/code/EP-Driver/experiments/navsim/v2/navtest/<RUN>/C1/` |
+| navhard_two_stage | 反应式、两阶段 EPDMS | `/data/zjj/code/EP-Driver/experiments/navsim/navhard_two_stage/<RUN>/C1/` |
+
+完成后查看 `benchmark_result.json` 的 `official_score` 和 `official_stage_scores`。其中 `condition_audit` 统计常规模型参与和回退，`ep_plan` 单列 MPC、反思采纳、带符号的原始评分变化及耗时。每个样本的 `ep_plan.json.gz` 保存阶段候选摘要、胜者轨迹和反思证据。内部质量分不作为官方成绩。
+
+## 原有基线与运行入口
+
+本分支从 `EP-Driver@f91af2d` 创建，曾同步 `EP-Driver@6b4853d` 的共享算法与模型提示。原有基线参数版本为 `development-1.4.0-navsim-mpc-direct`，复用五次参考、Frenet APF、MPC、BEV/OCC、八向张量、DINO、参照规划与质量诊断。下面的 Highway 指令保留用于原算法回归。NAVSIM 使用 `scripts/run_navsim.py`。
 
 NAVSIM 按 `--benchmark` 选择固定的官方协议，运行未经修改的官方缓存和评分代码：
 

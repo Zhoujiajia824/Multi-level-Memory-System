@@ -39,7 +39,8 @@ def freeze_model_request_budget(settings):
     if settings.get("fast", "off") != "off":
         outer = settings.get("timeout_s", 600.)
         if (isinstance(outer, bool) or not isinstance(outer, (int, float))
-                or not math.isfinite(outer) or policy["total_deadline_s"]+60 > outer):
+                or not math.isfinite(outer) or policy["total_deadline_s"] *
+                (2 if settings.get("method") == "ep_plan_c1" else 1) + 60 > outer):
             raise ValueError("Core timeout must reserve at least 60 seconds beyond the shared model deadline")
     settings["model_request_policy"] = policy
 
@@ -165,6 +166,7 @@ def prepare_settings(config_path, split_override=None, output_override=None, bev
         settings["split"] = split_override
     settings = normalize_profile(settings)
     profile = get_profile(settings)
+    full = settings.get("method") == "ep_plan_c1"
     if output_override:
         settings["output_dir"] = output_override
     if bev_video_override is not None:
@@ -197,6 +199,16 @@ def prepare_settings(config_path, split_override=None, output_override=None, bev
             raise FileNotFoundError(key + ": " + settings[key])
     settings["config_file_sha256"] = {key: hashlib.sha256(Path(settings[key]).read_bytes()).hexdigest()
                                      for key in ("parameters", "models_config", "prompts_config")}
+    if full:
+        from .full_plan import validate_runtime
+        from .worker import planning_config
+        from nine_grid.ep_plan.models import load_system_prompts
+        config = planning_config(json.loads(Path(settings["parameters"]).read_text(encoding="utf-8")),
+                                 settings["dino_model"])
+        validate_runtime(settings, config, yaml.safe_load(Path(settings["models_config"]).read_text(encoding="utf-8")))
+        load_system_prompts(settings["prompts_config"], config)
+        print("C1: Qwen3-VL-32B / PDM + non-perfect APF-MPC / reflection below",
+              config["pdm"]["reflection_threshold"], flush=True)
     if settings["fast"] != "off":
         if settings["resume"] and (not isinstance(settings["model_revision"], str)
                                    or not settings["model_revision"].strip()):
@@ -244,7 +256,7 @@ def prepare_settings(config_path, split_override=None, output_override=None, bev
     settings.update(input_condition=INPUT_CONDITION, standard_sensor_only_comparable=False,
                     official_metric=profile["metric"], official_commit=profile["sdk_commit"],
                     official_source_sha256=lock["source_sha256"], online_memory_write=False,
-                    reflection_enabled=False, root=str(ROOT),
+                    reflection_enabled=full, root=str(ROOT),
                     numerical_source_sha256=source_fingerprint(ROOT, "src")[1])
     frozen = Path(settings["output_dir"]) / "run_settings.json"
     settings["settings_path"] = str(frozen)
@@ -420,6 +432,7 @@ def verify_scores(settings, csv_path):
         result["model_service_validation"] = json.loads(json.dumps(settings["model_service_validation"]))
     if settings.get("output_dir") is not None:
         audits = []
+        timings = []
         model_requested = settings.get("fast", "off") in ("api", "server")
         for token in sorted(expected):
             path = filesystem_path(settings["output_dir"]) / "samples" / digest(token)[:24] / "trajectory.json"
@@ -443,6 +456,8 @@ def verify_scores(settings, csv_path):
                     or audit.get("retrieval_enabled") is not settings.get("retrieve", False)):
                 raise RuntimeError("Official benchmark lacks consistent per-sample condition evidence: " + token)
             audits.append(audit)
+            if settings.get("method") == "ep_plan_c1":
+                timings.append(trajectory["timing_s"])
         valid = sum(audit.get("model_semantics_applied", audit.get("model_answer_valid")) is True for audit in audits)
         parsed = sum(audit.get("model_answer_parsed_valid", audit.get("model_answer_valid")) is True for audit in audits)
         hits = sum(bool(audit.get("retrieved_memory_ids")) for audit in audits)
@@ -460,6 +475,30 @@ def verify_scores(settings, csv_path):
             base_fallback_samples=len(audits)-valid if model_requested else 0, samples_with_retrieved_memories=hits,
             all_samples_received_valid_model_answer=valid == len(audits) if model_requested else None,
             memory_snapshot_id=settings.get("memory_snapshot_id"), memory_record_count=settings.get("memory_record_count", 0))
+        if settings.get("method") == "ep_plan_c1":
+            rows = [audit["ep_plan"] for audit in audits]
+            stages = [row[key] for row in rows for key in ("regular", "reflection") if key in row]
+            def gains(values):
+                valid = [v for v in values if v is not None]
+                return dict(comparable=len(valid), improved=sum(v > 0 for v in valid),
+                            degraded=sum(v < 0 for v in valid), mean=sum(valid)/len(valid) if valid else None)
+            latency = {}
+            for name in sorted({key for timing in timings for key in timing}):
+                samples = sorted(timing[name] for timing in timings if name in timing)
+                latency[name] = dict(count=len(samples), mean=sum(samples)/len(samples),
+                                     p95=samples[math.ceil(.95*len(samples))-1])
+            result["ep_plan"] = dict(samples=len(rows), method="ep_plan_c1",
+                latency_s=latency, candidates_by_stage_including_reused_base=sum(s["candidate_count"] for s in stages),
+                valid_by_stage_including_reused_base=sum(s["valid_count"] for s in stages),
+                mpc_triggered=sum(stage["mpc_triggered"] for stage in stages),
+                final_sources=dict(Counter(row["final_source"] for row in rows)),
+                mpc_statuses=dict(Counter(stage["mpc_status"] for stage in stages)),
+                mpc_gain=gains(stage["mpc_score_delta"] for stage in stages),
+                reflection_gain=gains(row["reflection_score_delta"] for row in rows),
+                reasons=dict(Counter(row["reason"] for row in rows)),
+                **{key:sum(row[key] for row in rows) for key in (
+                    "low_score", "retrieval_triggered", "reflection_triggered",
+                    "reflection_call_attempts", "reflection_adopted")})
     return result
 
 

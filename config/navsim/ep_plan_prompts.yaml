@@ -1,0 +1,32 @@
+fast:
+  system: NAVSIM v2 仅使用 driving-decision-4.0。
+  pdm_shared: '只返回driving-decision-4.0的单个JSON。理由用短语，勿输出控制、权重或代码。
+
+    八路相机与BEV仅展示当前时刻。使用NAVSIM当前及历史观测、地图、导航、灯态及对象标注，不推测未来真值。BEV自车朝上，灰虚线为车道中心，绿线为目标参考。xy自车系x前y左，yaw_deg相对车头左正，单位度。v、a为实际速度及加速度，rel_v为相对速度，dv_recent为[间隔,速度变化]。size为长宽，ds_m为车道纵向相对位置，gap_m为纵向净距，applied为上次[加速度,前轮转角弧度]。距离用米，时间用秒。
+
+    遵守路权和导航，从allowed_pairs选纵横组合，考虑已开始的动作。
+
+    L0巡航 L1加速 L2起步 L3跟车 L4让行 L5停车 L6减速
+
+    T0保持 T1左变道 T2右变道 T3车道内偏移 T4左超或绕行 T5合法右超或绕行 T6归道
+
+    attention按风险降序选至多3个不同候选，项为{"id":"候选ID","reason":"风险"}，无关注填[]。local_goal沿绿线前进delta_s_m，d_m相对绿线左正，车身须在targets的目标车道内。L5可填null，停车依据解除后恢复。
+
+    按横向动作选centerline。lateral_offset_m相对所选车道中心左正，与d_m独立。speed_fraction乘道路限速后再受速度上限约束。leading_agent可用AUTO或列出的ID，leading_if_attended中的ID须同时关注。
+
+    '
+  pdm_discrete: '按PDM给出的离散选项填写。F组为[时距,最小净距]，D组为[加速度,舒适减速度]，速度上限填档位。
+
+    {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L0","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":20,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":0,"speed_fraction":1,"following_profile":"F1","leading_agent":"AUTO","speed_cap_profile":"AUTO","dynamics_profile":"D1"}}
+
+    '
+reflection:
+  pdm_revision: '对照本帧诊断与候选分数修正首轮决策，完整重填五个字段。经验仅供参考，勿照搬历史ID、坐标或后续事件。
+
+    '
+  pdm_continuous: '在PDM给出的范围内填写全部数值，偏移精确到厘米，舒适减速度取正。速度上限不超过目标车道许可，仅在有停车依据并选择L5时可为零。
+
+    {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L3","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":18,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":-0.15,"speed_fraction":0.73,"headway_s":2.15,"min_gap_m":3.4,"leading_agent":"AUTO","speed_cap_mps":7.5,"acceleration_mps2":1.65,"deceleration_mps2":3.25}}
+
+    '
+  system: NAVSIM v2 仅使用 driving-decision-4.0。

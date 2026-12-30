@@ -15,6 +15,10 @@ import traceback
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+if os.name == "nt" and __name__ == "__main__":
+    # Load torch's DLLs before numerical/image codecs in the Windows SDK worker.
+    import torch  # noqa: F401
+
 import numpy as np
 import shapely
 
@@ -51,9 +55,15 @@ def planning_config(parameters, dino_model):
     config = copy.deepcopy(parameters)
     config["platform"] = "navsim"
     config["scenario"] = "navsim"
-    # NAVSIM executes the submitted four-second trajectory. Its independent
-    # audits describe that whole submission; they do not replace the optimizer's
-    # finite best candidate with a second, separately selected braking plan.
+    if config.get("planner", {}).get("backend") == "pdm_mpc":
+        from nine_grid.ep_plan.configuration import validate_config as validate_full
+        config["dino"]["model"] = str(Path(dino_model).resolve())
+        config["memory"].update(read_enabled=True, write_enabled=False, mode="formal")
+        # The submitted motion must remain the winner of the shared scorer.
+        config["navsim_execution_refinement"] = validate_refinement_config({"enabled": False})
+        config = validate_full(config)
+        horizon_contract(config)
+        return config
     supplied_policy = config.get("navsim_execution", {})
     if not isinstance(supplied_policy, dict):
         raise ValueError("NAVSIM execution policy must be a mapping")
@@ -148,11 +158,24 @@ class NumericalPipeline:
         self.config = planning_config(json.loads(Path(settings["parameters"]).read_text(encoding="utf-8")),
                                       settings["dino_model"])
         self.config["dino"]["device"] = settings["dino_device"]
-        prompts = load_system_prompts(settings["prompts_config"])
+        self.full = settings.get("method") == "ep_plan_c1"
+        if self.full != (self.config.get("planner", {}).get("backend") == "pdm_mpc"):
+            raise ValueError("NAVSIM method and planner configuration disagree")
+        if self.full:
+            from nine_grid.ep_plan import models as decision
+            prompts = decision.load_system_prompts(settings["prompts_config"], config=self.config)
+        else:
+            prompts = load_system_prompts(settings["prompts_config"])
         models = yaml.safe_load(Path(settings["models_config"]).read_text(encoding="utf-8"))
         fast = dict(models["fast"], backend=settings["fast"], system_prompt=prompts["fast"])
         if structured:
             fast["model_request_policy"] = model_request_policy(settings)
+        if self.full:
+            from .full_plan import validate_runtime
+            validate_runtime(settings, self.config, models)
+            fast["output_protocol"] = self.config["models"]["output_protocol"]
+            self.reflection = StructuredServerVisionClient("reflection",
+                dict(fast, system_prompt=prompts["reflection"]))
         if settings["retrieve"]:
             self.records, self.memory_snapshot_id, selection = load_memory_snapshot(
                 settings["memory_read_dir"], settings["evaluation_logs"], settings["evaluation_tokens"])
@@ -204,12 +227,22 @@ class NumericalPipeline:
         packet_path = write_input_packet(root, packet)
         config_hash = digest(self.config)
         timing = {}
+        if self.full:
+            from . import full_plan
+            from nine_grid.ep_plan import models as decision
+            record_sample_progress(root, state, "prediction")
+            tick = time.perf_counter()
+            planner, scoped_for_model, predictions = full_plan.prepare(scene, self.config)
+            # Draw the same frozen reference that the parser and reflection will use.
+            # The label-free DINO image, occupancy and interaction grid remain unchanged.
+            scene.diagnostics["goal_reference"] = decision._goal_reference(scoped_for_model, self.config)
+            timing["prediction_s"] = time.perf_counter() - tick
         tick = time.perf_counter()
         record_sample_progress(root, state, "representations")
         reps = build_representations(scene, root / "representations", self.extractor, NineGridBuilder(self.config))
         timing["representations_s"] = time.perf_counter() - tick
         retrieved = RetrievalResult(scene.frame_id, snapshot_id=self.memory_snapshot_id, time=0.0)
-        if self.settings["retrieve"]:
+        if self.settings["retrieve"] and not self.full:
             tick = time.perf_counter()
             record_sample_progress(root, state, "retrieval")
             retrieved = retrieve(reps, self.records, self.memory_snapshot_id, self.config)
@@ -225,7 +258,8 @@ class NumericalPipeline:
         transport_events = []
         effective_request_policy = None
         response_format = None
-        scoped_for_model, _ = perception_scene(scene, self.config)
+        if not self.full:
+            scoped_for_model, _ = perception_scene(scene, self.config)
         if self.fast.enabled:
             tick = time.perf_counter()
             record_sample_progress(root, state, "model_preparation")
@@ -236,12 +270,13 @@ class NumericalPipeline:
                               if effective_request_policy else None)
             # Cache before build_prompt: prompt, request schema and strict parser
             # must use this exact original-frame reference and configured limits.
-            reference = _goal_reference(scoped_for_model, self.config)
+            reference = (decision._goal_reference if self.full else _goal_reference)(scoped_for_model, self.config)
             # Frame/source/image integrity remains a hard input error, even if a
             # valid numerical base plan could be produced without model semantics.
             images = model_image_paths(scene, reps)
-            current_scene_prompt = build_prompt(scoped_for_model, reps, retrieved)
-            if structured:
+            current_scene_prompt = (decision.build_prompt(scoped_for_model, reps, config=self.config)
+                                    if self.full else build_prompt(scoped_for_model, reps, retrieved))
+            if structured and not self.full:
                 current_scene_prompt = refine_model_prompt(current_scene_prompt)
             prompt = ("评测输入条件：NAVSIM特权输入基线，使用当前及历史交通对象、车道地图、导航和当前灯态真值。"
                       "本帧候选真值不判断遮挡；只从给定候选ID中选择最多3个关注对象。"
@@ -249,7 +284,9 @@ class NumericalPipeline:
                       + current_scene_prompt)
             (root / "model_prompt.txt").write_text(prompt, encoding="utf-8")
             try:
-                if structured:
+                if self.full:
+                    response_format = full_plan.response_format(scoped_for_model, self.config, reference)
+                elif structured:
                     response_format = structured_response_format(scoped_for_model, self.config, reference)
                     prompt += "\n" + guidance_prompt(scoped_for_model, reference)
                     (root / "model_prompt.txt").write_text(prompt, encoding="utf-8")
@@ -260,7 +297,8 @@ class NumericalPipeline:
                 model_validation_stage = "preparation_unavailable"
                 model_preparation_fallback = dict(reason=exc.reason_code,
                     detail=exc.detail, stage="structured_request_preparation", request_sent=False,
-                    policy="same_base_mpc_without_model_semantics")
+                    policy=("base_pdm_mpc_without_model_semantics" if self.full else
+                            "same_base_mpc_without_model_semantics"))
                 (root / "model_prompt.txt").write_text(prompt + "\n模型请求未发送：" +
                     json.dumps(model_preparation_fallback, ensure_ascii=False), encoding="utf-8")
             else:
@@ -321,9 +359,12 @@ class NumericalPipeline:
                         record_sample_progress(root, state, "model_validation",
                             model_semantic_attempt=semantic_index+1)
                         try:
-                            candidate_answer = parse_answer(raw, scoped_for_model, config=self.config, reference=reference)
+                            parser = decision.parse_answer if self.full else parse_answer
+                            candidate_answer = parser(raw, scoped_for_model, config=self.config,
+                                reference=reference, **({"max_characters": self.config["models"]["answer_max_characters"]}
+                                                        if self.full else {}))
                             model_consistency = (validate_answer_consistency(candidate_answer, scoped_for_model, reference)
-                                                 if structured else None)
+                                                 if structured and not self.full else None)
                             answer = candidate_answer
                         except GuidanceMismatch as exc:
                             model_error, model_error_detail = type(exc).__name__, str(exc)
@@ -331,7 +372,8 @@ class NumericalPipeline:
                                                       else "decision_goal_mismatch")
                         except ValueError as exc:
                             model_error, model_error_detail = type(exc).__name__, str(exc)
-                            model_validation_stage = rejection_stage(raw, scoped_for_model, self.config, reference)
+                            model_validation_stage = ("invalid_decision_4" if self.full else
+                                rejection_stage(raw, scoped_for_model, self.config, reference))
                         except Exception as exc:
                             model_error = type(exc).__name__
                             model_validation_stage = "parser_error"
@@ -365,57 +407,68 @@ class NumericalPipeline:
                 frame_id=scene.frame_id, policy=retry_policy, attempts=model_attempts,
                 request_policy=effective_request_policy,
                 final_stage=model_validation_stage))
-        tick = time.perf_counter()
-        record_sample_progress(root, state, "prediction")
-        scoped, predictions = prepare_planning_context(scene, self.config, answer=answer)
-        timing["prediction_s"] = time.perf_counter() - tick
-        # Official tokens may be processed in any order, including nearby samples
-        # and synthetic follow-ups. Do not reuse state across independent anchors.
-        planner = create_planner(self.config)
-        tick = time.perf_counter()
-        record_sample_progress(root, state, "planning")
-        plan = planner.solve(scoped, predictions, answer)
-        timing["planner_s"] = time.perf_counter() - tick
-        tick = time.perf_counter()
-        record_sample_progress(root, state, "reference")
-        base_scene, base_predictions = prepare_planning_context(scene, self.config)
-        baseline = create_planner(self.config).solve(base_scene, base_predictions)
-        timing["reference_s"] = time.perf_counter() - tick
-        execution_refinement = None
-        final_plan, final_baseline = plan, baseline
-        if self.config["navsim_execution_refinement"]["enabled"]:
-            tick = time.perf_counter()
-            record_sample_progress(root, state, "execution_refinement")
-            main_execution = refine_execution(scoped, plan, predictions, self.config,
-                                              native_preview, answer=answer,
-                                              benchmark_profile=self.settings["benchmark_profile"])
-            reference_execution = refine_execution(base_scene, baseline, base_predictions,
-                                                   self.config, native_preview,
-                                                   benchmark_profile=self.settings["benchmark_profile"])
-            execution_refinement = dict(schema="navsim-execution-refinement-evidence-1",
-                source_token=scene.frame_id, source_timestamp_us=packet["identity"]["timestamp_us"],
-                benchmark_profile=self.settings["benchmark_profile"],
-                uses_future_ground_truth=False, uses_metric_cache=False,
-                controller_provenance=getattr(native_preview, "provenance", None),
-                plan=plain(main_execution), reference=plain(reference_execution))
-            final_plan = expected_execution_plan(scoped, plan, main_execution)
-            final_baseline = expected_execution_plan(base_scene, baseline, reference_execution)
-            timing["execution_refinement_s"] = time.perf_counter() - tick
-        tick = time.perf_counter()
-        record_sample_progress(root, state, "quality")
-        quality = evaluate(scoped, final_plan, final_baseline, predictions, self.config)
-        if execution_refinement is not None:
-            audit = audit_expected_execution(quality, final_plan, main_execution, self.config)
+        ep_audit = None
+        if self.full:
+            selected, baseline, semantic_fallback, retrieved, ep_audit = full_plan.solve(
+                self, planner, scoped_for_model, predictions, reps, images, reference, answer,
+                raw, retrieved, root, state, timing, response_format is not None)
+            plan = final_plan = selected.plan
+            quality = selected.quality
+            base_predictions = predictions
+            execution_refinement = None
+            model_semantics_applied = answer is not None and semantic_fallback is None
         else:
-            audit = execution_audit(scoped, plan, predictions, self.config,
-                execution_horizon_s=self.config["navsim_execution"]["audit_horizon_s"])
-        timing["internal_quality_s"] = time.perf_counter() - tick
-        audit.update(policy="diagnostic_only", veto_enabled=False,
-                     submission_replaced=False,
-                     source="causal_native_controller_preview" if execution_refinement is not None else "submitted_optimizer_candidate",
-                     executed_policy="完整四秒提交独立诊断；不否决或替换MPC输出")
-        semantic_fallback=plan.diagnostics.get("semantic_fallback")
-        model_semantics_applied=answer is not None and semantic_fallback is None
+            tick = time.perf_counter()
+            record_sample_progress(root, state, "prediction")
+            scoped, predictions = prepare_planning_context(scene, self.config, answer=answer)
+            timing["prediction_s"] = time.perf_counter() - tick
+            # Official tokens may be processed in any order, including nearby samples
+            # and synthetic follow-ups. Do not reuse state across independent anchors.
+            planner = create_planner(self.config)
+            tick = time.perf_counter()
+            record_sample_progress(root, state, "planning")
+            plan = planner.solve(scoped, predictions, answer)
+            timing["planner_s"] = time.perf_counter() - tick
+            tick = time.perf_counter()
+            record_sample_progress(root, state, "reference")
+            base_scene, base_predictions = prepare_planning_context(scene, self.config)
+            baseline = create_planner(self.config).solve(base_scene, base_predictions)
+            timing["reference_s"] = time.perf_counter() - tick
+            execution_refinement = None
+            final_plan, final_baseline = plan, baseline
+            if self.config["navsim_execution_refinement"]["enabled"]:
+                tick = time.perf_counter()
+                record_sample_progress(root, state, "execution_refinement")
+                main_execution = refine_execution(scoped, plan, predictions, self.config,
+                                                  native_preview, answer=answer,
+                                                  benchmark_profile=self.settings["benchmark_profile"])
+                reference_execution = refine_execution(base_scene, baseline, base_predictions,
+                                                       self.config, native_preview,
+                                                       benchmark_profile=self.settings["benchmark_profile"])
+                execution_refinement = dict(schema="navsim-execution-refinement-evidence-1",
+                    source_token=scene.frame_id, source_timestamp_us=packet["identity"]["timestamp_us"],
+                    benchmark_profile=self.settings["benchmark_profile"],
+                    uses_future_ground_truth=False, uses_metric_cache=False,
+                    controller_provenance=getattr(native_preview, "provenance", None),
+                    plan=plain(main_execution), reference=plain(reference_execution))
+                final_plan = expected_execution_plan(scoped, plan, main_execution)
+                final_baseline = expected_execution_plan(base_scene, baseline, reference_execution)
+                timing["execution_refinement_s"] = time.perf_counter() - tick
+            tick = time.perf_counter()
+            record_sample_progress(root, state, "quality")
+            quality = evaluate(scoped, final_plan, final_baseline, predictions, self.config)
+            if execution_refinement is not None:
+                audit = audit_expected_execution(quality, final_plan, main_execution, self.config)
+            else:
+                audit = execution_audit(scoped, plan, predictions, self.config,
+                    execution_horizon_s=self.config["navsim_execution"]["audit_horizon_s"])
+            timing["internal_quality_s"] = time.perf_counter() - tick
+            audit.update(policy="diagnostic_only", veto_enabled=False,
+                         submission_replaced=False,
+                         source="causal_native_controller_preview" if execution_refinement is not None else "submitted_optimizer_candidate",
+                         executed_policy="完整四秒提交独立诊断；不否决或替换MPC输出")
+            semantic_fallback=plan.diagnostics.get("semantic_fallback")
+            model_semantics_applied=answer is not None and semantic_fallback is None
         checked_horizon = horizon_contract(self.config,
             plans=dict(plan=plan, reference=baseline),
             predictions=dict(prediction=predictions, reference_prediction=base_predictions))
@@ -448,10 +501,15 @@ class NumericalPipeline:
             horizon_contract=checked_horizon,
             representation_assets={key: relative_asset_path(value, root)
                                    for key, value in representation_paths.items()},
-            internal_quality=plain(quality), predicted_execution_audit=plain(audit),
+            internal_quality=plain(quality),
             official_score=None, internal_quality_is_official_metric=False,
             sample_state_policy="independent_anchor_reset_no_online_memory_writes",
             input_packet_sha256=digest(packet), resume_identity_sha256=digest(identity))
+        if self.full:
+            evidence.update(ep_plan=ep_audit, ep_plan_asset="ep_plan.json.gz",
+                            internal_quality_trajectory_source=ep_audit["final_source"])
+        else:
+            evidence["predicted_execution_audit"] = plain(audit)
         write_json(root / "planning_evidence.json", evidence)
         if not plan.valid:
             raise RuntimeError("Planner did not produce an executable trajectory: " + plan.reason)
@@ -460,9 +518,11 @@ class NumericalPipeline:
                      plan.states, self.config["mpc"]["step_s"], scene.ego.rear_axle_to_center_m))
         timing["total_s"] = time.perf_counter() - started
         result = dict(poses=poses.tolist(), frame_id=scene.frame_id, sampling=dict(horizon_s=4.0, interval_s=0.5),
-                      execution_mode=final_plan.diagnostics.get("execution_mode"), timing_s=timing,
-                      safety_feasible=final_plan.diagnostics.get("safety_feasible"), evidence=str(root / "planning_evidence.json"),
+                      timing_s=timing, evidence=str(root / "planning_evidence.json"),
                       trajectory_source="execution_aware_reference" if execution_refinement is not None else "nominal_mpc")
+        if not self.full:
+            result.update(execution_mode=final_plan.diagnostics.get("execution_mode"),
+                          safety_feasible=final_plan.diagnostics.get("safety_feasible"))
         result["condition_audit"] = dict(model_requested=self.fast.enabled, model_answer_valid=model_semantics_applied,
             benchmark_profile=self.settings.get("benchmark_profile", "v2_two_stage"),
             model_answer_parsed_valid=answer is not None, model_semantics_applied=model_semantics_applied,
@@ -476,12 +536,17 @@ class NumericalPipeline:
             structured_model_output=self.settings.get("structured_model_output", False),
             retrieval_enabled=self.settings["retrieve"],
             retrieved_memory_ids=[record["id"] for record in retrieved.records])
+        if self.full:
+            result["trajectory_source"] = ep_audit["final_source"]
+            result["condition_audit"]["ep_plan"] = ep_audit
         result["resume"] = dict(reused=False, identity_sha256=digest(identity))
         write_json(root / "trajectory.json", result)
         artifact_paths = [packet_path, root / "planning_evidence.json", root / "trajectory.json",
                           root / "trajectory_bev.png", root / "retrieval_diagnostics.json.gz",
                           *representation_paths.values(),
                           *(Path(row["path"]) for row in packet["camera_images"])]
+        if self.full:
+            artifact_paths.append(root / "ep_plan.json.gz")
         if self.fast.enabled:
             artifact_paths.append(root / "model_prompt.txt")
             artifact_paths.append(root / "model_attempts.json.gz")

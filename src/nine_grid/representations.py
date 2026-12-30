@@ -808,9 +808,16 @@ def render_goal_overlay(scene,plan):
     """独立回放图：不回写原模型输入，也不参与图像检索特征。"""
     image=render_bev(scene,labels=True)
     draw=ImageDraw.Draw(image)
+    candidates=plan.diagnostics.get("pdm",{}).get("debug_trajectories",())
+    colors={"KEEP_LANE":"#808080", "CHANGE_LEFT":"#2378d4", "CHANGE_RIGHT":"#ed871d"}
+    for item in candidates:
+        color=colors[item["behavior"]] if item["source"]=="base_pdm" else "#9638cc"
+        points=_pixel(np.asarray(item["xy"]),scene.ego)
+        draw.line([tuple(point) for point in points],fill=color,width=2)
     if len(plan.states)>1:
         points=_pixel(np.asarray(plan.states)[:,:2],scene.ego)
-        draw.line([tuple(point) for point in points],fill=(0,150,220),width=2)
+        draw.line([tuple(point) for point in points],fill="#079344" if candidates else (0,150,220),
+                  width=5 if candidates else 2)
     state=plan.diagnostics.get('goal_state',{})
     goal=state.get('active_goal')
     if goal is None and state.get('events'):

@@ -74,7 +74,10 @@ def build_run_identity(settings, effective_config, model_settings, system_prompt
             dependencies[package] = version(package)
         except PackageNotFoundError:
             dependencies[package] = None
+    full = settings.get("method") == "ep_plan_c1"
     return dict(schema=SCHEMA, input_protocol=INPUT_PROTOCOL,
+                **(dict(method=settings["method"], split=settings["split"],
+                        models_sha256=settings["config_file_sha256"]["models_config"]) if full else {}),
                 benchmark=dict(profile=settings.get("benchmark_profile", "v2_two_stage"),
                     navsim_version=settings.get("navsim_version", "v2.2"),
                     official_commit=settings.get("official_commit"),
@@ -90,7 +93,7 @@ def build_run_identity(settings, effective_config, model_settings, system_prompt
                 model_request_policy=(model_request_policy(settings) if settings.get("structured_model_output") else None),
                 structured_model_output=settings.get("structured_model_output", False),
                 model_goal_retry_policy=goal_retry_policy(settings),
-                structured_output_protocol=(STRUCTURED_OUTPUT_PROTOCOL
+                structured_output_protocol=("driving-decision-4.0" if full else STRUCTURED_OUTPUT_PROTOCOL
                     if settings.get("structured_model_output", False) else None),
                 system_prompts_sha256={key: digest(value) for key, value in system_prompts.items()},
                 dino_files_sha256=dino, dino_device=settings["dino_device"],
@@ -178,7 +181,8 @@ def _unsent_semantic_preparation(result, evidence):
             or not isinstance(fallback.get("detail"), str) or not fallback["detail"].strip()
             or fallback.get("stage") != "structured_request_preparation"
             or fallback.get("request_sent") is not False
-            or fallback.get("policy") != "same_base_mpc_without_model_semantics"
+            or fallback.get("policy") != ("base_pdm_mpc_without_model_semantics" if "ep_plan" in evidence
+                                          else "same_base_mpc_without_model_semantics")
             or audit.get("model_preparation_fallback") != fallback
             or audit.get("model_requested") is not True
             or audit.get("model_answer_valid") is not False
@@ -213,6 +217,35 @@ def _validate_output(root, identity, assets):
         raise ValueError("Checkpoint packet/camera content differs")
     result = read_json(root / "trajectory.json")
     evidence = read_json(root / "planning_evidence.json")
+    if identity["run"].get("method") == "ep_plan_c1":
+        required.add("ep_plan.json.gz")
+        trace = read_json(root / "ep_plan.json.gz")
+        audit = result["condition_audit"]["ep_plan"]
+        regular = trace["regular"]["quality"]["score"]
+        revised = trace["reflection"]
+        delta = trace["reflection_score_delta"]
+        low = regular < evidence["parameters"]["pdm"]["reflection_threshold"]
+        adopted = delta is not None and delta > 0.
+        chosen = revised if adopted else trace["regular"]
+        if (trace["frame_id"] != result["frame_id"] or evidence["ep_plan"] != audit
+                or trace["low_score"] != low or trace["reflection_adopted"] != adopted
+                or any(trace[key] != audit[key] for key in ("low_score", "final_source", "final_score",
+                    "retrieval_triggered", "reflection_triggered", "reflection_adopted", "reflection_score_delta"))
+                or (trace["reflection_triggered"] and not trace["retrieval_triggered"])
+                or (revised is not None and (not trace["reflection_triggered"]
+                    or not revised["pdm"]["base_reused"]
+                    or revised["pdm"]["reference_m"] != trace["regular"]["pdm"]["reference_m"]))
+                or (not low and (trace["retrieval_triggered"] or trace["reflection_triggered"]))
+                or (delta is not None and delta != revised["quality"]["score"] - regular)
+                or chosen["quality"] != evidence["internal_quality"]
+                or chosen["source"] != result["trajectory_source"]
+                or trace["final_source"] != chosen["source"]
+                or trace["final_score"] != chosen["quality"]["score"]
+                or trace["retrieved_memory_ids"] != result["condition_audit"]["retrieved_memory_ids"]):
+            raise ValueError("Inconsistent EP-Plan selection evidence")
+        motion = chosen["optimized" if chosen["source"].endswith("_mpc") else "winner"]
+        if any(motion[key] != evidence["plan"][key] for key in ("states", "controls")):
+            raise ValueError("Submitted EP-Plan motion differs from selected candidate")
     attempts = {}
     policy = identity["run"].get("model_goal_retry_policy")
     if policy is not None:
@@ -333,6 +366,10 @@ def _validate_output(root, identity, assets):
 def _condition_success(result, evidence, identity):
     requested = identity["run"]["model"]["backend"] != "off"
     audit = result["condition_audit"]
+    if identity["run"].get("method") == "ep_plan_c1":
+        ep = audit["ep_plan"]
+        if ep["low_score"] and (not ep["reflection_triggered"] or ep["reflection_score_delta"] is None):
+            return False
     if (audit["model_requested"] is not requested
             or audit["retrieval_enabled"] is not identity["run"]["retrieval_enabled"]):
         return False

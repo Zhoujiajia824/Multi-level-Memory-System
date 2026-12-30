@@ -50,9 +50,16 @@ def generate(base, destination, profile, revision, base_url=None, model=None, sp
     if split not in protocol["splits"]:
         raise ValueError("Split is incompatible with benchmark " + protocol["id"])
     groups = tuple(groups) if groups is not None else ("A_base", "B_model", "C_model_memory")
-    allowed = {"A_base", "B_model", "C_model_memory"}
+    full = groups == ("C1",)
+    if full:
+        if (benchmark, split) not in {("v2_navtest", "navtest"), ("v2_two_stage", "navhard_two_stage")}:
+            raise ValueError("C1 requires v2_navtest/navtest or v2_two_stage/navhard_two_stage")
+        if not run_name or model != "qwen3-vl-32b":
+            raise ValueError("C1 needs an isolated run name and qwen3-vl-32b")
+        model_goal_retry_limit = 0
+    allowed = {"C1"} if full else {"A_base", "B_model", "C_model_memory"}
     if not groups or len(set(groups)) != len(groups) or not set(groups).issubset(allowed):
-        raise ValueError("groups must select distinct A_base/B_model/C_model_memory conditions")
+        raise ValueError("Select C1 alone or distinct legacy conditions")
     if run_name is not None and (not isinstance(run_name, str) or
             re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", run_name) is None):
         raise ValueError("run_name must be one safe directory label")
@@ -69,7 +76,7 @@ def generate(base, destination, profile, revision, base_url=None, model=None, sp
     request_policy = model_request_policy(dict(model_request_policy=dict(
         request_timeout_s=request_timeout_s, total_deadline_s=model_deadline_s,
         transport_retry_limit=transport_retry_limit)))
-    if request_policy["total_deadline_s"]+60 > 3600:
+    if request_policy["total_deadline_s"] * (2 if full else 1) + 60 > 3600:
         raise ValueError("Model requests must fit the shared model deadline and leave time within the core timeout")
     if model_concurrency is None:
         model_concurrency = 1
@@ -165,9 +172,13 @@ def generate(base, destination, profile, revision, base_url=None, model=None, sp
     models = dict(fast=dict(backend="server", base_url=base_url, model=model,
                            api_key_env="FAST_VLM_API_KEY", timeout_s=float(request_timeout_s), max_tokens=max_tokens),
                   reflection=dict(backend="off"))
+    if full:
+        settings.update(method="ep_plan_c1", parameters="config/navsim/ep_plan.json",
+                        prompts_config="config/navsim/ep_plan_prompts.yaml")
+        models["reflection"] = dict(models["fast"])
     model_path.write_text(yaml.safe_dump(models, allow_unicode=True, sort_keys=False), encoding="utf-8")
     for path, name in zip(files[1:], groups):
-        enabled, retrieve = name != "A_base", name == "C_model_memory"
+        enabled, retrieve = name != "A_base", name in ("C_model_memory", "C1")
         write_json(path, dict(settings, fast="server" if enabled else "off", retrieve=retrieve,
                               structured_model_output=enabled,
                               model_goal_retry_limit=model_goal_retry_limit if enabled else 0,
@@ -189,8 +200,8 @@ def main():
     parser.add_argument("--split", choices=("navtest", "warmup_two_stage", "navhard_two_stage"))
     parser.add_argument("--sdk-root", help="Explicit pinned SDK directory; v1 and v2 must be separate")
     parser.add_argument("--sdk-python", help="Python 3.9 interpreter for the selected SDK")
-    parser.add_argument("--groups", nargs="+", choices=("A_base", "B_model", "C_model_memory"),
-                        help="Select A_base B_model for the paired no-retrieval comparison")
+    parser.add_argument("--groups", nargs="+", choices=("A_base", "B_model", "C_model_memory", "C1"),
+                        help="Use C1 alone for the complete EP-Plan v2 pipeline")
     parser.add_argument("--run-name", help="New shared run label; keeps old results and configs separate")
     parser.add_argument("--max-tokens", type=int, help="Owned profile output budget, otherwise 4096")
     parser.add_argument("--max-model-len", type=int,

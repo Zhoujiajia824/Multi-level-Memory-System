@@ -711,6 +711,9 @@ class Predictor:
         if not np.all(legal):
             return free,{'map_applied':False,'valid':False,'reason':'连续地图预测越出所选公开车道区域',
                          'first_outside_time_s':float(times[np.flatnonzero(~legal)[0]]),**geometry_diagnostic}
+        if getattr(self, 'return_corridor', False):
+            # Only used inside the current prediction pass. Never serialize a spline.
+            geometry_diagnostic['_projection'] = (reference, longitudinal, ds, tangents, allowed_ids)
         return result, {'map_applied': True, 'valid':True,'target_lane': track.get('target_lane'),**geometry_diagnostic}
 
     def predict(self, scene: SceneSnapshot, horizon=None, step=None):
