@@ -29,6 +29,7 @@ from .interplan_contract_status import registered_contract_status
 
 SCHEMA = 'interplan-temporary-borrowing-1'
 DEFAULTS = dict(blocker_speed_mps=.3, stationary_history_s=.8, lookahead_m=65.,
+    pedestrian_stationary_speed_mps=.1,
     rear_m=20., hazard_front_m=120., body_clearance_m=.3, maximum_offset_m=5.5,
     maximum_speed_mps=5., minimum_candidate_speed_mps=1.5,
     traversal_speed_fraction=.8,progress_acceleration=1.5,progress_jerk=3.5,
@@ -1557,6 +1558,8 @@ class BorrowingManager:
         actors.update({key:actor for key,actor in predictions.actors.items() if actor.visible})
         candidate_ids=sorted(set(proposal['hazard_actor_ids'])|set(predictions.actors))
         checked_ids=[]
+        # Keep the original sweeps for frozen direct-MPC comparisons.
+        hybrid=self.config.get('planner',{}).get('backend') in ('pdm','pdm_mpc')
         for identity in candidate_ids:
             actor = actors.get(identity)
             if actor is None:
@@ -1565,6 +1568,9 @@ class BorrowingManager:
             # Static objects retain the original zero-uncertainty policy.
             stationary = actor.kind == 'static_obstacle' or (
                 identity in proposal['obstacle_ids'] and self._stationary(actor))
+            resting_pedestrian=False
+            pedestrian_disk=hybrid and actor.kind=='pedestrian'
+            residual_speed=0.
             if identity in predictions.trajectories:
                 continuation=self._prediction_continuation(scene,actor,proposal,predictions,extended,
                     acceleration_bound=0. if stationary else self.p['oncoming_acceleration_bound_mps2'])
@@ -1578,6 +1584,10 @@ class BorrowingManager:
                 uncertain_time=continuation['uncertain_time']
                 native_path=continuation['native_path'];native_stations=continuation['native_stations']
                 direction=continuation['direction']
+                residual_speed=continuation['residual_speed_mps']
+                if pedestrian_disk:
+                    resting_pedestrian=self._stationary_pedestrian(scene,actor,predictions)
+                    continuation['diagnostics']['stationary_pedestrian']=resting_pedestrian
             else:
                 # Registry-only objects keep their original current-state
                 # prediction and native continuation policy.
@@ -1598,10 +1608,32 @@ class BorrowingManager:
                     direction = np.array([math.cos(actor.heading), math.sin(actor.heading)])
                 else:
                     direction /= norm
-            uncertainty = np.zeros(len(extended)) if stationary else .5*self.p['oncoming_acceleration_bound_mps2']*uncertain_time**2
+            if resting_pedestrian:
+                # A stationary pedestrian's filtered heading is not evidence
+                # of an oncoming lane. Allow residual drift in every direction.
+                drift=float(self.p['pedestrian_stationary_speed_mps'])
+                uncertainty=drift*uncertain_time
+                continuation['diagnostics'].update(uncertainty_model='observed_and_predicted_disks_with_radial_drift',
+                    radial_drift_speed_mps=drift,maximum_radial_drift_m=float(np.max(uncertainty)))
+            else:
+                uncertainty = np.zeros(len(extended)) if stationary else .5*self.p['oncoming_acceleration_bound_mps2']*uncertain_time**2
             for index, (point, angle) in enumerate(zip(predicted, yaw)):
-                body = actor_shape(actor, point, angle)
-                if uncertainty[index] > 0.:
+                # Distance to the centre segment minus the radius is exact for
+                # a swept disk. Keep both the measured and predicted locations
+                # occupied for a resting pedestrian, including inside P.
+                radial_margin=residual_speed*uncertain_time[index]
+                if pedestrian_disk:
+                    radial_margin+=float(actor.radius or actor.width/2)
+                    if resting_pedestrian:
+                        lo,hi=actor.position,point
+                        radial_margin+=uncertainty[index]
+                    else:
+                        offset=direction*uncertainty[index]
+                        lo,hi=point-offset,point+offset
+                    body=Point(point) if np.array_equal(lo,hi) else LineString((lo,hi))
+                else:
+                    body = actor_shape(actor, point, angle)
+                if not pedestrian_disk and uncertainty[index] > 0.:
                     # Swept longitudinal uncertainty, not a radial inflated
                     # object or a fabricated known future trajectory.
                     native_after=(extended[index]>continuation['end_time_s']) if identity in predictions.trajectories else (extended[index]>float(predictions.times[-1]))
@@ -1620,12 +1652,15 @@ class BorrowingManager:
                         lo = actor_shape(actor, point-direction*uncertainty[index], angle)
                         hi = actor_shape(actor, point+direction*uncertainty[index], angle)
                         body = unary_union((lo, body, hi)).convex_hull
-                gap = float(own[index].distance(body))
+                distance=float(own[index].distance(body))
+                gap=float(max(distance-radial_margin,0.))
                 minima = min(minima, gap)
                 enough=math.isfinite(gap) and gap>=self.p['body_clearance_m']
                 if not enough:
-                    enough,evidence=_clearance_at_coordinate_precision(own[index],body,self.p['body_clearance_m'],gap)
+                    enough,evidence=_clearance_at_coordinate_precision(own[index],body,
+                        self.p['body_clearance_m']+radial_margin,distance)
                     if evidence['roundoff_qualified']:
+                        if radial_margin:evidence.update(radial_margin_m=float(radial_margin),body_clearance_m=float(gap))
                         clearance_roundoff.append(dict(actor_id=identity,time_s=float(extended[index]),**evidence))
                 if not enough:
                     conflicts.append(dict(actor_id=identity, time_s=float(extended[index]), clearance_m=gap))
@@ -1639,7 +1674,9 @@ class BorrowingManager:
             conflicts=conflicts,actor_ids=checked_ids,candidate_actor_ids=candidate_ids,
             review_complete=not conflicts,early_exit=bool(conflicts),
             traversal_time_s=float(times[-1]), reviewed_horizon_s=float(extended[-1]),
-            prediction_horizon_s=float(predictions.times[-1]), extension='causal_prediction_then_native_inflow_chain_or_crossing_CV_with_bounded_longitudinal_acceleration',
+            prediction_horizon_s=float(predictions.times[-1]), extension=(
+                'causal_prediction_then_native_or_CV_with_longitudinal_acceleration_or_stationary_pedestrian_radial_drift'
+                if hybrid else 'causal_prediction_then_native_inflow_chain_or_crossing_CV_with_bounded_longitudinal_acceleration'),
             acceleration_bound_mps2=float(self.p['oncoming_acceleration_bound_mps2']),
             ego_schedule='full_path_footprint_union_between_causal_slow_floor_and_fast_cap',
             verified_source_stop_branch=source_stop_branch,
@@ -1669,6 +1706,46 @@ class BorrowingManager:
         if conflicts and hasattr(self,'_gap_rejection_kinds'):
             self._gap_rejection_kinds.append('current_traffic_or_observation_conflict')
         return reviewed(not conflicts,diagnostic)
+
+    # Absolute numerical floor relative to 1 m/s. Keep its displacement
+    # in the clearance calculation whenever a terminal course is unresolved.
+    _SPEED_ROUNDOFF_MPS=math.sqrt(np.finfo(float).eps)
+
+    def _stationary_pedestrian(self,scene,actor,predictions):
+        """Require sustained current observations and a complete quiet forecast."""
+        if (actor.kind!='pedestrian' or predictions.frame_id!=scene.frame_id
+                or predictions.time!=scene.time):
+            return False
+        history=actor.history
+        if (len(history)<3 or any(row.get('observed') is not True or
+                not all(key in row for key in ('time','velocity','position')) for row in history)):
+            return False
+        try:
+            times=np.asarray([row['time'] for row in history],float)
+            velocities=np.asarray([row['velocity'] for row in history],float)
+            positions=np.asarray([row['position'] for row in history],float)
+        except (TypeError,ValueError):
+            return False
+        duration=float(self.p['stationary_history_s'])
+        if (times.shape!=(len(history),) or velocities.shape!=(len(history),2) or positions.shape!=velocities.shape
+                or times[-1]!=scene.time or times[-1]-times[0]<duration or not np.isfinite(times).all()
+                or np.any(np.diff(times)<=0.) or np.any(np.diff(times)>duration)):
+            return False
+        forecast=np.asarray(predictions.trajectories[actor.id],float)
+        if (len(forecast)!=len(predictions.times) or predictions.times[0]!=0. or predictions.times[-1]<duration
+                or not np.isfinite(predictions.times).all() or np.any(np.diff(predictions.times)<=0.)):
+            return False
+        limit=float(self.p['pedestrian_stationary_speed_mps'])
+        radius=float(actor.radius or actor.width/2)
+        # The drift allowance is for prediction noise. Even a slow measured
+        # departure restores the dynamic policy on the current frame.
+        stopped=self._SPEED_ROUNDOFF_MPS
+        return bool(np.array_equal(positions[-1],actor.position) and np.array_equal(forecast[0,:2],actor.position) and
+            np.linalg.norm(actor.velocity)<=stopped and
+            np.all(np.linalg.norm(velocities,axis=1)<=stopped) and np.all(np.abs(forecast[:,3])<=limit) and
+            np.all(np.linalg.norm(np.diff(positions,axis=0),axis=1)<=limit*np.diff(times)) and
+            np.all(np.linalg.norm(positions-actor.position,axis=1)<=radius) and
+            np.all(np.linalg.norm(forecast[:,:2]-actor.position,axis=1)<=radius))
 
     @staticmethod
     def _native_headings(path,stations):
@@ -1702,7 +1779,7 @@ class BorrowingManager:
         tau=np.maximum(np.asarray(times)-end,0.)
         evidence=dict(actor_id=actor.id,prediction_end_time_s=end,terminal_speed_mps=float(rows[-1,3]),
             mode='terminal_prediction_constant_velocity',native_coverage_verified=False)
-        result=dict(available=True,positions=positions,headings=headings,uncertain_time=tau,
+        result=dict(available=True,positions=positions,headings=headings,uncertain_time=tau,residual_speed_mps=0.,
             native_path=None,native_stations=None,end_time_s=end,diagnostics=evidence)
         displacements=np.diff(rows[:,:2],axis=0)
         scales=np.maximum(1.,np.maximum(np.max(np.abs(rows[:-1,:2]),axis=1),
@@ -1716,7 +1793,13 @@ class BorrowingManager:
             direction_roundoff=float(np.spacing(max(1.,float(np.max(np.abs(rows[k:k+2,:2]))))))/length
             evidence.update(terminal_course_source='last_resolvable_prediction_xy_increment',
                 course_increment_length_m=length,course_increment_resolution_m=float(resolutions[k]))
-        elif speed==0.:
+        elif 0.<=speed<=self._SPEED_ROUNDOFF_MPS:
+            # No measurable course. Preserve the entire sub-resolution
+            # speed as radial displacement uncertainty (m/s times seconds),
+            # never as motion inferred from a box yaw or stale observation.
+            result['residual_speed_mps']=speed
+            evidence['terminal_residual_speed_mps']=speed
+            speed=0.
             direction=np.array([math.cos(rows[-1,2]),math.sin(rows[-1,2])])
             direction_roundoff=np.finfo(float).eps
             evidence['terminal_course_source']='stationary_terminal_box_axis_for_uncertainty'

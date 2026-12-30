@@ -178,14 +178,91 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8')).hexdigest()
 
 
+def _controller_band(nominal, execution, steps, idm):
+    """Include longitudinal tracking transients in the traffic review.
+
+    The jerk ramps bound *reference* speeds. interPlan's two-stage tracker
+    reacts to a fitted preview velocity and filters acceleration. During a
+    transition the two reference ramps can even coincide. Review the union
+    with the tracker responses to the low/high speeds in the preview window,
+    including zero preview (lag). This is a scheduling model, not an extra
+    speed allowance or a substitute for scoring the actual SDK rollout.
+    """
+    cfg = nominal['configuration']
+    dt = cfg['dt']
+    tracker = execution['tracker']
+    horizon = tracker['tracking_horizon']
+    span = horizon * tracker['discretization_time']
+    q, r = tracker['q_longitudinal'][0], tracker['r_longitudinal'][0]
+    gain = span*q/(span*span*q+r)
+    fraction = dt/(dt+execution['motion_model']['accel_time_constant'])
+    cfg.update(steps=steps, response_model='two_stage_longitudinal_preview')
+    for name, extreme, sign in (('lower', min, -1.), ('upper', max, 1.)):
+        reference = nominal[name+'_v']
+        speed, acceleration = reference[0], nominal['initial_acceleration']
+        # Above the registered cap, free-road IDM approaches the cap
+        # asymptotically. The fastest jerk-limited brake is not an upper
+        # envelope of that reference. Only model inherited overspeed here.
+        if name == 'upper' and idm and speed > cfg['speed_cap']:
+            a, exponent = idm
+            reference = reference.copy()
+            for k in range(len(reference)-1):
+                v = reference[k]
+                if v <= cfg['speed_cap']:
+                    break
+                free = a*(1.-(v/cfg['speed_cap'])**exponent)
+                reference[k+1] = max(reference[k+1], v+dt*free)
+        speeds, distances, accelerations = [speed], [0.], []
+        distance = 0.
+        for k in range(steps):
+            target = extreme(reference[k:k+horizon+1])
+            stopping = max(speed, target) <= tracker['stopping_velocity']
+            command = (tracker['stopping_proportional_gain'] if stopping else gain)*(target-speed)
+            acceleration += fraction*(command-acceleration)
+            speed = max(0., speed+dt*acceleration)
+            bound = extreme(reference[k+1], speed)
+            distance += dt*extreme(speeds[-1], bound)
+            distances.append(max(0., distance+sign*cfg['progress_tolerance_m']))
+            accelerations.append((bound-speeds[-1])/dt)
+            speeds.append(bound)
+        nominal[name+'_s'] = distances
+        nominal[name+'_v'] = speeds
+        nominal[name+'_a'] = accelerations
+    return nominal
+
+
 @lru_cache(maxsize=128)
 def _clock_profile(encoded):
     values=json.loads(encoded)
-    return maneuver_timing(values['initial_speed'],values['initial_acceleration'],
+    execution = values.get('execution_profile')
+    steps = values['steps']
+    # The extra lookahead keeps every prefix invariant when querying a tail.
+    preview = execution['tracker']['tracking_horizon'] if execution else 0
+    profile = maneuver_timing(values['initial_speed'],values['initial_acceleration'],
         values['speed_cap'],values['minimum_speed'],values['dt'],values['max_acceleration'],
-        values['max_braking'],values['max_jerk'],steps=values['steps'],
+        values['max_braking'],values['max_jerk'],steps=steps+preview,
         progress_acceleration=values['progress_acceleration'],progress_jerk=values['progress_jerk'],
         progress_tolerance_m=values['progress_tolerance_m'])
+    if execution and profile['feasible']:
+        return _controller_band(profile, execution, steps, values.get('idm_response'))
+    return profile
+
+
+def _bound_execution_profile(raw, expected_hash, dt):
+    from .interplan_execution import validate_execution_profile
+    profile = validate_execution_profile(raw)
+    digest = hashlib.sha256(json.dumps(raw,sort_keys=True,allow_nan=False).encode('utf8')).hexdigest()
+    if digest != expected_hash or abs(profile['control_step_s']-dt)>1e-8:
+        raise ValueError('Traversal controller profile or control interval changed')
+    return raw
+
+
+def _base_idm(config):
+    pdm = config.get('pdm')
+    if not pdm:
+        return None
+    return [_number(pdm['dynamics_profiles']['D1'][0], 'IDM acceleration', positive=True),
+            _number(pdm['idm_exponent'], 'IDM exponent', positive=True)]
 
 
 def _make_timing_clock_bound(scene,registration,traversal_points,config,*,speed_cap,minimum_speed,
@@ -217,6 +294,12 @@ def _make_timing_clock_bound(scene,registration,traversal_points,config,*,speed_
     if duration>float(config.get('interplan',{}).get('temporary_oncoming_borrowing',{}).get('maximum_duration_s',18.)) or values['steps']>10000:
         raise ValueError('Frozen clock duration exceeds the configured maneuver window')
     execution_hash=scene.diagnostics.get('interplan_execution_model',{}).get('profile_sha256')
+    execution=scene.diagnostics.get('interplan_execution_model',{})
+    if (config.get('planner',{}).get('backend') in ('pdm','pdm_mpc')
+            and execution_hash is not None and 'profile' in execution):
+        values['execution_profile']=copy.deepcopy(
+            _bound_execution_profile(execution['profile'],execution_hash,dt))
+        values['idm_response']=_base_idm(config)
     if config.get('interplan',{}).get('require_execution_model') is True and not (
             isinstance(execution_hash,str) and len(execution_hash)==64 and all(c in '0123456789abcdef' for c in execution_hash.lower())):
         raise ValueError('Formal frozen traversal clock requires the bound official execution profile hash')
@@ -267,7 +350,8 @@ def validate_timing_clock(clock,registration=None,config=None):
     values=clock['parameters']
     names={'initial_speed','initial_acceleration','speed_cap','minimum_speed','dt','steps','max_acceleration',
         'max_braking','max_jerk','progress_acceleration','progress_jerk','progress_tolerance_m'}
-    if not isinstance(values,dict) or set(values)!=names or values.get('progress_tolerance_m')!=.25:
+    if (not isinstance(values,dict) or set(values) not in (names,names|{'execution_profile','idm_response'})
+            or values.get('progress_tolerance_m')!=.25):
         raise ValueError('Frozen traversal clock parameters changed')
     if type(values['steps']) is not int or values['steps']<1:raise ValueError('Invalid frozen clock sample count')
     for name in names-{'steps'}:_number(values[name],'clock '+name)
@@ -280,6 +364,15 @@ def validate_timing_clock(clock,registration=None,config=None):
     if values['minimum_speed']>values['speed_cap']:raise ValueError('Frozen clock floor exceeds cap')
     if values['steps']!=int(math.ceil(duration/values['dt'])) or _digest(values)!=clock['parameters_sha256']:
         raise ValueError('Frozen traversal clock parameter digest changed')
+    if 'execution_profile' in values:
+        _bound_execution_profile(values['execution_profile'],clock['execution_profile_sha256'],values['dt'])
+        idm=values['idm_response']
+        if idm is not None:
+            if not isinstance(idm,list) or len(idm)!=2:
+                raise ValueError('Invalid frozen IDM response')
+            for value in idm:_number(value,'IDM response',positive=True)
+        if config is not None and idm!=_base_idm(config):
+            raise ValueError('Frozen traversal IDM response changed')
     profile=_clock_profile(json.dumps(values,sort_keys=True,separators=(',',':'),allow_nan=False))
     if not profile['feasible'] or _digest(profile)!=clock['curve_sha256']:
         raise ValueError('Frozen traversal curve changed')

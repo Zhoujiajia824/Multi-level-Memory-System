@@ -7,11 +7,7 @@
       0.5,
       1
     ],
-    "base_offsets_m": [
-      -1,
-      0,
-      1
-    ],
+    "base_lateral_behaviors": ["CHANGE_LEFT", "KEEP_LANE", "CHANGE_RIGHT"],
     "speed_fractions": [
       0.2,
       0.4,

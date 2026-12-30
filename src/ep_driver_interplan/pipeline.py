@@ -427,6 +427,7 @@ class InterplanPipeline:
         prepared_predictions=None
         if self.hybrid:
             self.planner.borrow_selection = None
+            scene.diagnostics.pop('registered_path_mode', None)
         borrowing=getattr(self.planner,'borrowing',None)
         if borrowing is not None:
             tick=time.perf_counter()
@@ -455,12 +456,20 @@ class InterplanPipeline:
             scoped,predictions = self._planning_context(source_context,scene,predictor=self.predictor,
                                                         existing=prepared_predictions)
             from .hybrid.native import bind_road
+            from .hybrid.pdm_parameters import registered_path_mode
             scoped = bind_road(scoped, self.planner)
+            # Match _lane_choice without copying the planner's clock or extra hazard observations.
+            scoped.diagnostics['registered_path_mode'] = (
+                registered_path_mode(scoped) if self.planner.borrow_selection is not None else None)
             self.planner.annotate(scoped, predictions)
-            for key in ('maneuver_state','current_strategy','derived_stop_s','derived_wait_reason','executed_maneuver'):
+            for key in ('maneuver_state','current_strategy','derived_stop_s','derived_wait_reason',
+                        'executed_maneuver','registered_path_mode'):
                 scene.diagnostics[key] = copy.deepcopy(scoped.diagnostics.get(key))
             timings['prediction_s'] = time.perf_counter()-tick
         model_scene, scope = perception_scene(scene, self.config)
+        if self.hybrid and scene.diagnostics['registered_path_mode'] == 'timed':
+            # Resolve discrete speed profiles against the same capped speed as PDM.
+            model_scene = replace(model_scene, rules=dict(model_scene.rules, desired_speed=scoped.rules['desired_speed']))
         scene.diagnostics['goal_reference'] = self.reference_builder(
             model_scene, self.config, request_version=self.request_version)
         model_scene.diagnostics['goal_reference'] = copy.deepcopy(scene.diagnostics['goal_reference'])

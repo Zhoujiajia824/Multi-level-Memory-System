@@ -11,6 +11,7 @@ from shapely.errors import GEOSException
 from nine_grid.contracts import PlanResult, QualityReport
 from .local_reference import LocalReferenceManager
 from .pdm_planner import generate
+from .pdm_topology import BasePaths, base_paths, direction, LEFT, KEEP, RIGHT
 from .pdm_scoring import ScoreContext
 from .planner import Planner, _validate_prediction_input
 from nine_grid.planning_objects import planning_view
@@ -24,8 +25,7 @@ class BaseFrame:
     before: dict
     stop_s: float | None
     wait_reason: str | None
-    selection: object
-    lane_state: dict
+    selection: BasePaths
     scope: dict
     view: tuple
     rules: tuple
@@ -55,6 +55,45 @@ def _summary(plan, report):
                 ('progress','ttc','comfort','gates','progress_m','collision_actor_ids',
                  'first_collision_s','ttc_actor_ids','first_ttc_s','min_clearance_m')},
                 equivalent_parameters=d.get('equivalent_parameters', []))
+
+
+def _base_diagnostics(frame):
+    """Include aliases in the proposal ledger without scoring them twice."""
+    proposals = []
+    directions = {}
+    for behavior in (LEFT, KEEP, RIGHT):
+        paths = frame.selection
+        reason = paths.unavailable.get(behavior) or frame.context.error
+        directions[behavior] = dict(available=behavior in paths.choices,
+                                    rejection_reason=reason, count=0, unique_count=0)
+    for plan, report in zip(frame.plans, frame.reports):
+        data = plan.diagnostics
+        metrics = report.metrics
+        gates = metrics.get("gates", {})
+        for entry in (data, *data.get("base_aliases", ())):
+            theta = entry["pdm_parameters"]
+            behavior = entry["lateral_behavior"]
+            state = frame.selection.choices[behavior][1]
+            duplicate = entry is not data
+            directions[behavior]["count"] += 1
+            directions[behavior]["unique_count"] += int(not duplicate)
+            proposals.append(dict(
+                candidate_id=entry["candidate_id"], candidate_source="base_pdm", lateral_behavior=behavior,
+                source_lane_id=state["source_lane_id"], target_lane_id=entry["target_lane_id"],
+                reference_centerline=theta["centerline"], speed_fraction=theta["speed_fraction"],
+                desired_speed=entry.get("desired_speed", data["speed_target"]["values_mps"][0]),
+                following_parameters={k:theta[k] for k in ("headway_s","min_gap_m","leading_agent")},
+                dynamics_parameters={k:theta[k] for k in ("acceleration_mps2","deceleration_mps2")},
+                generation_status="duplicate" if duplicate else ("generated" if report.valid else "invalid_score"),
+                rejection_reason=None if report.valid else "; ".join(report.reasons),
+                duplicate_of=data["candidate_id"] if duplicate else None,
+                collision_score=gates.get("collision_free"), road_score=gates.get("on_road"),
+                direction_score=gates.get("correct_direction"), rule_score=gates.get("rules"),
+                right_pass_violation=metrics.get("right_pass_violation"),
+                progress_score=metrics.get("progress"), ttc_score=metrics.get("ttc"),
+                comfort_score=metrics.get("comfort"), total_score=report.score, selected=False))
+    return dict(base_directions=directions, base_candidates=sorted(proposals,key=lambda p:p["candidate_id"]),
+                base_candidate_count_before_dedup=len(proposals), base_candidate_count_after_dedup=len(frame.plans))
 
 
 def _representatives(rows):
@@ -114,10 +153,11 @@ class PDMPlanner(Planner):
         super().annotate(scene,predictions)
         scene.diagnostics['executed_maneuver']=deepcopy(self.last_motion)
 
-    def _lane_choice(self, scene, predictions, answer=None):
+    def _lane_choice(self, scene, predictions, answer):
         manager=LocalReferenceManager(self.config)
         manager.import_state(self.references.export_state())
-        choice=manager.select(scene,predictions,answer,hazard=bool(scene.rules.get('hazard_changed')))
+        choice=manager.select(scene,predictions,answer,hazard=bool(scene.rules.get('hazard_changed')),
+                              topology_only=answer is None)
         if self.borrow_selection is not None and ('borrow_timing' in scene.diagnostics
                                                   or scene.diagnostics.get('borrow_recovery')):
             stable = scene.diagnostics.get('stable_navigation_lane_id', scene.ego.lane_id)
@@ -135,23 +175,39 @@ class PDMPlanner(Planner):
         except ValueError:
             # 不让不完整预测进入IDM或伪装成空路。由同一评分上下文记录不可评分原因。
             ctx=ScoreContext(scene,predictions,self.config,None,self.previous,self.previous_time)
-            return BaseFrame(scene,predictions,before,None,None,None,before['local_reference'],
+            return BaseFrame(scene,predictions,before,None,None,BasePaths({}, {}),
                              dict(selected_ids=[],selected_count=0),(),([],{}),ctx,[],ctx.score_base([]),
                              0.,perf_counter()-start)
         stop,reason=self._stop_target(scene,predictions)
         scoped, paths, scope=planning_view(scene,predictions,self.config)
-        choice,state=self._lane_choice(scoped,paths)
+        registered = None
+        if self.borrow_selection is not None and ('borrow_timing' in scoped.diagnostics
+                                                  or scoped.diagnostics.get('borrow_recovery')):
+            registered = self._lane_choice(scoped, paths, None)
         facts=dict(scene.diagnostics,maneuver_state=before['local_reference'])
-        if state['selected_source']=='navigation_lane_change':
-            facts['required_lane_id']=state['target_lane_id']
         at=perf_counter()
         ctx=ScoreContext(replace(scene,diagnostics=facts),predictions,self.config,stop,
-                         self.previous,self.previous_time)
+                         self.previous,self.previous_time,defer_lane_facts=True)
+        if before['local_reference']['phase'] in ('initiate','hold') and ctx.previous_conflict():
+            scoped = replace(scoped, rules=dict(scoped.rules, hazard_changed=True))
         context_seconds=perf_counter()-at
+        choice = base_paths(scoped, self.config, before['local_reference'], registered=registered)
         plans=generate(scoped,paths,self.config,choice,stop) if not ctx.error else []
+        if not plans and not ctx.error and before['local_reference']['phase'] in ('initiate','hold'):
+            # A previously verified transition may have lost its downstream boundary.
+            # No controls have been rolled out in this case. Recover the actual lane only.
+            reset = dict(before['local_reference'], phase='cancel', action=None, return_lane_id=None,
+                         complete_since=None, started_at=None, last_cancelled_at=scene.time)
+            fallback = base_paths(scoped, self.config, reset)
+            if KEEP in fallback.choices:
+                choice.choices[KEEP] = fallback.choices[KEEP]
+                choice.unavailable.pop(KEEP, None)
+                plans = generate(scoped, paths, self.config, choice, stop)
         at=perf_counter()
+        if not ctx.error:
+            ctx.bind_paths(choice, predictions, self.config)
         reports=ctx.score_base(plans)
-        return BaseFrame(scene,predictions,before,stop,reason,choice,state,scope,(scoped,paths,scope),
+        return BaseFrame(scene,predictions,before,stop,reason,choice,scope,(scoped,paths,scope),
                          deepcopy((self.rule_evidence,self.rule_observation_scope)),
                          ctx,plans,reports,at-start-context_seconds,perf_counter()-at+context_seconds)
 
@@ -159,18 +215,7 @@ class PDMPlanner(Planner):
         base=self.base
         if plan.diagnostics['source']=='semantic_pdm':
             return semantic
-        lane=plan.diagnostics['target_lane_id']
-        if lane==base.lane_state['target_lane_id']:
-            return base.selection,base.lane_state
-        # 试探换道时，若留在源车道的候选获选，不把尚未执行的换道带入下一帧。
-        state=deepcopy(base.before['local_reference'])
-        state.update(phase='keep',source_lane_id=lane,target_lane_id=lane,action=None,
-                     complete_since=None,selected_source='navigation',started_at=None)
-        manager=LocalReferenceManager(self.config)
-        manager.import_state(state)
-        lanes={x.id:x for x in base.scene.lanes}
-        path=manager._continuation(base.scene,lanes[lane],lanes)
-        return manager._result(path,[],perf_counter(),'selected_keep'),state
+        return base.selection.choices[plan.diagnostics['lateral_behavior']]
 
     def solve(self, scene, predictions, answer=None, *, reuse_base=False):
         start=perf_counter()
@@ -236,10 +281,10 @@ class PDMPlanner(Planner):
                 fallback.elapsed['semantic_generation_s']=elapsed
                 fallback.plan.diagnostics['semantic_rejection']=f'{type(exc).__name__}: {exc}'
                 return fallback
-            known={p.controls.round(10).tobytes():p.diagnostics['candidate_id'] for p in plans}
+            known={(p.controls.tobytes(), p.states.tobytes()):p.diagnostics['candidate_id'] for p in plans}
             extra=[]
             for item in new:
-                key=item.controls.round(10).tobytes()
+                key=(item.controls.tobytes(), item.states.tobytes())
                 if key in known:
                     aliases[item.diagnostics['candidate_id']]=dict(id=known[key],
                                                                   parameters=item.diagnostics['pdm_parameters'])
@@ -265,6 +310,8 @@ class PDMPlanner(Planner):
                   pdm_selection=choice,score_timing=timer,aliases=aliases,candidates=summaries,
                   best_pdm_candidate_id=None,best_pdm_score=None,mpc_score=None,mpc_score_delta=None,
                   **_mpc_trigger(self.config['pdm'],None if i is None else reports[i].score))
+        diag.update(_base_diagnostics(b), selected_lateral_behavior=None, selected_target_lane_id=None,
+                    selected_speed_fraction=None, final_source=None)
         if i is None:
             errors=list(dict.fromkeys(msg for q in reports for msg in q.reasons))
             message=b.context.error or '；'.join(errors) or '无可执行PDM候选'
@@ -276,6 +323,13 @@ class PDMPlanner(Planner):
         pdm,qp=plans[i],reports[i]
         chosen,quality=pdm,qp
         selection,state=self._choice_for(pdm,semantic)
+        stop_s,wait_reason=b.stop_s,b.wait_reason
+        branch=pdm.diagnostics.get("branch_end_m")
+        if branch is not None:
+            # Only the selected longitudinal chain owns this endpoint.
+            line=b.context.route.initial+branch
+            if stop_s is None or line < stop_s:
+                stop_s,wait_reason=line,"navigation_branch_end"
         diag.update(best_pdm_candidate_id=pdm.diagnostics['candidate_id'],best_pdm_score=qp.score,
                     selected_pdm_parameters=pdm.diagnostics['pdm_parameters'],
                     pdm_target_lane_id=pdm.diagnostics['target_lane_id'],
@@ -289,8 +343,8 @@ class PDMPlanner(Planner):
                 trial=super().solve(scene,predictions,answer,pdm_seed=pdm,
                                     pdm_quality=qp.score,progress_reference=b.context.reference_m,
                                     progress_route=b.context.route,correct_wait=bool(qp.metrics.get('correct_wait')),
-                                    reference_choice=semantic or (selection,state),
-                                    prepared=(b.before,b.stop_s,b.wait_reason,intent,view))
+                                    reference_choice=(selection,state),
+                                    prepared=(b.before,stop_s,wait_reason,intent,view))
                 timer['refinement_s']=perf_counter()-at
                 md=trial.diagnostics
                 diag['mpc']={k:md.get(k) for k in ('optimizer_termination','solver_status','sqp_iterations',
@@ -349,6 +403,13 @@ class PDMPlanner(Planner):
                     candidate_count=len(summaries),valid_count=sum(q['valid'] for q in summaries))
         # 模型建议在下一帧可继续生成附加候选，实际动作由选中车道与控制确定。
         lane=self.references.state
+        origin=next((v for v in scene.lanes if v.id==lane['source_lane_id']), None)
+        diag.update(selected_lateral_behavior=direction(origin, lane['target_lane_id']),
+                    mpc_adopted=chosen is not pdm, selected_branch_end_m=branch,
+                    selected_target_lane_id=lane['target_lane_id'], final_source=source,
+                    selected_speed_fraction=pdm.diagnostics['pdm_parameters']['speed_fraction'])
+        for item in diag['base_candidates']:
+            item['selected'] = item['candidate_id'] == diag['selected_id']
         action=lane.get('action')
         motion='KEEP'
         lane.pop('executed_offset_m',None)
@@ -362,19 +423,21 @@ class PDMPlanner(Planner):
         speed=chosen.states[0,3]
         stopped=self.config['quality']['stopped_speed_mps']
         longitudinal=None
-        if b.stop_s is not None and chosen.states[-1,3]<stopped:
+        if stop_s is not None and chosen.states[-1,3]<stopped:
             longitudinal='WAITING' if speed<stopped else 'STOPPING'
         elif speed<stopped and chosen.states[-1,3]>=stopped:
             longitudinal='RESUMING'
         self.last_motion=dict(lateral=motion,longitudinal=longitudinal,target=lane['target_lane_id'],
                               original=lane['source_lane_id'],return_to=lane['return_lane_id'],source=source)
+        final_diag.update(lateral_behavior=diag["selected_lateral_behavior"],
+                          source_lane_id=lane['source_lane_id'], speed_fraction=diag["selected_speed_fraction"])
         final_diag.update(planner_backend=self.backend,final_source=source,final_score=quality.score,
                           executed_maneuver=self.last_motion,
                           execution_mode='minimum_risk_zero_score' if quality.score==0 else 'selected_trajectory',
                           semantic_enabled=answer is not None,semantic_rejection=reason,strategy=strategy,
                           requested_pair=list(pair) if answer else None,goal_events=deepcopy(self.goals.events),
-                          goal_state=self.goals.diagnostics(),stop_s=b.stop_s,wait_reason=b.wait_reason,
-                          must_wait=b.stop_s is not None,cold_start=cold_start,
+                          goal_state=self.goals.diagnostics(),stop_s=stop_s,wait_reason=wait_reason,
+                          must_wait=stop_s is not None,cold_start=cold_start,
                           deadline_missed=diag['mpc_status']=='timeout',planning_seconds=perf_counter()-start,pdm=diag)
         for key in ('registered_source_contract','execution_road_domain','interplan_borrowing_approach','navigation_budget',
                     'interplan_navigation'):

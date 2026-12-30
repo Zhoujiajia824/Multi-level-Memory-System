@@ -4,7 +4,10 @@ from __future__ import annotations
 from dataclasses import replace
 
 import numpy as np
+
 import shapely
+
+from .pdm_topology import right_pass_tracks, right_pass_violations
 
 from .comfort import comfort_channels
 from nine_grid.contracts import QualityReport
@@ -193,7 +196,7 @@ def _comfortable(x, chi, dt, cfg):
 class ScoreContext:
     """每帧仅允许建立一次进度分母，缓存环境，不缓存试算的动作和轨迹。"""
 
-    def __init__(self, scene, predictions, config, stop_s, previous_controls=None, previous_time=None):
+    def __init__(self, scene, predictions, config, stop_s, previous_controls=None, previous_time=None, *, defer_lane_facts=False):
         self.time, self.frame, self.version = scene.time, scene.frame_id, scene.version
         self.scene, self.config = scene, config
         self.execution = (config['interplan'].get('require_execution_model', False)
@@ -254,16 +257,56 @@ class ScoreContext:
             if line is not None and not np.isfinite(line):
                 raise ValueError("停车依据位置无效")
             self.stop_line = line
-            state = scene.diagnostics.get("maneuver_state", {})
-            target = scene.rules.get("required_lane_id") or scene.diagnostics.get("required_lane_id")
-            if not target and state.get("phase") in ("hold", "initiate"):
-                target = state.get("target_lane_id")
-            self.target = next((shapely.LineString(lane.center) for lane in scene.lanes if lane.id == target), None)
+            if not defer_lane_facts:
+                self._bind_lane_facts(scene, predictions, config)
         except (ValueError, TypeError, IndexError, KeyError, shapely.errors.GEOSException) as exc:
             self.error = str(exc)
 
     def _invalid(self, message):
         return QualityReport(self.frame, False, None, {}, False, False, [message], time=self.time)
+
+    def previous_conflict(self):
+        """Recheck only the time-aligned remainder against this frame's frozen objects."""
+        if self.error or self.overlap is None or not self.actors.ids:
+            return False
+        remaining = len(self.overlap)
+        padded = np.pad(self.overlap, ((0,self.n-remaining),(0,0)))
+        states = _integrate(self.initial, padded[None], self.dt, self.sub, self.ratio, self.rear)
+        corners = body_vertices(states[0], self.length, self.width)
+        hits, _ = self.actors.contacts(states, shapely.polygons(corners)[None],
+                                      self.length, self.width, clearance=True)
+        return bool(hits[:, :remaining*self.sub+1].any())
+
+    def bind_paths(self, paths, predictions, config):
+        """Bind only verified, actually generated navigation alternatives."""
+        if self._established:
+            raise RuntimeError("base score context is already frozen")
+        eligible = {state["target_lane_id"] for _, state in paths.choices.values()}
+        facts = dict(self.scene.diagnostics)
+        if paths.choices:
+            _, state = next(iter(paths.choices.values()))
+            facts['pdm_source_lane_id'] = state["source_lane_id"]
+            if state["selected_source"] == "registered_borrowing":
+                facts["maneuver_state"] = state
+        required = paths.required_lane_id or facts.get("required_lane_id")
+        if required in eligible:
+            facts["required_lane_id"] = required
+        else:
+            facts.pop("required_lane_id", None)
+        if facts.get("maneuver_state", {}).get("target_lane_id") not in eligible:
+            facts["maneuver_state"] = {}
+        rules = dict(self.scene.rules)
+        if rules.get("required_lane_id") not in eligible:
+            rules.pop("required_lane_id", None)
+        self._bind_lane_facts(replace(self.scene, diagnostics=facts, rules=rules), predictions, config)
+
+    def _bind_lane_facts(self, scene, predictions, config):
+        self.right_pass_tracks = right_pass_tracks(scene, predictions, config, self.sample_times)
+        state = scene.diagnostics.get("maneuver_state", {})
+        target = scene.rules.get("required_lane_id") or scene.diagnostics.get("required_lane_id")
+        if not target and state.get("phase") in ("hold", "initiate"):
+            target = state.get("target_lane_id")
+        self.target = next((shapely.LineString(lane.center) for lane in scene.lanes if lane.id == target), None)
 
     def score_base(self, plans):
         if self._established:
@@ -455,13 +498,14 @@ class ScoreContext:
         if self.target is not None:
             nav_error = shapely.distance(self.target, shapely.points(x[:, -1, :2]))
 
+        right_pass = right_pass_violations(self.right_pass_tracks, dense)
         result = []
         for i in range(batch):
             contact = collision[i].any(axis=1)
             ttc_hit = threats[i].any(axis=1)
             speed_ok = excess_speed[i].max() <= self.m["speed_numerical_tolerance_mps"]
             stop_ok = excess_stop[i] <= self.m["body_constraint_tolerance_m"]
-            rule_ok = bool(stop_ok and speed_ok and not crossing[i].any())
+            rule_ok = bool(stop_ok and speed_ok and not crossing[i].any() and right_pass[i] is None)
             gates = dict(collision_free=not contact.any(), on_road=not offroad[i].any(),
                          correct_direction=not wrong_way[i].any(), rules=rule_ok)
             severity = (offroad[i].mean() + crossing[i].mean() + wrong_way[i].mean()
@@ -471,7 +515,7 @@ class ScoreContext:
             wait_distance = (self.rules["stop_margin_m"] + self.m["follow_min_gap_m"]
                              + self.m["body_constraint_tolerance_m"])
             result.append(dict(
-                gates=gates, progress_m=float(progress[i]), ttc=float(not ttc_hit.any()), comfort=float(comfort[i]),
+                gates=gates, right_pass_violation=right_pass[i], progress_m=float(progress[i]), ttc=float(not ttc_hit.any()), comfort=float(comfort[i]),
                 evaluated_actor_ids=list(self.actors.ids),
                 collision_actor_ids=[self.actors.ids[j] for j in np.flatnonzero(collision[i].any(axis=0))],
                 collision_samples=int(contact.sum()),

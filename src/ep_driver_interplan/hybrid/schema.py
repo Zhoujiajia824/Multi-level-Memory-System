@@ -41,7 +41,8 @@ def decision_format(scene, config, role):
         ranges = dict(options['ranges'], lateral_offset_m=[min(offsets), max(offsets)],
                       speed_cap_mps=[0, max(lane['speed_cap_max_mps'] for lane in lanes)])
         for field, (lo, hi) in ranges.items():
-            params[field] = dict(type='number', minimum=lo, maximum=hi)
+            params[field] = (_choice([hi], 'number') if lo == hi
+                             else dict(type='number', minimum=lo, maximum=hi))
     else:
         for field in ('following_profile', 'speed_cap_profile', 'dynamics_profile'):
             params[field] = _choice(options[field])

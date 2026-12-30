@@ -712,7 +712,8 @@ class InterplanInputAdapter:
                 rank, key, residual, _ = item
                 entering = previous is not None and key in previous.successors
                 target = 1 if entering else 0
-                if (previous is None or rank[0] != 0 or (not entering and key != previous.id)
+                if (previous is None or previous.id != self.previous_lane_id
+                        or rank[0] != 0 or (not entering and key != previous.id)
                         or target >= len(active_order) or rank[2] != target
                         or best_rank[2] < len(active_order)
                         or max(residual, best_residual) > actor.width / 2
@@ -728,10 +729,27 @@ class InterplanInputAdapter:
                 if item[0][0] == best_rank[0] and item[0][3] <= best_rank[3] + .25
                 and angles[item[1]] <= angles[best_key] + .15
                 and (item[2] <= best_residual + .25 or shared_entrance(item))]
+            # At a shared connector seam, the previous *navigation* lane
+            # can already be one occurrence ahead of the physical polygon.
+            # At a merge, a closer inbound baseline may be unreachable
+            # from the observed lane. Require evidence on the current span.
+            retained = next((item for item in candidates if item[1] == self.previous_lane_id), None)
+            overlap = None
+            if (previous is not None and retained is not None and retained not in plausible and active_order
+                    and retained[0][0] == best_rank[0] == 0 and retained[0][2] == 0
+                    and best_rank[2] == len(active_order)
+                    and active_order[0] in self._connector_blocks
+                    and str(self.objects[best_key].get_roadblock_id()) in self._connector_blocks
+                    and max(retained[2], best_residual) <= actor.width / 2
+                    and angles[retained[1]] <= min(.35, angles[best_key] + .15)):
+                overlap = self._connector_overlap(actor, lanes, previous, best_key, angles)
+                if overlap is not None:
+                    plausible.append(retained)
             _, key, residual, arc = min(plausible or [geometric])
             self._failure_context["association_policy"] = dict(
                 geometry_first=True, topology_tie_score_tolerance=.25,
                 topology_tie_heading_tolerance_rad=.15,
+                connector_overlap=overlap,
                 geometric_best_lane_id=best_key, topological_tie_lane_ids=[item[1] for item in plausible])
         else:
             _, key, residual, arc = min(candidates)
@@ -740,6 +758,58 @@ class InterplanInputAdapter:
             self._failure_context["selected_roadblock_id"] = str(self.objects[key].get_roadblock_id())
         return key, dict(projection_residual_m=residual, lane_s_m=arc,
                          valid=True, source="actual_current_pose_native_map")
+
+    def _connector_overlap(self, ego, lanes, previous, other, angles):
+        """Disambiguate the existing ordered connector, never advance a cursor."""
+        lane = lanes[self.previous_lane_id]
+        observed = self._navigation_observation
+        if observed is None:
+            return None
+        face = Polygon(previous.polygon)
+        if not face.covers(Point(observed["position"])):
+            return None
+        if previous.id != lane.id:
+            # The previously verified connector started before its polygon.
+            # Both turns must come from that exact physical predecessor.
+            if (self.route_cursor == 0 or str(self.objects[previous.id].get_roadblock_id())
+                    != self.public_order[self.route_cursor - 1]
+                    or not self._continuous_successor(lanes, previous.id, lane.id)
+                    or not self._continuous_successor(lanes, previous.id, other)
+                    or angles[lane.id] >= angles[other]):
+                return None
+            face = face.union(Polygon(lane.polygon))
+            junction = "shared_entry_after_polygon_lag"
+        else:
+            # Both connectors must feed the very same next ordered lane.
+            if (self.route_cursor + 1 >= len(self.public_order)
+                    or not any(self._continuous_successor(lanes, lane.id, key)
+                               and self._continuous_successor(lanes, other, key)
+                               and str(self.objects[key].get_roadblock_id()) == self.public_order[self.route_cursor + 1]
+                               for key in lane.successors)):
+                return None
+            junction = "shared_exit"
+        span = self._observed_lane_span(ego, lane, face)
+        return dict(kind=junction, lane_id=lane.id, **span) if span is not None else None
+
+    def _observed_lane_span(self, ego, lane, face):
+        """Check forward motion on one baseline and native coverage of both spans."""
+        before = np.asarray(self._navigation_observation["position"])
+        line = LineString(lane.center)
+        start, r0, _ = project(lane.center, before)
+        finish, r1, tangent = project(lane.center, ego.position)
+        motion = self._observed_travel_bound(ego)
+        limit = motion["maximum_distance_m"]
+        if (motion["dt_s"] <= 0 or not line.is_simple or line.is_ring
+                or not 0 < start <= finish < line.length
+                or max(finish - start, np.linalg.norm(ego.position - before)) > limit
+                or max(r0, r1) > min(ego.width, lane.width) / 2
+                or abs(_wrap(ego.heading - tangent)) > .35):
+            return None
+        chord = LineString([before, ego.position]) if not np.array_equal(before, ego.position) else Point(before)
+        if not (covers_at_coordinate_precision(face, chord)
+                and covers_at_coordinate_precision(face, substring(line, start, finish))):
+            return None
+        return dict(previous_s_m=start, current_s_m=finish, observed_motion=motion)
 
     def _bind_mission_goal(self, lanes, groups):
         """Associate the supplied goal with its actual ordered public route.
@@ -888,29 +958,15 @@ class InterplanInputAdapter:
                 or not self._continuous_successor(lanes, physical.id, stable.id)):
             return ego
         before = np.asarray(self._navigation_observation["position"])
-        face = Polygon(physical.polygon)
-        line = LineString(stable.center)
-        start, r0, _ = project(stable.center, before)
-        finish, r1, tangent = project(stable.center, ego.position)
-        motion = self._observed_travel_bound(ego)
-        limit = motion["maximum_distance_m"]
-        if (not line.is_simple or line.is_ring or motion["dt_s"] <= 0
-                or not 0 < start <= finish < line.length or finish - start > limit
-                or np.linalg.norm(ego.position - before) > limit
-                or max(r0, r1) > min(ego.width, stable.width) / 2
-                or abs(_wrap(ego.heading - tangent)) > .35):
-            return ego
         physical_end = LineString(physical.center).length
         for point in (before, ego.position):
             if project(physical.center, point)[0] < physical_end - 1e-7:
                 return ego
-        chord = LineString([before, ego.position]) if not np.array_equal(before, ego.position) else Point(before)
-        if not (covers_at_coordinate_precision(face, chord)
-                and covers_at_coordinate_precision(face, substring(line, start, finish))):
+        span = self._observed_lane_span(ego, stable, Polygon(physical.polygon))
+        if span is None:
             return ego
         self._failure_context["retained_successor"] = dict(
-            physical_lane_id=physical.id, navigation_lane_id=stable.id,
-            previous_s_m=start, current_s_m=finish, observed_motion=motion)
+            physical_lane_id=physical.id, navigation_lane_id=stable.id, **span)
         return replace(ego, lane_id=stable.id)
 
     def _ordered_advance(self, ego, current, target_index, lanes, groups):

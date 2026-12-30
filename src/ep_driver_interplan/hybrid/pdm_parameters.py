@@ -88,6 +88,38 @@ def offset_limit(scene, lane):
     return max(0., float(lane.width - scene.ego.width) / 2.)
 
 
+def registered_path_mode(scene):
+    """规划视图持有时序，模型视图只接收本帧实际选路模式。"""
+    diagnostic = scene.diagnostics
+    if "registered_path_mode" in diagnostic:
+        return diagnostic["registered_path_mode"]
+    if "borrow_timing" in diagnostic:
+        return "timed"
+    return "recovery" if diagnostic.get("borrow_recovery") else None
+
+
+def through_allowed(scene):
+    borrow = scene.diagnostics.get("interplan_borrowing") or {}
+    return bool(registered_path_mode(scene) == "timed" and borrow.get("gap_accepted")
+                and borrow.get("normal_through_allowed") is not False
+                and not any(borrow.get(key) for key in ("early_return", "recovery_only", "aborted_before_obstacle")))
+
+
+def effective_permissions(scene, facts):
+    """注册路径已包含借出和归道，不能再叠加一次横向动作。"""
+    if not registered_path_mode(scene):
+        return facts
+    stable = scene.diagnostics.get("stable_navigation_lane_id", scene.ego.lane_id)
+    targets = {"T0": stable} if stable is not None and facts["targets"].get("T0") == stable else {}
+    facts = dict(facts, targets=targets)
+    # 已获准绕行的同一障碍不能单独维持停车。保留规则停车、新障碍和恢复阶段的依据。
+    borrow = scene.diagnostics.get("interplan_borrowing") or {}
+    if (through_allowed(scene) and facts["stop_basis"] == "blocker" and not scene.rules.get("must_wait")
+            and facts["stationary_blocker"] in borrow.get("obstacle_ids", ())):
+        facts["stop_basis"] = None
+    return facts
+
+
 def _desired_speed(scene, config):
     desired = scene.rules.get("desired_speed")
     if desired == 0 and scene.diagnostics.get('route_association', {}).get('goal_exit_pending_official_check'):
@@ -112,12 +144,17 @@ def default_parameters(scene, config, centerline="CURRENT"):
 def _legal_speed(scene, config, lane):
     limits = [value for value in (scene.rules.get("speed_limit"), lane.speed_limit)
               if value is not None and math.isfinite(value) and value > 0]
+    if registered_path_mode(scene) == "timed":
+        # bind_road已将借道限速合入本帧目标速度。
+        limits.append(_desired_speed(scene, config))
     return float(min(config["mpc"]["maximum_speed_mps"], min(limits) if limits else _desired_speed(scene, config)))
 
 
 def _centerlines(scene, facts, lateral):
     """编号绑定本次已许可的实际目标车道，不由生成器再执行一次向左/右查找。"""
     target = facts["targets"][lateral]
+    if registered_path_mode(scene):
+        return ["ROUTE"]
     if lateral == "T6":
         return ["RETURN"]
     if lateral in ("T1", "T4"):
@@ -146,9 +183,9 @@ def _lead_options(scene, config):
 def pdm_options(scene, reference, config, continuous=False):
     """提示词与实际解析共同使用冻结车道权限和配置。"""
     p = config["pdm"]
-    facts = reference["permissions"]
+    facts = effective_permissions(scene, reference["permissions"])
     lanes = {lane.id: lane for lane in scene.lanes}
-    actions = sorted({t for _, t in reference["allowed_pairs"]})
+    actions = sorted({t for _, t in reference["allowed_pairs"] if t in facts["targets"]})
     centers, by_lane = {}, {}
     for action in actions:
         target = facts["targets"][action]
@@ -156,7 +193,7 @@ def pdm_options(scene, reference, config, continuous=False):
             continue
         lane = lanes[target]
         centers[action] = _centerlines(scene, facts, action)
-        limit = offset_limit(scene, lane)
+        limit = 0. if registered_path_mode(scene) else offset_limit(scene, lane)
         if continuous:
             bound = math.floor(limit * 100 + 1e-9) / 100
             by_lane[target] = dict(lateral_offset_m=[-bound, bound],
@@ -208,6 +245,7 @@ def validate_live_pdm(scene, config, answer, facts=None):
         lane = manager._lane(scene, {lane.id: lane for lane in scene.lanes})
         facts = manager.permissions(scene, lane.id if lane else scene.ego.lane_id,
                                     scene.diagnostics.get("derived_stop_s"))
+    facts = effective_permissions(scene, facts)
     lateral = answer.lateral_strategy
     reason = rejection(config["strategy"]["compatibility_matrix"], answer.longitudinal_strategy, lateral, facts)
     if reason:
@@ -217,6 +255,8 @@ def validate_live_pdm(scene, config, answer, facts=None):
     if not lane or target != answer.target_lane_id or params["centerline"] not in _centerlines(scene, facts, lateral):
         raise ValueError("pdm_parameters.centerline 与动作、当前道路许可或目标车道不符")
     offset = params["lateral_offset_m"]
+    if registered_path_mode(scene) and offset != 0:
+        raise ValueError("注册路径的pdm_parameters.lateral_offset_m必须为0")
     if abs(offset) > offset_limit(scene, lane) + 1e-9 or abs(round(offset, 2) - offset) > 1e-9:
         raise ValueError("pdm_parameters.lateral_offset_m 超出车身可用横向范围或厘米精度")
     for field, limits in p["continuous_bounds"].items():

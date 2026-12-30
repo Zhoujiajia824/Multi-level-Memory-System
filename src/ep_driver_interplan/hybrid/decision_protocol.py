@@ -73,7 +73,10 @@ def normalize_model_output(data, *, protocol=PDM_OUTPUT_PROTOCOL_VERSION, contin
 
     supplied_goal = data["local_goal"]
     goal = None
-    if supplied_goal is not None or decision["longitudinal"]["action"] != "L5":
+    if decision["longitudinal"]["action"] == "L5":
+        if supplied_goal is not None:
+            raise ValueError("L5停车时local_goal必须为null")
+    else:
         _object(supplied_goal, ("delta_s_m","d_m","reason"), "local_goal")
         _text(supplied_goal["reason"], "local_goal.reason")
         goal = {key:supplied_goal[key] for key in ("delta_s_m","d_m")}

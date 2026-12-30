@@ -101,6 +101,7 @@ class PDMRuntime:
         other=None
         if redo:
             other=dict(first if decision['adopted'] else redo)
+            other.pop('base_candidates', None)  # already recorded with the executed winner
             other['candidates']=[r for r in other['candidates'] if r['source']!='base_pdm']
         writer.append('pdm_stages',dict(frame_id=scene.frame_id,sim_time=scene.time,
             planner_backend=primary['planner_backend'],regular_decision=answer.model_output if answer else None,
@@ -113,6 +114,8 @@ class PDMRuntime:
             **_mpc_fields(first),**_mpc_fields(redo,'reflection_'),
             reflection_score_delta=gain,other_stage=other,alternative_trajectories=alternatives,
             final_source=final.diagnostics.get('final_source'),final_score=final.diagnostics.get('final_score'),
+            **{k:final.diagnostics['pdm'][k] for k in ('base_directions','base_candidate_count_before_dedup',
+                'base_candidate_count_after_dedup','selected_lateral_behavior','selected_target_lane_id','selected_speed_fraction')},
             final_id=final_id,**{k:first[k] for k in ('base_candidate_count','semantic_candidate_count',
                 'resolved_pdm_parameters','best_pdm_candidate_id','best_pdm_score')}))
 

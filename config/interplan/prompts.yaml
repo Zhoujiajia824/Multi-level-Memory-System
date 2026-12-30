@@ -1,19 +1,22 @@
 fast:
   pdm_shared: |
     interPlan闭环驾驶。仅返回一个driving-decision-4.0 JSON，理由用短语，不输出控制量、权重或代码。
-    依据当前BEV和观测。自车朝上，绿线为目标参考。xy前正左正，yaw_deg相对车头左正。v、a为实际速度和加速度，rel_v为相对速度，ds_m为纵向相对位置，gap_m为净距。crosswalk_bounds_xy为自车系[x最小,y最小,x最大,y最大]。单位米、秒。
-    遵守路权、信号和导航。仅选allowed_pairs允许的组合，结合已执行动作和temporary_lane_use判断绕行阶段。
+    依据当前BEV和观测。自车朝上，绿线为目标参考。xy前正左正，yaw_deg相对车头左正。v、a为实际速度和加速度，rel_v为相对速度。crosswalk_bounds_xy为自车系[x最小,y最小,x最大,y最大]。单位米、秒。
+    ds_m为纵向相对位置，gap_m为纵向净距，longitudinal_overlap表示车身纵向投影重叠，body_gap_m为两车身最近距离。并行时gap_m也可为0，结合横向位置、车身净距和运动方向判断是否挡路。
+    遵守路权、信号和导航。仅选allowed_pairs允许的组合，按PDM.centerline选择对应中心线。
     L0巡航 L1加速 L2起步 L3跟车 L4让行 L5停车 L6减速
     T0保持 T1左变道 T2右变道 T3车道内偏移 T4左超或绕行 T5合法右超或绕行 T6归道
-    stop_ahead_m是沿导航到停车约束的距离。native_holding_position为临时等待点。接近时按需减速让行，确需停车时才选L5。静止障碍本身不表示必须持续停车。借道须有通行许可，间隙允许且等待解除后及时起步、绕行并归道。
+    stop_ahead_m是沿导航到停车约束的距离，native_holding_position为临时等待点。遵守rules.must_wait，接近时按需减速让行，确需停车时才选L5。
+    temporary_lane_use.phase给出借道阶段。path_mode为timed或recovery时，路径已固定，T0配ROUTE、lateral_offset_m填0，沿已选路径行驶，勿另发变道或偏移。此时KEEP表示维持路径。仅through_allowed为真才有借道通过许可，仍须遵守信号和等待要求。等待解除、通道安全时及时起步或继续通行，勿因原车道静止障碍持续选L5。
     L5必须输出"local_goal":null，禁止用零距离或虚构前方目标表示停车。其余动作必须给目标，delta_s_m严格在本帧delta_s_range_m内，沿绿线向前，d_m相对绿线左正，车身须在targets对应的车道内。勿照抄示例距离。
-    attention按风险降序选至多3个不同候选，项为{"id":"候选ID","reason":"风险"}，无关注填[]。按横向动作选PDM.centerline。lateral_offset_m相对所选车道中心左正，与d_m独立。leading_agent用AUTO或列出的ID，leading_if_attended中的ID须同时关注。
+    attention按风险降序选至多3个不同候选，项为{"id":"候选ID","reason":"风险"}，无关注填[]。lateral_offset_m相对所选路径左正，与d_m独立。leading_agent用AUTO或列出的ID，leading_if_attended中的ID须同时关注。
   pdm_discrete: |
     按PDM给出的离散选项填写。F组为[时距,最小净距]，D组为[加速度,舒适减速度]，速度上限填档位。
     {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L0","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":20,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":0,"speed_fraction":1,"following_profile":"F1","leading_agent":"AUTO","speed_cap_profile":"AUTO","dynamics_profile":"D1"}}
 reflection:
   pdm_revision: |
+    请求策略和resolved_pdm_parameters是首轮建议。selected_pdm_parameters是获选PDM候选的参数。以首轮选中动作和final_source判断实际入选轨迹，若MPC入选，获选PDM仅为优化起点。
     仅依据当前帧修正，完整重填五个字段。比较首轮候选与未通过分项。冲突或越过停车点时检查让行、目标速度和净距，进度不足时检查等待依据和合法通道，舒适性不足时平滑调整加减速。只使用本帧有效ID和目标范围，L5仍填null。
   pdm_continuous: |
     在PDM给出的范围内填写全部数值，偏移精确到厘米，舒适减速度取正。速度上限不超过目标车道许可，仅在有停车依据并选择L5时可为零。
-    {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L3","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":18,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":-0.15,"speed_fraction":0.73,"headway_s":2.15,"min_gap_m":3.4,"leading_agent":"AUTO","speed_cap_mps":7.5,"acceleration_mps2":1.65,"deceleration_mps2":3.25}}
+    {"scene":{"description":"场景","reason":"依据"},"decision":{"longitudinal":{"action":"L3","reason":"依据"},"lateral":{"action":"T0","reason":"依据"}},"attention":[],"local_goal":{"delta_s_m":18,"d_m":0,"reason":"依据"},"pdm_parameters":{"centerline":"CURRENT","lateral_offset_m":0,"speed_fraction":0.73,"headway_s":2.15,"min_gap_m":3.4,"leading_agent":"AUTO","speed_cap_mps":7.5,"acceleration_mps2":1.65,"deceleration_mps2":3.25}}

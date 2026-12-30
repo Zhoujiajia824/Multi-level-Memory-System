@@ -57,11 +57,10 @@ def validate(result):
             raise ValueError('pdm.'+key+' 维度错误')
         for value in values:
             _positive(value,'pdm.'+key)
-    offsets = pdm['base_offsets_m']
-    if (not isinstance(offsets, list) or not 1 <= len(offsets) <= 3 or 0 not in offsets
-            or any(type(v) not in (int,float) or v not in pdm['offsets_m'] for v in offsets)
-            or len(set(offsets)) != len(offsets)):
-        raise ValueError('基础偏移必须含中心线且最多三种合法偏移')
+    if pdm['base_lateral_behaviors'] != ["CHANGE_LEFT", "KEEP_LANE", "CHANGE_RIGHT"]:
+        raise ValueError("基础横向候选必须按真实车道拓扑生成左、保持、右三种行为")
+    if pdm["speed_fractions"] != [.2, .4, .6, .8, 1.]:
+        raise ValueError("每种合法基础行为必须使用完整的五个速度比例")
     r = pdm['refinement']
     if not isinstance(r,dict):
         raise ValueError('pdm.refinement 必须为对象')

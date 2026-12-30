@@ -6,65 +6,44 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import lfilter
 
 from nine_grid.geometry import clean_polyline, polyline_lengths, project_polyline, sample_polyline, wrap_angle
-from .local_reference import LocalReferenceManager
+from .pdm_topology import KEEP, LEFT, RIGHT
 from .pdm_parameters import offset_limit
 
 
 def path_choices(scene, config, selection, answer):
     """一条几何路径供同组速度提案共用。基础候选不读取模型答案。"""
+    if answer is None:
+        # When the actuators cannot move at all, an identical parked proposal
+        # must not initiate an unexecuted lane change.
+        for behavior in (KEEP, LEFT, RIGHT):
+            if behavior not in selection.choices:
+                continue
+            choice, state = selection.choices[behavior]
+            label = {LEFT:"LEFT", RIGHT:"RIGHT", KEEP:"CURRENT"}[behavior]
+            if state["action"] == "T6":
+                label = "RETURN"
+            elif behavior == KEEP and (len(scene.route_lane_ids)>1 or
+                                       state["selected_source"] == "registered_borrowing"):
+                label = "ROUTE"
+            yield state["target_lane_id"], label, 0., choice.road_center, behavior
+        return
     lanes = {lane.id:lane for lane in scene.lanes}
     info = selection.diagnostics
     target = lanes.get(info["target_lane_id"])
-    source = lanes.get(info["source_lane_id"])
     settings = config["pdm"]
     if info.get("reference_geometry") == "registered_borrowing":
-        if answer is None or (answer.target_lane_id == info["target_lane_id"]
+        if (answer.target_lane_id == info["target_lane_id"]
                               and answer.pdm_parameters["lateral_offset_m"] == 0):
-            yield info["target_lane_id"], "ROUTE", 0., selection.road_center
+            yield info["target_lane_id"], "ROUTE", 0., selection.road_center, None
         return
-    if answer is not None:
-        if target is None or answer.target_lane_id != target.id:
-            return
-        params = answer.pdm_parameters
-        center = params["lateral_offset_m"]
-        spacing = settings["sampling"]["reflection" if answer.source=="reflection" else "regular"][0]
-        for offset in (center, round(center-spacing, 8), round(center+spacing, 8)):
-            if abs(offset) <= offset_limit(scene, target)+1.e-8:
-                yield target.id, params["centerline"], offset, selection.road_center
+    if target is None or answer.target_lane_id != target.id:
         return
-
-    centerline = "CURRENT"
-    if source is not None and target is not None and source.id != target.id:
-        if info.get("action") == "T6":
-            centerline = "RETURN"
-        elif target.id in (source.left, source.right):
-            centerline = "LEFT" if target.id == source.left else "RIGHT"
-        else:
-            centerline = "ROUTE"
-    elif len(scene.route_lane_ids)>1:
-        centerline = "ROUTE"
-    target_id = target.id if target is not None else None
-    yield target_id, centerline, 0., selection.road_center
-    if target is None:
-        return
-    # 超车结束后，基础选道已确认原车道重新可用。归道是该动作的后半段，
-    # 沿用已开始换道的采样方式，否则直行总会多出少量纵向进度而无限推迟归道。
-    returning = (info.get("action")=="T6" and info.get("selected_source")=="base_keep_right"
-                 and not scene.rules.get("hazard_changed")
-                 and not any(c.get("front") or c.get("rear") for c in info.get("candidates",())
-                             if c.get("lane_id")==target_id))
-    hold_source = (source is not None and source.id != target.id and info["phase"] == "initiate"
-                   and not returning)
-    if hold_source:
-        # 尚未开始执行换道，保留当前车道的替代候选，避免一条提案独占车道决策。
-        keep = LocalReferenceManager(config)._continuation(scene, source, lanes)
-        yield source.id, "CURRENT", 0., keep
-    offsets = [o for o in settings["base_offsets_m"]
-               if o and abs(o) <= offset_limit(scene, target)+1.e-8]
-    if hold_source:
-        offsets.sort(key=lambda o: abs(o+project_polyline(scene.ego.position, selection.road_center)[1]))
-    for offset in offsets[:1 if hold_source else 2]:
-        yield target_id, centerline, offset, selection.road_center
+    params = answer.pdm_parameters
+    center = params["lateral_offset_m"]
+    spacing = settings["sampling"]["reflection" if answer.source=="reflection" else "regular"][0]
+    for offset in (center, round(center-spacing, 8), round(center+spacing, 8)):
+        if abs(offset) <= offset_limit(scene, target)+1.e-8:
+            yield target.id, params["centerline"], offset, selection.road_center, None
 
 
 def _tangents(path):
@@ -87,22 +66,26 @@ def _center_sample(scene, road, spacing, count):
     return xy, chi
 
 
-def build_path(scene, config, center_sample, offset, wheelbase, rear, limits_at, braking, transition=None):
+def transition_length(scene, config, distance, width):
+    p = config["pdm"]
+    scale = min(1., np.sqrt(abs(distance)/width))
+    return max(p["transition_min_m"], p["transition_time_s"]*np.linalg.norm(scene.ego.velocity)*scale)
+
+
+def build_path(scene, config, center_sample, offset, wheelbase, rear, limits_at, braking, transition=None, width=3.5):
     """从当前几何中心、车体朝向和已执行转角平滑过渡到目标车道。
 
     车道横偏相对所选中心线。模型冻结引导点的d坐标不叠加到横偏。
     五次Hermite权函数只生成此PDM提案，不是MPC跟踪走廊。
     """
     ego = scene.ego
-    cfg = config["pdm"]
     spacing = config["local_reference"]["sample_m"]
     xy, chi = center_sample
     s = np.arange(len(xy))*spacing
     normal = np.column_stack((-np.sin(chi), np.cos(chi)))
     shift = ego.position-xy[0]
     d = float(shift@normal[0])
-    v = np.linalg.norm(ego.velocity)
-    length = max(cfg["transition_min_m"], cfg["transition_time_s"]*v*min(1., np.sqrt(abs(d-offset)/3.5)))
+    length = transition_length(scene,config,d-offset,width)
     if transition is not None:
         length = min(length, float(transition))
     t = np.minimum(s / length, 1.)

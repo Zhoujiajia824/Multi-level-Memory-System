@@ -10,7 +10,8 @@ from nine_grid.contracts import PlanResult
 from .road import lane_speed_limits
 from nine_grid.geometry import project_polyline, sample_polyline
 from .pdm_parameters import default_parameters
-from .pdm_paths import build_path, path_choices, samples
+from .pdm_paths import build_path, path_choices, samples, transition_length
+from .pdm_topology import BasePaths, KEEP, base_paths, branch_end, transition_issue
 from .pdm_primitives import gain_table, idm_acceleration, limited_controls, lqr_control, propagate_batch
 from nine_grid.realtime_solver import bicycle_geometry
 
@@ -51,6 +52,38 @@ def _actor_stations(path, observed, step):
     return np.stack((along, across, half_l, half_w, np.maximum(v*cosine,0.)),axis=-1)
 
 
+def _body_gaps(ego, poses, tracks):
+    """同一车体轴上的纵向、左侧和右侧投影净距，正值表示分离。"""
+    x, y, heading, _, length, width = np.moveaxis(tracks, -1, 0)
+    dx, dy = x-poses[..., 0], y-poses[..., 1]
+    c, s = np.cos(poses[..., 2]), np.sin(poses[..., 2])
+    along = c*dx+s*dy
+    across = c*dy-s*dx
+    angle = heading-poses[..., 2]
+    a, b = np.abs(np.cos(angle)), np.abs(np.sin(angle))
+    # tracks保存半长、半宽，半长为零表示圆形行人。
+    half_l = ego.length/2.+np.where(length>0., a*length+b*width, width)
+    half_w = ego.width/2.+np.where(length>0., b*length+a*width, width)
+    return np.abs(along)-half_l, across-half_w, -across-half_w
+
+
+def _separated_alongside(ego, states, tracks, clearance, paths, rows, station, actor_s, step):
+    """仅排除实际并排、周车预测不切入且自车候选路径也不会转向对方的对象。"""
+    longitudinal, left, right = _body_gaps(ego, states, tracks)
+    on_left = np.all(left > clearance, axis=0)
+    separated = (longitudinal[0] < 0.) & (on_left | np.all(right > clearance, axis=0))
+    if np.any(separated):
+        # 在当前并排路段检查候选车身航向，覆盖双方外接圆半径之和。
+        arc = np.arange(paths.shape[1])*step
+        reach = np.hypot(ego.length, ego.width)/2.+np.hypot(tracks[0,:,4], tracks[0,:,5])+clearance
+        i, j = np.nonzero(separated[:,None] & (arc >= station[:,None]) & (arc <= (actor_s+reach)[:,None]))
+        poses = paths[rows[i], j][:, [0, 1, 3]]
+        longitudinal, left, right = _body_gaps(ego, poses, tracks[0,i])
+        conflict = (longitudinal <= clearance) & (np.where(on_left[i], left, right) <= clearance)
+        separated[i[conflict]] = False
+    return separated
+
+
 def _at(paths, rows, stations, step):
     key = np.clip(stations/step,0.,paths.shape[1]-1.)
     idx = np.minimum(key.astype(int), paths.shape[1]-2)
@@ -83,7 +116,7 @@ def _rollout(scene, config, paths, rows, fractions, params, actor_data, stop, wh
     gains = gain_table(wheelbase, rear, dt, m["maximum_speed_mps"], p["lqr_min_speed_mps"],
                        p["lqr_horizon_steps"],tuple(p["q_lateral"]),p["r_lateral"],
                        p["q_longitudinal"],p["r_longitudinal"])
-    ids, projected = actor_data
+    ids, projected, predicted = actor_data
     preference = ids.index(params["leading_agent"]) if params["leading_agent"] in ids else None
     clearance = config["risk"]["body_clearance_margin_m"]
     lead_ids = np.full((size,n), -1, int)
@@ -114,6 +147,13 @@ def _rollout(scene, config, paths, rows, fractions, params, actor_data, stop, wh
             overlap = (np.abs(lateral-d[:,None]) <= half_w+width[:,None]+clearance)
             ahead = overlap & (along>station[:,None])
             direct = np.where(ahead, along-half_l-(station+front)[:,None], np.inf)
+            # 弯道两次独立投影的法向不同，负净距可能来自实际并排的对象。
+            # 每个控制步重新检验，保留前方车距、预测切入及碰撞评价所用的全部对象。
+            trial, actor = np.nonzero(direct < 0.)
+            if len(trial):
+                side = _separated_alongside(ego, state[trial], predicted[k:, actor], clearance,
+                                            paths, rows[trial], station[trial], along[trial, actor], spacing)
+                direct[trial[side], actor[side]] = np.inf
             index = direct.argmin(axis=1)
             gap = direct[batch,index]
             lead_ids[:,k] = np.where(np.isfinite(gap), index, -1)
@@ -164,26 +204,42 @@ def generate(scene, predictions, config, selection, stop_s, answer=None):
         scene = replace(scene, rules=dict(scene.rules, speed_limit=mapped))
     limits_at = lane_speed_limits(scene,m["maximum_speed_mps"])
     fractions = _fractions(p,answer)
+    lanes = {l.id:l for l in scene.lanes}
+    if answer is None and not isinstance(selection, BasePaths):
+        from .local_reference import LocalReferenceManager
+        selection = base_paths(scene, config, LocalReferenceManager(config).export_state())
+    behaviors, ends = [], []
     paths, rows, proposed, samples_by_lane = [], [], [], {}
-    for lane, label, offset, road in path_choices(scene,config,selection,answer):
+    for lane, label, offset, road, behavior in path_choices(scene,config,selection,answer):
         if lane not in samples_by_lane:
             samples_by_lane[lane] = samples(scene,config,road)
         budget = scene.diagnostics.get('navigation_budget', {})
         transition = (budget.get('blend_m') if budget.get('reachable')
                       and budget.get('target_lane_id') == lane else None)
-        paths.append(build_path(scene,config,samples_by_lane[lane],offset,wheelbase,rear,
-                                limits_at,params["deceleration_mps2"],transition))
-        # At an actual route fork, straight cruising on the wrong branch
-        # gains a few cm over every lane change. Keep the in-lane yield
-        # alternative, and retain the full speed set if traffic needs it.
-        intent = scene.diagnostics.get("interplan_navigation", {})
-        info = selection.diagnostics
-        required = intent.get("next_lane_id")
-        preparing = (answer is None and required and info.get("selected_source") == "navigation_lane_change"
-                     and required == info["target_lane_id"] and lane != required
-                     and not any(c.get("front") or c.get("rear") for c in info.get("candidates", ())
-                                 if c.get("lane_id") == required))
-        for fraction in ([min(fractions)] if preparing else fractions):
+        center_sample = samples_by_lane[lane]
+        changing = behavior is not None and behavior != KEEP
+        # Only a full crossing changes the existing within-lane blending scale.
+        # The landing position always comes from the selected map centerline.
+        width = lanes[lane].width if changing else 3.5
+        path = build_path(scene,config,center_sample,offset,wheelbase,rear,limits_at,
+                          params["deceleration_mps2"],transition,width=width)
+        if changing:
+            xy, chi = center_sample
+            normal = [-np.sin(chi[0]), np.cos(chi[0])]
+            length = transition_length(scene, config, (ego.position-xy[0])@normal-offset, width)
+            if transition is not None:
+                length = min(length, float(transition))
+            reason = transition_issue(scene, config, selection, behavior, lanes, road, path, length)
+            if reason:
+                selection.unavailable[behavior] = reason
+                del selection.choices[behavior]
+                if lane == selection.required_lane_id:
+                    selection.required_lane_id = None
+                continue
+        paths.append(path)
+        ends.append(branch_end(scene,config,lane,road))
+        for fraction in fractions:
+            behaviors.append(behavior)
             rows.append(len(paths)-1)
             proposed.append((lane,dict(params,centerline=label,lateral_offset_m=float(offset),
                                        speed_fraction=float(fraction))))
@@ -196,21 +252,29 @@ def generate(scene, predictions, config, selection, stop_s, answer=None):
         line = sample_polyline(scene.route,stop_s)
         origin = project_polyline(ego.position,scene.route,scene.diagnostics.get("route_s"),ego.heading)[0]
         stop = np.array([project_polyline(line,path[:,:2],stop_s-origin)[0] for path in paths])
+    if any(end is not None for end in ends):
+        stops = np.array([np.inf if end is None else end for end in ends])
+        stop = stops if stop is None else np.minimum(stop, stops)
     target_fractions = np.array([theta["speed_fraction"] for _,theta in proposed])
     states, controls, targets, gaps, leads = _rollout(
-        scene,config,np.stack(paths),np.asarray(rows),target_fractions,params,(ids,actors),stop,wheelbase,rear)
+        scene,config,np.stack(paths),np.asarray(rows),target_fractions,params,(ids,actors,predicted),stop,wheelbase,rear)
     prefix = "base" if answer is None else ("reflection" if answer.source=="reflection" else "semantic")
     output, seen = [], {}
     for i,(lane,theta) in enumerate(proposed):
         # 从同一状态出发，完全相同的控制必然得到同一轨迹。保留参数别名便于追溯。
-        identity = controls[i].round(10).tobytes()
+        identity = (controls[i].tobytes(), states[i].tobytes())
         if identity in seen:
             seen[identity].diagnostics.setdefault("equivalent_parameters",[]).append(theta)
+            if answer is None:
+                seen[identity].diagnostics.setdefault("base_aliases", []).append(dict(
+                    candidate_id=f"{prefix}_{i:02d}", target_lane_id=lane, lateral_behavior=behaviors[i],
+                    pdm_parameters=theta, desired_speed=float(targets[i,0])))
             continue
         lead = [ids[j] if j>=0 else ("stop_line" if j==-2 else None) for j in leads[i]]
         diagnostics = dict(candidate_id=f"{prefix}_{i:02d}",
                            source="base_pdm" if answer is None else "semantic_pdm",
-                           pdm_parameters=theta, target_lane_id=lane, lateral_offset_m=theta["lateral_offset_m"],
+                           branch_end_m=ends[rows[i]], lateral_behavior=behaviors[i], pdm_parameters=theta,
+                           target_lane_id=lane, lateral_offset_m=theta["lateral_offset_m"],
                            speed_target={"values_mps":targets[i].tolist()},
                            following=dict(lead_ids=lead,initial_net_gap_m=float(gaps[i,0]) if np.isfinite(gaps[i,0]) else None,
                                           net_gap_m=[float(g) if np.isfinite(g) else None for g in gaps[i]]))

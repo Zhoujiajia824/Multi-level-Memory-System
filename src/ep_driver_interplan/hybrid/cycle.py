@@ -23,9 +23,9 @@ def save_comparison(scene, stages, final, filename):
         for candidate in stage.candidates:
             base = candidate.diagnostics['source'] == 'base_pdm'
             if not index or not base:
-                trace(candidate, '#adb5bd' if base else '#89cdfa', 1)
-        trace(stage.winner, '#8538cd' if index else '#0062c7', 3)
-        trace(stage.optimized, '#b344cb' if index else '#ff8811', 3)
+                color = {'CHANGE_LEFT': '#2462dd', 'CHANGE_RIGHT': '#ff8d19'}.get(
+                    candidate.diagnostics.get('lateral_behavior'), '#adb5bd')
+                trace(candidate, color if base else '#923bcc', 1)
     trace(final, '#109344', 4)
     goal = final.diagnostics.get('goal_state', {}).get('active_goal')
     if goal and goal.get('world_goal') is not None:

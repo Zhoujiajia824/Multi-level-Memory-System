@@ -259,6 +259,23 @@ class LocalReferenceManager:
         return (not self._navigation_compatible(scene,source,source,lanes)
                 and self._navigation_compatible(scene,source,target,lanes))
 
+    def _keep_right_compatible(self, scene, source, target):
+        """无收益归右不能增加导航换道次数，也不能在下个路口前被迫折返。"""
+        intent = scene.diagnostics.get("interplan_navigation", {})
+        if intent.get("source_lane_id") != source.id:
+            return True
+        changes = intent.get("candidate_remaining_lane_changes", {})
+        remaining = intent.get("remaining_lane_changes")
+        if remaining is not None and (changes.get(target.id) is None or changes[target.id] > remaining):
+            return False
+        order = intent.get("ordered_roadblock_ids", ())
+        if len(order) < 2:
+            return True
+        # 可经横向边到达终点的车道也会出现在 lane_continuations 中，
+        # 但单独一条本路段车道不能证明它能纵向接入导航指定的下一路段。
+        chain = intent.get("lane_continuations", {}).get(target.id, ())
+        return any(self._segment(lane_id) == order[1] for lane_id in chain[1:])
+
     def _right_overtake_reason(self, scene, source, target, lanes, traffic=None):
         """限制绕过慢前车的右侧超车，不把普通右变道或归右一并禁止。"""
         if (target.id != source.right or scene.rules.get('allow_right_overtake', self.p['allow_right_overtake'])
@@ -413,7 +430,7 @@ class LocalReferenceManager:
                      stop_s=stop)
         return facts
 
-    def select(self, scene, predictions, answer=None, *, hazard=False):
+    def select(self, scene, predictions, answer=None, *, hazard=False, topology_only=False):
         started = perf_counter()
         lanes = {lane.id: lane for lane in scene.lanes}
         current = self._lane(scene, lanes) if lanes else None
@@ -471,11 +488,11 @@ class LocalReferenceManager:
                 else:
                     self.state["complete_since"] = None
                 _, source_d, _ = project_polyline(scene.ego.position, source.center)
-                traffic = self._traffic(scene, predictions, target)
+                traffic = None if topology_only else self._traffic(scene, predictions, target)
                 # 仅在尚未离开原车道中心附近时取消；已跨出的车体不能突然被拉回。
                 keep_origin = (answer is not None and answer.target_lane_id==source.id
                                and answer.lateral_strategy in ("T0","T3") and self._at_origin(scene,source,self.state))
-                if (not complete and abs(source_d)<=self.p["abort_lateral_m"] and
+                if (not topology_only and not complete and abs(source_d)<=self.p["abort_lateral_m"] and
                         (keep_origin or hazard or (self.state["selected_source"] != "semantic"
                                                    and traffic["rejection"] is not None))):
                     self.state["phase"] = "cancel"
@@ -517,6 +534,12 @@ class LocalReferenceManager:
             return self._result(self._continuation(scene,target,lanes), candidates, started, event)
         same_road=any(self._segment(current.id)==self._segment(key) for key in scene.route_lane_ids)
         path=self._continuation(scene,current,lanes) if same_road else scene.route
+        if topology_only:
+            # PDM仅复用已执行动作的观测、完结及跨路段迁移。新动作在批评分后提交。
+            self.state.update(phase="keep", source_lane_id=current.id, target_lane_id=current.id,
+                              action=None, selected_source="navigation", complete_since=None,
+                              started_at=None)
+            return self._result(path, [], started, event)
         selected = current
         chosen_source = "navigation"
         can_change = (self.state["last_completed_at"] is None
@@ -547,7 +570,8 @@ class LocalReferenceManager:
                 gain = traffic["estimated_speed_mps"]-own_traffic["estimated_speed_mps"]
                 # 无收益的返回不应被“超车收益”门槛卡住。安全等效时允许归右，
                 # 无须先有左变道历史；但不能覆盖导航必需或更好的合法超车候选。
-                keep_right = key == current.right and gain >= -1e-9
+                right_available = key == current.right and gain >= -1e-9
+                keep_right = right_available and self._keep_right_compatible(scene, current, lane)
                 priority = (3 if navigation_required else 2 if gain > self.p['minimum_gain_mps']+1e-9
                             else 1 if keep_right else 0)
                 item = {"lane_id": key, "source": "base", **traffic, "gain_mps": float(gain),
@@ -562,7 +586,8 @@ class LocalReferenceManager:
                     chosen_source = ("navigation_lane_change" if navigation_required else
                                      "base_keep_right" if priority == 1 else "base_lane_change")
                 elif item["rejection"] is None and priority == 0:
-                    item["rejection"] = "换道收益不足"
+                    item["rejection"] = ("归右增加导航换道或无法直连下一路段"
+                                         if right_available and not keep_right else "换道收益不足")
                 candidates.append(item)
             self.state["candidate_diagnostics"] = deepcopy(candidates)
         elif can_change:

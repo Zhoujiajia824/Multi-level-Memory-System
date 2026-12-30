@@ -11,7 +11,8 @@ from nine_grid.contracts import plain
 from .decision_protocol import ModelAnswer, PDM_OUTPUT_PROTOCOL_VERSION, output_protocol
 from nine_grid.geometry import world_to_ego, wrap_angle
 from .decision_protocol import normalize_model_output
-from .pdm_parameters import continuous_mode, pdm_options, resolve_parameters, validate_live_pdm
+from .pdm_parameters import (continuous_mode, effective_permissions, pdm_options,
+                             registered_path_mode, resolve_parameters, through_allowed, validate_live_pdm)
 from nine_grid.object_scope import scope_scene
 from nine_grid.perception_scope import perception_scene
 
@@ -157,7 +158,8 @@ def parse_answer(raw,scene,source='fast',max_characters=6000,reference=None,conf
     manager = LocalReferenceManager(cfg)
     if 'maneuver_state' in scene.diagnostics:
         manager.import_state(scene.diagnostics['maneuver_state'])
-    facts = manager.permissions(scene, reference['source_lane_id'], scene.diagnostics.get('derived_stop_s'))
+    facts = effective_permissions(scene, manager.permissions(
+        scene, reference['source_lane_id'], scene.diagnostics.get('derived_stop_s')))
     reason = rejection(cfg['strategy']['compatibility_matrix'], longitudinal, lateral, facts)
     if reason or [longitudinal,lateral] not in reference['allowed_pairs']:
         raise ValueError(f"{longitudinal}/{lateral}拒绝：{reason or '不在本次允许组合内'}")
@@ -231,7 +233,8 @@ def _pdm_actor(actor, scene, scope):
         memberships = scope["objects"][actor.id].get("memberships", {})
         if memberships:
             match = min(memberships.values(), key=lambda item:abs(item["delta_s_m"]))
-            row.update(ds_m=match["delta_s_m"], gap_m=match["longitudinal_gap_m"])
+            row.update(ds_m=match["delta_s_m"], gap_m=match["longitudinal_gap_m"],
+                       longitudinal_overlap=match.get("body_longitudinal_overlap"), body_gap_m=match.get("side_gap_m"))
     previous = next((h for h in reversed(actor.history)
                      if h.get("observed") and h.get("time", scene.time) < scene.time and "velocity" in h), None)
     if previous:
@@ -264,10 +267,14 @@ def scene_text(scene, representations, config=None, source="fast"):
         intent = scene.diagnostics.get("interplan_navigation", {})
         data["规划参考"]["mission"] = {k:intent[k] for k in (
             "next_direction","next_lane_id","goal_lane_id","remaining_lane_changes") if k in intent}
-        borrow = scene.diagnostics.get("interplan_borrowing") or {}
-        if borrow:
-            data["规划参考"]["temporary_lane_use"] = {k:borrow.get(k) for k in
-                ("phase","gap_accepted","already_committed","speed_cap_mps")}
+        borrow = (scene.diagnostics.get("interplan_borrowing")
+                  or scene.diagnostics.get("interplan_borrowing_approach") or {})
+        mode = registered_path_mode(scene)
+        if borrow or mode:
+            temporary = {k:borrow.get(k) for k in
+                         ("phase","side","gap_accepted","already_committed","speed_cap_mps")}
+            temporary.update(path_mode=mode, through_allowed=through_allowed(scene))
+            data["规划参考"]["temporary_lane_use"] = temporary
     if scene.diagnostics.get("observation_policy") == "range_limited_ground_truth_no_occlusion-1.0":
         data["观测"] = "范围真值，未判遮挡"
     return _compact_json(data)
@@ -337,7 +344,6 @@ def _revision_summary(task):
     diagnostic = task.plan.diagnostics
     pdm = diagnostic.get("pdm") or {}
     optimization = pdm.get("mpc") or diagnostic
-    strategy = diagnostic.get("strategy") or {}
     goal = optimization.get("goal_evaluation") or {}
     metrics = task.quality.metrics
     margins = optimization.get("constraint_minima") or {}
@@ -351,7 +357,8 @@ def _revision_summary(task):
         "原因": task.errors, "q": task.quality.score,
         "分项": {k:metrics.get(k) for k in ("progress", "ttc", "comfort")},
         "未通过": [k for k,v in metrics.get("gates", {}).items() if not v],
-        "实际策略": {k:strategy.get(k) for k in ("longitudinal", "lateral")},
+        "请求策略": diagnostic.get("requested_pair"),
+        "首轮选中动作": diagnostic.get("executed_maneuver"),
         "语义拒绝": diagnostic.get("semantic_rejection"),
         "目标": {k:goal.get(k) for k in ("crossed", "es_m", "ed_m")},
         "非零代价": {k:v for k,v in (optimization.get("cost_terms") or {}).items() if v and round(v, 4)},
@@ -360,7 +367,8 @@ def _revision_summary(task):
         "求解": optimization.get("optimizer_termination"), "等待": diagnostic.get("wait_reason")}
     if pdm:
         result["PDM"] = {k:pdm.get(k) for k in (
-            "resolved_pdm_parameters", "best_pdm_candidate_id", "best_pdm_score", "semantic_lane_disagreement",
+            "resolved_pdm_parameters", "selected_pdm_parameters", "pdm_target_lane_id",
+            "best_pdm_candidate_id", "best_pdm_score", "semantic_lane_disagreement",
             "mpc_triggered", "mpc_trigger_reason", "mpc_status", "mpc_score", "mpc_score_delta", "selected_id")}
         result["PDM"].update(regular_best_score=pdm.get("stage_score", task.quality.score),
                              final_source=diagnostic.get("final_source"))

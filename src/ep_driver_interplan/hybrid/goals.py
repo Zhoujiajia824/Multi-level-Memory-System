@@ -10,6 +10,7 @@ from shapely.geometry import Point, Polygon, LineString
 from nine_grid.geometry import (clean_polyline, polyline_lengths, project_polyline,
                        sample_polyline, rectangle_corners, world_to_ego, wrap_angle)
 from .lane_potential import LanePotentialGeometry
+from .pdm_parameters import effective_permissions
 from .strategy import defaults, allowed_pairs
 
 DEFAULTS = defaults()["local_goal"]
@@ -76,7 +77,8 @@ def build_goal_reference(scene, config=None, request_version=0):
     manager = LocalReferenceManager(config or {})
     if 'maneuver_state' in scene.diagnostics:
         manager.import_state(scene.diagnostics['maneuver_state'])
-    facts = manager.permissions(scene, source_lane, scene.diagnostics.get('derived_stop_s'))
+    facts = effective_permissions(scene, manager.permissions(
+        scene, source_lane, scene.diagnostics.get('derived_stop_s')))
     matrix = (config or {}).get('strategy',defaults()['strategy'])['compatibility_matrix']
     chart = LanePotentialGeometry(reference, scene.drivable)
     pos = chart.project(scene.ego.position, anchors=chart.chart_arc_from_polyline_s(s), require_domain=False)
@@ -181,8 +183,7 @@ def goal_reference_context(scene, reference):
         rules["stop_ahead_m"] = facts["stop_s"] - route_s
         if scene.diagnostics.get("derived_wait_reason"):
             rules["wait_reason"] = scene.diagnostics["derived_wait_reason"]
-    if scene.rules.get("must_wait") or facts.get("stop_s") is not None:
-        rules["must_wait"] = True
+    rules["must_wait"] = bool(scene.rules.get("must_wait") or facts.get("stop_s") is not None)
     return dict(ego_d_m=reference["d_ego_m"],
                 delta_s_range_m=interval,
                 lanes=lanes, allowed_pairs=grouped, targets=targets, maneuver=state,
