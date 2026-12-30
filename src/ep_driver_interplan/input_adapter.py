@@ -704,9 +704,30 @@ class InterplanInputAdapter:
             geometric = min(candidates, key=lambda item: (item[0][0], item[0][3], item[1]))
             best_rank, best_key, best_residual, _ = geometric
             angles = {row["lane_id"]: row["heading_error_rad"] for row in evidence}
+            # At a junction several turn connectors can share an entrance
+            # and cover the same pose. Within the original combined tie
+            # tolerance, a better heading match may compensate for lateral
+            # error only while both baselines still run under the ego body.
+            def shared_entrance(item):
+                rank, key, residual, _ = item
+                entering = previous is not None and key in previous.successors
+                target = 1 if entering else 0
+                if (previous is None or rank[0] != 0 or (not entering and key != previous.id)
+                        or target >= len(active_order) or rank[2] != target
+                        or best_rank[2] < len(active_order)
+                        or max(residual, best_residual) > actor.width / 2
+                        or angles[key] > min(.35, angles[best_key])
+                        or active_order[target] not in self._connector_blocks
+                        or str(self.objects[best_key].get_roadblock_id()) not in self._connector_blocks):
+                    return False
+                return any(self._continuous_successor(lanes, source.id, key)
+                           and self._continuous_successor(lanes, source.id, best_key)
+                           for source in ([previous] if entering else lanes.values()))
+
             plausible = [item for item in candidates
                 if item[0][0] == best_rank[0] and item[0][3] <= best_rank[3] + .25
-                and item[2] <= best_residual + .25 and angles[item[1]] <= angles[best_key] + .15]
+                and angles[item[1]] <= angles[best_key] + .15
+                and (item[2] <= best_residual + .25 or shared_entrance(item))]
             _, key, residual, arc = min(plausible or [geometric])
             self._failure_context["association_policy"] = dict(
                 geometry_first=True, topology_tie_score_tolerance=.25,
@@ -838,6 +859,60 @@ class InterplanInputAdapter:
                 return found, join
         return None
 
+    def _observed_travel_bound(self, ego):
+        observed = self._navigation_observation
+        dt = float(self._failure_context["time"] - observed["time"])
+        initial_speed = float(np.linalg.norm(observed["velocity"]))
+        current_speed = float(np.linalg.norm(ego.velocity))
+        acceleration = float(self.config.get("mpc", {}).get("acceleration_max_mps2", 3.))
+        # One allowance over the entire transition, never per native segment.
+        tolerance = 2.
+        upper = max(initial_speed, current_speed) * dt + .5 * acceleration * dt ** 2 + tolerance
+        return dict(dt_s=dt, previous_speed_mps=initial_speed, current_speed_mps=current_speed,
+                    acceleration_max_mps2=acceleration, geometry_allowance_m=tolerance,
+                    maximum_distance_m=upper, allowance_policy="one_global_2m_allowance_not_per_segment")
+
+    def _navigation_after_return(self, ego, lanes):
+        """Retain an observed successor baseline while its predecessor polygon lags.
+
+        A registered return can finish after crossing the baseline seam, before
+        crossing the polygon seam. Keep the physical association unchanged. Only
+        the same two consecutive native lanes can support the existing cursor.
+        """
+        physical = lanes[ego.lane_id]
+        stable = lanes.get(self.previous_lane_id)
+        if (stable is None or stable.id == physical.id or self._navigation_observation is None
+                or self.previous_physical_lane_id != physical.id or self.route_cursor == 0
+                or str(self.objects[physical.id].get_roadblock_id()) != self.public_order[self.route_cursor - 1]
+                or str(self.objects[stable.id].get_roadblock_id()) != self.public_order[self.route_cursor]
+                or not self._continuous_successor(lanes, physical.id, stable.id)):
+            return ego
+        before = np.asarray(self._navigation_observation["position"])
+        face = Polygon(physical.polygon)
+        line = LineString(stable.center)
+        start, r0, _ = project(stable.center, before)
+        finish, r1, tangent = project(stable.center, ego.position)
+        motion = self._observed_travel_bound(ego)
+        limit = motion["maximum_distance_m"]
+        if (not line.is_simple or line.is_ring or motion["dt_s"] <= 0
+                or not 0 < start <= finish < line.length or finish - start > limit
+                or np.linalg.norm(ego.position - before) > limit
+                or max(r0, r1) > min(ego.width, stable.width) / 2
+                or abs(_wrap(ego.heading - tangent)) > .35):
+            return ego
+        physical_end = LineString(physical.center).length
+        for point in (before, ego.position):
+            if project(physical.center, point)[0] < physical_end - 1e-7:
+                return ego
+        chord = LineString([before, ego.position]) if not np.array_equal(before, ego.position) else Point(before)
+        if not (covers_at_coordinate_precision(face, chord)
+                and covers_at_coordinate_precision(face, substring(line, start, finish))):
+            return ego
+        self._failure_context["retained_successor"] = dict(
+            physical_lane_id=physical.id, navigation_lane_id=stable.id,
+            previous_s_m=start, current_s_m=finish, observed_motion=motion)
+        return replace(ego, lane_id=stable.id)
+
     def _ordered_advance(self, ego, current, target_index, lanes, groups):
         """Verify an observed transition before advancing a public occurrence.
 
@@ -857,20 +932,14 @@ class InterplanInputAdapter:
             if observed is None:
                 evidence["motion_check"] = "no_previous_snapshot_anchor_for_direct_adapter_call"
                 return True
-            dt = float(self._failure_context["time"] - observed["time"])
+            motion = self._observed_travel_bound(ego)
+            dt, upper = motion["dt_s"], motion["maximum_distance_m"]
             previous_s, previous_residual, _ = project(lanes[path[0]].center, np.asarray(observed["position"]))
             current_s, _, _ = project(lanes[path[-1]].center, ego.position)
             distance = float(LineString(lanes[path[0]].center).length) - previous_s + current_s
             distance += sum(float(LineString(lanes[key].center).length) for key in path[1:-1])
             distance += sum(float(np.linalg.norm(lanes[a].center[-1] - lanes[b].center[0]))
                             for a, b in zip(path, path[1:]))
-            initial_speed = float(np.linalg.norm(observed["velocity"]))
-            current_speed = float(np.linalg.norm(ego.velocity))
-            acceleration = float(self.config.get("mpc", {}).get("acceleration_max_mps2", 3.))
-            # One bounded allowance for the entire observed transition, not a
-            # fresh tolerance on every native segment of a long return path.
-            tolerance = 2.
-            upper = max(initial_speed, current_speed) * dt + .5 * acceleration * dt ** 2 + tolerance
             endpoint_distance = distance
             prefix_bridge = None
             overlap_bridge = None
@@ -906,19 +975,19 @@ class InterplanInputAdapter:
                     and Polygon(first.polygon).covers(Point(before))
                     and Polygon(last.polygon).covers(Point(ego.position))
                     and abs(_wrap(ego.heading-prefix_heading))<=.35)
-                # The same early polygon handoff can occur close enough to
-                # the successor baseline that the older far-prefix test is
-                # false. Both observations must then remain on the verified
-                # predecessor's local arc, not its still-untravelled tail.
-                near_prefix_case=bool(target_index == self.route_cursor+1
+                # On a curved entry the successor's tangent can be several
+                # metres ahead. Check the tangent at the observed position
+                # on the continuous predecessor arc, with full span coverage.
+                curved_prefix = prefix_residual > last.width/2+.3
+                handoff_heading = math.atan2(end_tangent[1], end_tangent[0]) if curved_prefix else ego.heading
+                predecessor_case=bool(not prefix_case and target_index == self.route_cursor+1
                     and groups[first.id] == self.public_order[self.route_cursor]
                     and groups[last.id] == self.public_order[target_index]
                     and prefix_s <= 1e-7 and prefix_offset < -1e-7
-                    and prefix_residual <= last.width/2+.3
+                    and abs(_wrap(handoff_heading-prefix_heading)) <= .35
                     and Polygon(first.polygon).covers(Point(before))
-                    and Polygon(last.polygon).covers(Point(ego.position))
-                    and abs(_wrap(ego.heading-prefix_heading))<=.35)
-                if prefix_case or overlap_case or near_prefix_case:
+                    and Polygon(last.polygon).covers(Point(ego.position)))
+                if prefix_case or overlap_case or predecessor_case:
                     chart = _clean(np.vstack([first.center, last.center]))
                     start, start_residual, _ = project(chart, before)
                     finish, finish_residual, tangent = project(chart, ego.position)
@@ -935,7 +1004,7 @@ class InterplanInputAdapter:
                         native_chart_covered=bool(chart_line.is_simple and not chart_line.is_ring
                             and start>first_length and finish>start
                             and covers_at_coordinate_precision(native,substring(chart_line,start,finish)))
-                    elif near_prefix_case:
+                    elif predecessor_case:
                         native_chart_covered=bool(chart_line.is_simple and not chart_line.is_ring
                             and 0 < start < finish < first_length
                             and covers_at_coordinate_precision(native,substring(chart_line,start,finish)))
@@ -945,7 +1014,8 @@ class InterplanInputAdapter:
                         and abs(_wrap(ego.heading - tangent)) <= .35)
                     review = dict(valid=accepted,
                         policy=("observed_direct_native_overlap_common_chart;unchanged_travel_bound" if overlap_case else
-                            "observed_direct_native_near_prefix_common_chart;unchanged_travel_bound" if near_prefix_case else
+                            "observed_direct_native_curved_prefix_common_chart;unchanged_travel_bound" if predecessor_case and curved_prefix else
+                            "observed_direct_native_near_prefix_common_chart;unchanged_travel_bound" if predecessor_case else
                             "observed_direct_native_prefix_common_chart;unchanged_travel_bound"),
                         lane_path=list(path), previous_chart_s_m=start, current_chart_s_m=finish,
                         previous_residual_m=start_residual, current_residual_m=finish_residual,
@@ -962,18 +1032,15 @@ class InterplanInputAdapter:
                             previous_successor_s_m=successor_before_s,native_common_chart_span_covered=native_chart_covered)
                         overlap_bridge=review
                     else:
-                        if near_prefix_case:
+                        if predecessor_case:
                             review.update(previous_baseline_s_m=previous_s,
                                 native_common_chart_span_covered=native_chart_covered,
                                 predecessor_baseline_length_m=first_length)
                         prefix_bridge=review
                     if accepted:
                         distance = observed_distance
-            evidence["observed_motion"] = dict(dt_s=dt, native_path_distance_m=distance,
-                previous_speed_mps=initial_speed, current_speed_mps=current_speed,
-                acceleration_max_mps2=acceleration, geometry_allowance_m=tolerance,
-                maximum_distance_m=upper, valid=bool(dt > 0 and distance <= upper),
-                allowance_policy="one_global_2m_allowance_not_per_segment")
+            evidence["observed_motion"] = dict(motion, native_path_distance_m=distance,
+                                               valid=bool(dt > 0 and distance <= upper))
             if prefix_bridge is not None:
                 evidence["observed_motion"].update(baseline_endpoint_distance_m=endpoint_distance,
                     native_prefix_bridge=prefix_bridge)
@@ -1494,7 +1561,9 @@ class InterplanInputAdapter:
         borrowed = self._borrowing_association(ego, lanes, time_s)
         if borrowed is None:
             ego.lane_id, association = self._associate(ego, lanes, strict=True)
-            navigation_ego, borrowing_status = ego, None
+            navigation_ego, borrowing_status = self._navigation_after_return(ego, lanes), None
+            if navigation_ego is not ego:
+                association["retained_successor"] = self._failure_context["retained_successor"]
         else:
             ego.lane_id, association, navigation_id, borrowing_status = borrowed
             navigation_ego = copy(ego)

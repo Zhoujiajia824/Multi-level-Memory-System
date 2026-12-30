@@ -488,7 +488,6 @@ class BorrowingManager:
             # permission seam is admitted between two original path nodes.
             last=min(len(path)-1,int(np.searchsorted(stations,permission_end_s,side='left')))
             permission_indices=indices[indices<=last]
-        bodies = [Polygon(rectangle_corners(path[i], headings[i], scene.ego.length, scene.ego.width)) for i in indices]
         native_road=allowed.intersection(scene.drivable)
         if any(not covers_at_coordinate_precision(native_road,Point(path[i])) for i in permission_indices):
             self._geometry_failure=dict(reason='reference_centre_outside_native_permission')
@@ -506,7 +505,9 @@ class BorrowingManager:
             if not edge.get('crossable', True) and edge.get('kind') not in ('virtual_lane_boundary','virtual_connection')
             and len(edge.get('points', [])) >= 2]
         blockers = [actor_shape(row['actor']).buffer(self.p['body_clearance_m']) for row in obstacles]
-        for i,body in zip(indices,bodies):
+        # Build footprints lazily: most alternative paths fail before their tail.
+        for i in indices:
+            body = Polygon(rectangle_corners(path[i], headings[i], scene.ego.length, scene.ego.width))
             if source_stations is not None and not physical_road.covers(body):
                 self._geometry_failure=dict(reason='physical_road',outside_area=float(body.difference(physical_road).area),
                     body=list(body.exterior.coords))
@@ -707,6 +708,7 @@ class BorrowingManager:
         return digest.digest()
 
     def _observation(self, scene, proposal):
+        from .borrowing_contract import hazard_observation_region
         route = np.asarray(proposal['source_route_points'], float)
         hazard_chart=self._hazard_reference(scene,proposal)
         hazard_reference=hazard_chart[0] if hazard_chart is not None else None
@@ -728,10 +730,7 @@ class BorrowingManager:
         hazard_lanes=set(proposal['source_lane_ids']+proposal['borrowed_lane_ids']+
             proposal.get('additional_same_direction_lane_ids',[]))
         if hazard_chart is not None:hazard_lanes.update(hazard_chart[1])
-        shapes=[_polygon(lane_map[key]) for key in allowed_lanes if key in lane_map]
-        bands=[LineString(lane_map[key].center).buffer(lane_map[key].width/2,cap_style=2)
-            for key in allowed_lanes if key in lane_map]
-        region=unary_union(shapes).intersection(unary_union(bands))
+        region,faces=hazard_observation_region(lane_map,allowed_lanes.intersection(lane_map))
         chart_line=LineString(route)
         for actor in scene.actors:
             if not actor.visible or actor.kind not in ('vehicle','bicycle','pedestrian','static_obstacle'):
@@ -740,13 +739,22 @@ class BorrowingManager:
             foot=sample_polyline(route,s)
             longitudinal=float((actor.position-foot)@np.array([math.cos(heading),math.sin(heading)]))
             effective=s+longitudinal
-            if (abs(longitudinal)<=12.+1e-7
+            if not (abs(longitudinal)<=12.+1e-7
                     and -self.p['rear_m']-1e-7<=effective-ego_s<=self.p['hazard_front_m']+1e-7
-                    and Point(actor.position).distance(chart_line)<=12.
-                    and actor_shape(actor).intersects(region)):
-                hazard_ids.append(actor.id)
-                if actor.lane_id in allowed_lanes:
-                    hazard_lanes.add(actor.lane_id)
+                    and Point(actor.position).distance(chart_line)<=12.):
+                continue
+            body=actor_shape(actor)
+            if not body.intersects(region):
+                continue
+            hazard_ids.append(actor.id)
+            if actor.lane_id in allowed_lanes:
+                hazard_lanes.add(actor.lane_id)
+            # At a junction the polygon and centreline band supporting this
+            # contact can belong to different lanes. Preserve both witnesses
+            # for reconstruction without changing the maneuver registration.
+            contact=body.intersection(region)
+            hazard_lanes.update(key for key,(polygon,band) in faces.items()
+                if key not in hazard_lanes and (contact.intersects(polygon) or contact.intersects(band)))
         result=dict(schema='interplan-borrowing-observation-1', frame_id=scene.frame_id, time=float(scene.time),
             hazard_actor_ids=hazard_ids, hazard_lane_ids=sorted(hazard_lanes),
             source_route_points=proposal['source_route_points'], source_lane_ids=proposal['source_lane_ids'],

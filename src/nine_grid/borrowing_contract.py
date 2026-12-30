@@ -203,6 +203,18 @@ def borrowing_geometry(scene, *, require_active=True):
         traversal_points=traversal)
 
 
+def hazard_observation_region(lanes, lane_ids):
+    """Rebuild observation geometry only, never permission to drive on a lane."""
+    faces = {
+        key: (Polygon(lanes[key].polygon),
+              LineString(lanes[key].center).buffer(lanes[key].width/2, cap_style=2))
+        for key in sorted(lane_ids)
+    }
+    polygons = unary_union([polygon for polygon, _ in faces.values()])
+    bands = unary_union([band for _, band in faces.values()])
+    return polygons.intersection(bands), faces
+
+
 def borrowing_hazard_ids(scene, config=None):
     """Bounded current approach observations for internal prediction only."""
     empty=(set(),{})
@@ -262,9 +274,7 @@ def borrowing_hazard_ids(scene, config=None):
     rear=_number(observation.get('max_rear_m',20.),'hazard_rear_m',upper=20.)
     ego_s=project_polyline(scene.ego.position,route)[0]
     available={actor.id:actor for actor in scene.actors}
-    region=unary_union([Polygon(lanes[key].polygon) for key in hazard_lanes]).intersection(
-        unary_union([LineString(lanes[key].center).buffer(lanes[key].width/2,cap_style=2)
-                     for key in hazard_lanes]))
+    region,_=hazard_observation_region(lanes,hazard_lanes)
     selected=set();coverage={}
     for identity in identities:
         actor=available.get(identity)

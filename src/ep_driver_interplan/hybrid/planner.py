@@ -191,7 +191,11 @@ class Planner:
         """请求前冻结动作阶段及与求解相同的公开让行依据。"""
         scene.diagnostics['maneuver_state']=self.references.export_state()
         scene.diagnostics['current_strategy']=self.previous_pair
-        scene.diagnostics['derived_stop_s']=self._rules(scene,predictions)[0]
+        stop, reason = self._rules(scene, predictions)
+        scene.diagnostics['derived_stop_s'] = stop
+        # A planner-only conflict ID must not be exposed as a model candidate.
+        scene.diagnostics['derived_wait_reason'] = (
+            reason if reason in (None, 'native_holding_position', 'red_light') else 'yield_priority')
 
     def _resolve(self,scene,answer,stop):
         """低频答案只首次接纳，跨帧复用时重验权限，不重新前移目标。"""

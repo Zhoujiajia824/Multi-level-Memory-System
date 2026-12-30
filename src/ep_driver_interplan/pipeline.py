@@ -457,7 +457,7 @@ class InterplanPipeline:
             from .hybrid.native import bind_road
             scoped = bind_road(scoped, self.planner)
             self.planner.annotate(scoped, predictions)
-            for key in ('maneuver_state','current_strategy','derived_stop_s','executed_maneuver'):
+            for key in ('maneuver_state','current_strategy','derived_stop_s','derived_wait_reason','executed_maneuver'):
                 scene.diagnostics[key] = copy.deepcopy(scoped.diagnostics.get(key))
             timings['prediction_s'] = time.perf_counter()-tick
         model_scene, scope = perception_scene(scene, self.config)

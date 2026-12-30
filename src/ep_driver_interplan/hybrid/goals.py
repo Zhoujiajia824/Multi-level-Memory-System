@@ -8,7 +8,7 @@ import numpy as np
 from shapely.geometry import Point, Polygon, LineString
 
 from nine_grid.geometry import (clean_polyline, polyline_lengths, project_polyline,
-                       sample_polyline, rectangle_corners, wrap_angle)
+                       sample_polyline, rectangle_corners, world_to_ego, wrap_angle)
 from .lane_potential import LanePotentialGeometry
 from .strategy import defaults, allowed_pairs
 
@@ -130,10 +130,23 @@ def _candidate_lanes(scene, reference):
     return result
 
 
+def goal_delta_range(reference):
+    """Frame-local interval shared by the model prompt and constrained decoding."""
+    limits = reference["limits"]
+    remaining = reference["chart_length_m"] - reference["s_ego_m"] - 1e-6
+    # Round inwards at the same centimetre precision as the displayed context.
+    lower = float(np.ceil(limits["minimum_delta_s_m"] * 100) / 100)
+    upper = float(np.floor(min(limits["maximum_delta_s_m"], remaining) * 100) / 100)
+    return [lower, upper] if lower <= upper else []
+
+
 def goal_reference_context(scene, reference):
     """模型视图与完整冻结参考分离。只在展示时合并车道及策略，解析仍用原始许可。"""
     grouped = {}
+    interval = goal_delta_range(reference)
     for longitudinal, lateral in reference["allowed_pairs"]:
+        if not interval and longitudinal != "L5":
+            continue
         grouped.setdefault(longitudinal, []).append(lateral)
     facts = reference["permissions"]
     allowed_actions = {t for group in grouped.values() for t in group}
@@ -150,22 +163,28 @@ def goal_reference_context(scene, reference):
              "return_lane_id", "action", "stationary_blocker", "stop_basis")}
     if "T5" in targets:
         state["T5"] = "允许右侧超越" if facts["right_overtake"] else "仅绕静止阻挡物"
-    rules = {key:scene.rules.get(key) for key in ("desired_speed", "speed_limit",
-             "wait_reason", "traffic_lights", "crosswalks")}
+    rules = {key:scene.rules.get(key) for key in ("desired_speed", "speed_limit", "wait_reason")}
+    # Map coordinates and absolute timestamps are not in the model's ego frame.
+    # Only the display is compacted. The planner retains the full map and lights.
+    rules["crosswalk_bounds_xy"] = []
+    for polygon in scene.rules.get("crosswalks") or []:
+        xy = world_to_ego(polygon, scene.ego)
+        rules["crosswalk_bounds_xy"].append([*xy.min(axis=0), *xy.max(axis=0)])
+    rules["traffic_lights"] = [
+        {k:signal[k] for k in ("id", "state", "relation") if k in signal}
+        for signal in scene.rules.get("traffic_lights") or [] if signal.get("relation")]
     if facts.get("stop_s") is not None:
         # 停止线在导航折线坐标系，不能减去换道后新目标参考的弧长。
         route_s = scene.diagnostics.get("route_s")
         if route_s is None:
             route_s = project_polyline(scene.ego.position, scene.route, heading=scene.ego.heading)[0]
         rules["stop_ahead_m"] = facts["stop_s"] - route_s
+        if scene.diagnostics.get("derived_wait_reason"):
+            rules["wait_reason"] = scene.diagnostics["derived_wait_reason"]
     if scene.rules.get("must_wait") or facts.get("stop_s") is not None:
         rules["must_wait"] = True
-    limits = reference["limits"]
-    # 展示精度为厘米，上界向内取整，避免把不允许的终点显示为可选目标。
-    remaining = reference["chart_length_m"] - reference["s_ego_m"] - 1e-6
-    maximum = min(limits["maximum_delta_s_m"], np.floor(remaining * 100) / 100)
     return dict(ego_d_m=reference["d_ego_m"],
-                delta_s_range_m=[limits["minimum_delta_s_m"], maximum],
+                delta_s_range_m=interval,
                 lanes=lanes, allowed_pairs=grouped, targets=targets, maneuver=state,
                 current_strategy=scene.diagnostics.get("current_strategy"),
                 navigation=reference["route_lane_ids"], rules=rules,

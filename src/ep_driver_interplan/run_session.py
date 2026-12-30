@@ -1,12 +1,13 @@
-"""One numerical worker per official run, with isolated episode leases.
+"""Reuse a healthy numerical worker across isolated official episodes.
 
-The numerical worker can serve the full run without any library. A failed
-transport stays failed in this registry, including across episode boundaries.
+A failed episode always reports its original exception. Only a new episode
+may start a fresh worker, with the same frozen run binding and episode ledger.
 """
 import atexit
 import copy
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -51,8 +52,6 @@ class _RunSession:
     def ensure_usable(self):
         if self.owner_pid != os.getpid():
             raise RuntimeError("An interPlan run worker cannot be inherited by another SDK process")
-        if self.failure is not None:
-            raise RuntimeError("interPlan run worker failed and will not be restarted: " + self.failure)
         if self.closed:
             raise RuntimeError("interPlan run worker has already been closed")
 
@@ -68,10 +67,25 @@ class _RunSession:
                 # Preserve the initiating error, including for an exited child.
                 pass
 
-    def start(self):
+    def start(self, episode_id):
         self.ensure_usable()
+        # Called under the session lock, after rejecting active and reused
+        # leases. Never retry an RPC or attach a new lease to a failed stream.
         if self.transport is not None:
-            return
+            exit_code = self.transport.process.poll()
+            if exit_code is None:
+                if self.failure is not None:
+                    raise RuntimeError("Previous failed interPlan worker is still running: " + self.failure)
+                return
+            self.transport.close()
+            self.transport = None
+            if self.failure is None:
+                self.failure = "worker exited between episodes with code " + str(exit_code)
+        if self.failure is not None:
+            logging.getLogger(__name__).warning(
+                "Starting a fresh interPlan worker for %s after previous failure: %s",
+                episode_id, self.failure)
+            self.failure = None
         runtime_dir = self.run_root / "ep_plan" / "_runtime"
         command = [self.numerical_python, "-m", "ep_driver_interplan.worker",
                    "--settings", str(self.settings_path), "--output-dir", str(runtime_dir),
@@ -117,7 +131,7 @@ def _session_for(numerical_python, settings_path, output_dir):
     with _REGISTRY_LOCK:
         if _REGISTRY_PID != os.getpid():
             raise RuntimeError("Start interPlan shared workers in the owning sequential SDK process")
-        # An edited settings file must not evade the original run's tombstone by
+        # An edited settings file must not evade the original run's binding by
         # changing its output root. Each official invocation writes a new file.
         for existing_key, session in _RUNS.items():
             if existing_key[:2] == binding and (existing_key != key or session.settings_digest != digest):
@@ -154,8 +168,10 @@ class SharedRpcPipelineClient:
                                    + str(session.active_episode))
             if self.episode_id in session.used_episodes:
                 raise RuntimeError("An interPlan episode identity cannot be reused")
-            session.start()
             session.used_episodes.add(self.episode_id)
+            session.start(self.episode_id)
+            # A retired lease must never expose a replacement worker's process.
+            self._transport = session.transport
             try:
                 response = session.transport.request("begin_episode", episode_id=self.episode_id,
                                                      output_dir=str(self.output_dir))
@@ -169,11 +185,11 @@ class SharedRpcPipelineClient:
 
     @property
     def process(self):
-        return self._session.transport.process
+        return self._transport.process
 
     @property
     def log_path(self):
-        return self._session.transport.log_path
+        return self._transport.log_path
 
     def _ensure_active(self):
         self._session.ensure_usable()
